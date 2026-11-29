@@ -45,6 +45,12 @@ data class ReportJobPayload(
     val status: ReportJobStatus,
     val progress: Int = 0,
     val message: String? = null,
+    /** Human label (report type + learner/class scope), never the random job id. */
+    val title: String? = null,
+    val reportType: String? = null,
+    val studentCount: Int = 0,
+    /** Server-side terminal failure reason, when the job failed. */
+    val failureReason: String? = null,
     val fileUrl: String? = null,
     val fileName: String? = null,
     val fileSize: Long = 0,

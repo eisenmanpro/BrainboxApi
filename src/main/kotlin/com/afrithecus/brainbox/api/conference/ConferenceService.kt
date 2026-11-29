@@ -247,7 +247,7 @@ class ConferenceService(
         if (children.isEmpty()) return emptyList()
         val childClassIds = children.flatMap { membershipRepository.findAllByStudentId(it.id).map { m -> m.classId } }.toSet()
         if (childClassIds.isEmpty()) return emptyList()
-        val teacherIds = classRepository.findAllById(childClassIds).map { it.teacherUserId }.toSet()
+        val teacherIds = classRepository.findAllById(childClassIds).mapNotNull { it.teacherUserId }.toSet()
         if (teacherIds.isEmpty()) return emptyList()
         return slotRepository.findAllByTeacherIdInOrderBySlotDateAsc(teacherIds)
             .filter { it.status != "CANCELLED" }

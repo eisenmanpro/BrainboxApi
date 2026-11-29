@@ -8,6 +8,8 @@ interface TeacherClassRepository : JpaRepository<TeacherClassEntity, UUID> {
 
     fun findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(teacherUserId: UUID): List<TeacherClassEntity>
 
+    fun existsByTeacherUserIdAndIsActiveTrue(teacherUserId: UUID): Boolean
+
     /** Batch form used by the admin teacher lists, so a roster read stays one query. */
     fun findAllByTeacherUserIdInAndIsActiveTrueOrderByNameAsc(teacherUserIds: Collection<UUID>): List<TeacherClassEntity>
 

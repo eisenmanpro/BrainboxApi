@@ -50,6 +50,29 @@ data class TraditionalExamDto(
     val confirmedByMe: Boolean = false,
     /** When the caller's confirmation was recorded; null when they have not submitted (F7-A4). */
     val submittedAt: Long? = null,
+    /**
+     * Class-level submission progress for coordinators. Class teachers submit their own
+     * register, so a coordinator's exam remains in progress until every class has
+     * submitted; the card shows this instead of treating another teacher's submit as
+     * the coordinator's own.
+     */
+    val submittedClassCount: Int = 0,
+    val totalClassCount: Int = 0,
+    /** The caller's own class and whether that register is submitted (not merely their row). */
+    val myClassTag: String? = null,
+    val myClassSubmitted: Boolean = false,
+    /** Approved corrections exist and every affected class has re-submitted. */
+    val correctionsCompleted: Boolean = false,
+    /** Latest approval or corrected resubmission time for this exam, if any. */
+    val lastCorrectionAt: Long? = null,
+    /** Classes reopened by an approved edit batch that has not resubmitted yet. */
+    val frozenClassTags: List<String> = emptyList(),
+    val frozen: Boolean = false,
+    /** Audit of an explicit advance despite outstanding class registers. */
+    val overrideBy: String? = null,
+    val overrideReason: String? = null,
+    val overrideAt: Long? = null,
+    val overrideOutstandingClassTags: List<String> = emptyList(),
     val createdAt: Long,
     val finalizedAt: Long? = null,
     val finalizedBy: String? = null,
@@ -144,6 +167,15 @@ data class CaptureSummaryDto(
     val studentsWithEmptyFields: Int,
     val studentsWithNoScores: Int,
     val myConfirmed: Boolean = false,
+    /**
+     * Session-wide totals across every class in the exam grade, even when `classes` and
+     * the counts above are narrowed to the caller's own class. A class teacher's
+     * "Session 0/100" must not reuse the 50-learner own-class denominator.
+     */
+    val sessionTotalStudents: Int = 0,
+    val sessionStudentsWithMarks: Int = 0,
+    val sessionStudentsWithEmptyFields: Int = 0,
+    val sessionStudentsWithNoScores: Int = 0,
     /**
      * True when the server narrowed this summary to the caller's own class because they are a
      * class teacher who is not a coordinator/ICT admin: `classes`, every count below and
@@ -283,6 +315,17 @@ data class EditRequestDto(
     val reviewedAt: Long? = null,
     val coordinatorComment: String? = null,
     val createdAt: Long,
+    val batchId: String? = null,
+    val studentName: String? = null,
+    val className: String? = null,
+    val examTitle: String? = null,
+    val teacherName: String? = null,
+)
+
+/** One teacher action covering several learners; the server creates one row per learner. */
+data class BatchEditRequestDto(
+    val studentIds: List<String> = emptyList(),
+    val reason: String? = null,
 )
 
 /**

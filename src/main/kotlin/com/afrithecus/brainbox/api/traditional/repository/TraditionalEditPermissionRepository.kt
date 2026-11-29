@@ -7,4 +7,6 @@ import java.util.UUID
 interface TraditionalEditPermissionRepository : JpaRepository<TraditionalEditPermissionEntity, UUID> {
 
     fun findAllByExamIdAndStudentIdAndTeacherIdOrderByGrantedAtDesc(examId: UUID, studentId: UUID, teacherId: UUID): List<TraditionalEditPermissionEntity>
+
+    fun findAllByExamIdAndTeacherIdOrderByGrantedAtDesc(examId: UUID, teacherId: UUID): List<TraditionalEditPermissionEntity>
 }

@@ -25,6 +25,7 @@ import com.afrithecus.brainbox.api.traditional.repository.TraditionalExamReposit
 import com.afrithecus.brainbox.api.traditional.repository.TraditionalExamSubjectRepository
 import com.afrithecus.brainbox.api.traditional.repository.TraditionalMarkRepository
 import com.afrithecus.brainbox.api.traditional.web.SubmissionSummaryDto
+import com.afrithecus.brainbox.api.traditional.web.StudentGradeRowDto
 import com.afrithecus.brainbox.api.traditional.web.TraditionalExamDto
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -169,7 +170,7 @@ class TraditionalWorkflowEndpointsWebTests(
             examId = exam.id; teacherId = teacherB.id; classId = classB.id; classTag = "7B"
         })
         confirmationRepository.save(TraditionalConfirmationEntity().apply {
-            examId = exam.id; teacherId = teacherA.id; gradeLevel = "Grade 7"; confirmedAt = Instant.now()
+            examId = exam.id; teacherId = teacherA.id; gradeLevel = "7A"; confirmedAt = Instant.now()
         })
     }
 
@@ -273,6 +274,14 @@ class TraditionalWorkflowEndpointsWebTests(
         check(dto.auditDeadlineAt != null && dto.auditDeadlineAt!! > System.currentTimeMillis())
         check(lockRepository.findAllByExamId(exam.id).first { it.classTag == "7B" }.archived)
         check(!lockRepository.findAllByExamId(exam.id).first { it.classTag == "7A" }.archived)
+        val reportRows = objectMapper.readValue(
+            perform("GET", "/traditional/exams/" + exam.id + "/grade-table")
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<StudentGradeRowDto>::class.java,
+        )
+        check(reportRows.isNotEmpty() && reportRows.all { it.classTag == "7A" }) {
+            "ignored class leaked into the report table: " + reportRows.map { it.classTag }
+        }
     }
 
     @Test

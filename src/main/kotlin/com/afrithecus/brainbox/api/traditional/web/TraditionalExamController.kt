@@ -95,7 +95,9 @@ class TraditionalExamController(
     fun advanceToPreFinal(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable examId: String,
-    ): TraditionalExamDto = service.advanceToPreFinal(currentUser, examId)
+        @RequestParam(required = false) override: Boolean = false,
+        @RequestParam(required = false) reason: String? = null,
+    ): TraditionalExamDto = service.advanceToPreFinal(currentUser, examId, override, reason)
 
     @PostMapping("/exams/{examId}/finalize")
     fun finalizeExam(
@@ -204,6 +206,34 @@ class TraditionalExamController(
         @RequestBody request: EditRequestDto,
     ): EditRequestDto = service.requestEdit(currentUser, examId, request)
 
+    @PostMapping("/exams/{examId}/edit-requests/batch")
+    fun requestEditBatch(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable examId: String,
+        @RequestBody request: BatchEditRequestDto,
+    ): List<EditRequestDto> = service.requestEditBatch(currentUser, examId, request)
+
+    @PostMapping("/edit-requests/batches/{batchId}/approve")
+    fun approveEditBatch(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable batchId: String,
+        @RequestParam(required = false) coordinatorId: String?,
+    ): List<EditRequestDto> = service.approveEditBatch(currentUser, batchId, coordinatorId)
+
+    @PostMapping("/edit-requests/batches/{batchId}/deny")
+    fun denyEditBatch(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable batchId: String,
+        @RequestParam(required = false) coordinatorId: String?,
+        @RequestParam(required = false) reason: String?,
+    ): List<EditRequestDto> = service.denyEditBatch(currentUser, batchId, coordinatorId, reason)
+
+    @GetMapping("/exams/{examId}/edit-permissions")
+    fun myEditPermissions(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable examId: String,
+    ): List<String> = service.myEditPermissions(currentUser, examId)
+
     @PostMapping("/edit-requests/{requestId}/approve")
     fun approveEditRequest(
         @AuthenticationPrincipal currentUser: CurrentUser,
@@ -272,7 +302,8 @@ class TraditionalExamController(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable examId: String,
         @RequestParam(required = false) grade: String?,
-    ): List<StudentDto> = service.students(currentUser, examId, grade)
+        @RequestParam(required = false) readOnly: Boolean?,
+    ): List<StudentDto> = service.students(currentUser, examId, grade, readOnly == true)
 
     @GetMapping("/exams/{examId}/marks")
     fun marks(

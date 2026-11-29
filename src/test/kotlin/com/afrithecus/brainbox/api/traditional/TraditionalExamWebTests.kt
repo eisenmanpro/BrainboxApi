@@ -1107,6 +1107,19 @@ class TraditionalExamWebTests(
         check(analytics.totalStudents == 1)
         check(analytics.omittedStudents == 1)
         check(analytics.topPerformers.single().studentId == complete.id.toString())
+
+        // Reports are a raw capture view: the omitted partial learner must still appear
+        // with their real single mark, not disappear or be replaced by the analysis policy.
+        val reportRows: List<StudentGradeRowDto> = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/${exam.examId}/grade-table").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            object : TypeReference<List<StudentGradeRowDto>>() {},
+        )
+        check(reportRows.size == 2) { "report table must keep both learners, got " + reportRows.size }
+        val partialRow = reportRows.first { it.studentId == partial.id.toString() }
+        check(partialRow.subjects.size == 1 && partialRow.subjects.single().rawScore == 60) {
+            "partial report row must keep the captured MAT mark, got " + partialRow.subjects
+        }
     }
 
     @Test
@@ -1152,6 +1165,17 @@ class TraditionalExamWebTests(
         ).andExpect(status().isOk)
         mockMvc.perform(
             post("/traditional/exams/${exam.examId}/confirm").param("grade", "Grade 7").header("Authorization", auth(coordinatorToken))
+        ).andExpect(status().isNoContent)
+        val midway = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/${exam.examId}").header("Authorization", auth(coordinatorToken)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(midway.status == TraditionalExamStatus.IN_PROGRESS) { "one confirmation must not close another class's exam" }
+        // The class of record must submit too; one teacher's confirmation no longer
+        // promotes the whole exam while another class's register is untouched.
+        mockMvc.perform(
+            post("/traditional/exams/${exam.examId}/confirm").param("grade", "Grade 7 West").header("Authorization", auth(teacherToken))
         ).andExpect(status().isNoContent)
         mockMvc.perform(post("/traditional/exams/${exam.examId}/pre-final").header("Authorization", auth(coordinatorToken)))
             .andExpect(status().isOk)

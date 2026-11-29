@@ -379,7 +379,7 @@ class ClassChatService(
                 grade = GradeNormalizer.canonicalKey(clazz.gradeLevel) ?: 0,
                 section = null,
                 subject = clazz.subject,
-                teacherId = clazz.teacherUserId.toString(),
+                teacherId = clazz.teacherUserId?.toString() ?: "",
                 teacherName = group.teacherName,
                 schoolId = clazz.schoolId?.toString() ?: "",
                 studentCount = learnerCounts.count(clazz.id),

@@ -200,7 +200,7 @@ class ReportScaleMatrixTest {
                 assertTrue(tablePage.contains(pair), "missing " + subject + " " + pair + " for " + tag)
             }
         }
-        // Overall MEAN and POS are printed for every class row.
+        // Overall TOTAL and POS are printed for every class row.
         analysis.classes.forEach { row ->
             assertTrue(tablePage.contains(ReportTheme.oneDecimal(row.totalAverage)), "overall mean missing for " + row.classTag)
         }

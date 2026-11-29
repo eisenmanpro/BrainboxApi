@@ -40,6 +40,9 @@ class TraditionalEditRequestEntity : BaseEntity() {
     @Column(nullable = false, length = 16)
     var status: TraditionalEditStatus = TraditionalEditStatus.PENDING
 
+    @Column(name = "batch_id")
+    var batchId: UUID? = null
+
     @Column(name = "coordinator_comment", columnDefinition = "text")
     var coordinatorComment: String? = null
 

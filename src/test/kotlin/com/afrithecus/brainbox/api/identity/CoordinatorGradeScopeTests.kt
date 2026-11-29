@@ -179,7 +179,7 @@ class CoordinatorGradeScopeTests(
     // ------------------------------------------------------------- exam/report surfaces
 
     @Test
-    fun `paper exam sessions and lifecycle are grade scoped`() {
+    fun `paper exam sessions are grade scoped to the coordinator's grade`() {
         val current = current(coordinator)
         val request = CreateTraditionalExamRequest(
             title = "End Term - Grade 4", term = ExamTerm.TERM_1, gradeLevel = "Grade 4", year = 2026,
@@ -191,9 +191,8 @@ class CoordinatorGradeScopeTests(
         val foreign = request.copy(title = "End Term - Grade 9", gradeLevel = "Grade 9")
         expectForbidden { traditional.createExam(current, foreign) }
 
-        // Grade 9 sessions are visible only because this coordinator also teaches a Grade 9
-        // class (additive teaching access, exactly like a plain teacher of that grade). A
-        // grade they neither coordinate nor teach is never listed.
+        // Grade 9 sessions are never listed, not even the class the coordinator actually
+        // teaches: the paper-exam list is scoped to the grade they coordinate.
         listOf("Grade 9" to "Grade 9 End Term", "Grade 10" to "Grade 10 End Term").forEach { (grade, title) ->
             exams.save(TraditionalExamEntity().apply {
                 this.title = title; term = ExamTerm.TERM_1; gradeLevel = grade; year = 2026
@@ -202,10 +201,26 @@ class CoordinatorGradeScopeTests(
             })
         }
         val visible = traditional.listExams(current, null)
-        check(visible.none { it.gradeLevel == "Grade 10" }) {
-            "a coordinator must not list a grade they neither coordinate nor teach, got " + visible.map { it.gradeLevel }
+        check(visible.all { it.gradeLevel == "Grade 4" }) {
+            "a coordinator must only list their own grade, got " + visible.map { it.gradeLevel }
         }
         check(visible.any { it.gradeLevel == "Grade 4" }) { "own grade must be listed" }
+    }
+
+    @Test
+    fun `a class teacher with no class still only sees their own grade`() {
+        val cteacher = account(SubRole.CTEACHER, "Grade 4 Class Teacher", "Grade 4")
+        listOf("Grade 4" to "Grade 4 Session", "Grade 5" to "Grade 5 Session").forEach { (grade, title) ->
+            exams.save(TraditionalExamEntity().apply {
+                this.title = title; term = ExamTerm.TERM_1; gradeLevel = grade; year = 2026
+                status = TraditionalExamStatus.CONFIRMED; schoolId = this@CoordinatorGradeScopeTests.schoolId
+                createdBy = this@CoordinatorGradeScopeTests.teacher.id
+            })
+        }
+        val visible = traditional.listExams(current(cteacher), null)
+        check(visible.map { it.gradeLevel }.toSet() == setOf("Grade 4")) {
+            "a class teacher must only list their own grade, got " + visible.map { it.gradeLevel }
+        }
     }
 
     @Test

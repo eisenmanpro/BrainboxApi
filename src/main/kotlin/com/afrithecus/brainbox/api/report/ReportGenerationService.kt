@@ -174,7 +174,7 @@ class ReportGenerationService(
     ): ReportJobEntity {
         var fresh = true
         val created = try {
-            state.create(user.id, schoolId, request, requestId, titleOf(request.reportType), mapper.writeValueAsString(request))
+            state.create(user.id, schoolId, request, requestId, titleOf(request), mapper.writeValueAsString(request))
         } catch (e: DataIntegrityViolationException) {
             fresh = false
             state.byRequest(user.id, requestId) ?: throw e
@@ -199,6 +199,10 @@ class ReportGenerationService(
             status = status,
             progress = job.progress,
             message = job.message,
+            title = job.title ?: titleOf(ReportType.valueOf(job.reportType)),
+            reportType = job.reportType,
+            studentCount = job.studentCount,
+            failureReason = job.failureReason,
             fileUrl = downloadUrl(job, baseUrl),
             fileName = job.fileName,
             fileSize = job.fileSize,
@@ -321,6 +325,28 @@ class ReportGenerationService(
 
     /** D6/F19: one canonical title source shared by the job, templates and renderer. */
     private fun titleOf(type: ReportType): String = ReportTitles.title(type)
+
+    /**
+     * The job card must identify the learner, not only "Student Traditional Exam Report"
+     * and certainly not the generated UUID. Resolve selected learner names once at
+     * submission time; bounded to a short suffix so the title stays readable.
+     */
+    private fun titleOf(request: ReportGenerationRequestPayload): String {
+        val base = titleOf(request.reportType)
+        if (request.studentIds.isEmpty()) return base
+        val ids = request.studentIds.mapNotNull { raw ->
+            runCatching { UUID.fromString(raw.trim()) }.getOrNull()
+        }.distinct()
+        if (ids.isEmpty()) return base
+        val names = userRepository.findAllById(ids).map { it.name.trim() }.filter { it.isNotEmpty() }
+        if (names.isEmpty()) return base
+        val suffix = when {
+            names.size == 1 -> names.first()
+            names.size == 2 -> names.joinToString(", ")
+            else -> names.take(2).joinToString(", ") + " +" + (names.size - 2) + " more"
+        }
+        return base + " — " + suffix
+    }
 
     private companion object {
         const val READY = "READY"

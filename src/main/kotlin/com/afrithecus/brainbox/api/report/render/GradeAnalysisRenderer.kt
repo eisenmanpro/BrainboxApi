@@ -21,8 +21,8 @@ import kotlin.math.min
  * TRADITIONAL_GRADE_ANALYSIS renderer (plan A10/A21, spec §2.5D + §2.5I).
  *
  * Page 1 is the class comparison the school sheet prints: one row per class with the
- * per-subject percentage MEAN and POS pair, the class mean of learner totals (TOTAL),
- * a learner-weighted GRADE MEAN row and the "strongest subject"/"widest class gap"
+ * per-subject percentage MEAN and POS pair, the class total (sum of subject %) and POS,
+ * a learner-weighted GRADE TOTAL row and the "strongest subject"/"widest class gap"
  * callouts. Pages 2+ are the owner-requested subject-teacher contribution charts: one
  * panel per exam subject, one horizontal bar per teacher's mean subject percentage with
  * the grade mean as a dashed reference line.
@@ -181,7 +181,7 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         }
         val overallLeft = subjectLeft + chunk.size * SUBJECT_PAIR_W
         canvas.textC("OVERALL", overallLeft + (OVERALL_MEAN_W + OVERALL_POS_W) / 2f, base1, theme.sansBold, 5.4f, ReportTheme.PAPER)
-        canvas.textC("MEAN", overallLeft + OVERALL_MEAN_W / 2f, base2, theme.sans, 4.6f, headerMuted)
+        canvas.textC("TOTAL", overallLeft + OVERALL_MEAN_W / 2f, base2, theme.sans, 4.6f, headerMuted)
         canvas.textC("POS", overallLeft + OVERALL_MEAN_W + OVERALL_POS_W / 2f, base2, theme.sans, 4.6f, headerMuted)
 
         val bestBySubject = chunk.associateWith { subjectIndex -> bestClassTag(classes, subjects[subjectIndex]) }
@@ -251,13 +251,14 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
             )
         }
 
-        // Learner-weighted GRADE MEAN row (Σ classMean × classSize ÷ Σ classSize, D3).
+        // Learner-weighted GRADE TOTAL row (Σ classMean × classSize ÷ Σ classSize, D3).
+        // The OVERALL column is a sum of subject percentages, not a percentage mean.
         val gradeMeanTop = tableTop + rows.size * ROW_H
         val gradeMeanBottom = canvas.top(gradeMeanTop + GRADE_MEAN_H)
         canvas.fillRect(left, gradeMeanBottom, width, GRADE_MEAN_H, ReportTheme.MINT_SOFT)
         canvas.line(left, gradeMeanBottom, left + width, gradeMeanBottom, ReportTheme.GOLD, 1f)
         val gradeBase = gradeMeanBottom + 14f
-        canvas.tracked("GRADE MEAN", left + 8f, gradeBase, theme.sansBold, 6f, 1.1f, ReportTheme.NAVY)
+        canvas.tracked("GRADE TOTAL", left + 8f, gradeBase, theme.sansBold, 6f, 1.1f, ReportTheme.NAVY)
         canvas.textR(
             if (usesLearnerWeights(classes)) "learner-weighted" else "unweighted (no class sizes)",
             left + CLASS_W + TEACHER_W - 6f,
@@ -653,7 +654,7 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
     }
 
     private fun legendNote(classes: List<ClassGradeAnalysisDto>): String {
-        val weighting = if (usesLearnerWeights(classes)) "learner-weighted GRADE MEAN" else "GRADE MEAN (unweighted)"
+        val weighting = if (usesLearnerWeights(classes)) "learner-weighted GRADE TOTAL" else "GRADE TOTAL (unweighted)"
         return "MEAN = percentage mean for the subject   \u00b7   TOTAL = class mean of learner totals " +
             "(sum of subject %)   \u00b7   POS = rank among the grade's classes (1 = best)   \u00b7   " +
             weighting + " at the foot"
@@ -746,6 +747,11 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         internal fun abbreviation(name: String): String {
             val key = name.trim().lowercase(Locale.US)
             ABBREVIATIONS[key]?.let { return it }
+            // Combined-subject and component names use slashes ("Scie/Tech", "scie/agri combo").
+            // Their first token is more informative than initials from both words.
+            if (key.contains("/")) {
+                return key.substringBefore(" ").uppercase(Locale.US).take(9)
+            }
             val words = key.split(Regex("\\s+")).filter { it.isNotBlank() && it != "&" && it != "and" }
             if (words.size == 1) return words.first().uppercase(Locale.US).take(5)
             val initials = words.mapNotNull { it.firstOrNull() }.joinToString("").uppercase(Locale.US)

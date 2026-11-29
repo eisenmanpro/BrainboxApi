@@ -234,7 +234,13 @@ class ReportDataService(
                 overallGrade = overallZero,
             )
         }
-        return (rows + absent).sortedByDescending { it.totalPercentage }.mapIndexed { index, row -> row.copy(rank = index + 1) }
+        return (rows + absent)
+            .filter { row ->
+                exam.includedClassTags.isEmpty() ||
+                    exam.includedClassTags.any { it.equals(row.classTag, ignoreCase = true) }
+            }
+            .sortedByDescending { it.totalPercentage }
+            .mapIndexed { index, row -> row.copy(rank = index + 1) }
     }
 
     /**

@@ -12,7 +12,11 @@ enum class TraditionalOmitPolicy {
     /** Keep only learners with every expected subject entered; drop the wholly uncaptured. */
     OMIT_NO_SCORES,
 
-    /** Drop learners who are partly captured; keep wholly uncaptured learners at zero. */
+    /**
+     * Legacy option retained for clients/tests that still send it. The UI no longer
+     * exposes it because keeping wholly uncaptured learners while dropping learners
+     * with partial marks is not a coherent analysis rule.
+     */
     OMIT_INCOMPLETE,
 
     /** Keep every learner and treat a missing/zero subject as 1 mark for analysis. */

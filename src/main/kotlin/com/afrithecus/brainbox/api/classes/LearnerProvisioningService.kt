@@ -47,6 +47,7 @@ class LearnerProvisioningService(
     private val membershipRepository: ClassMembershipRepository,
     private val userRepository: UserRepository,
     private val gradeAuthority: GradeAuthority,
+    private val accessPolicy: TeacherAccessPolicy,
     private val passwordEncoder: PasswordEncoder,
     private val clock: Clock,
 ) {
@@ -275,7 +276,7 @@ class LearnerProvisioningService(
     /** Management list: the provisioned (roster-only) learners of one class. */
     @Transactional(readOnly = true)
     fun learners(actor: UserEntity, classIdRaw: String): List<ProvisionedLearnerPayload> {
-        val clazz = manageableClass(actor, classIdRaw)
+        val clazz = readableClass(actor, classIdRaw)
         return userRepository.findAllByProvisionedClassIdOrderByNameAsc(clazz.id)
             .filter { it.accountKind == AccountKind.ROSTER_ONLY }
             .map { toPayload(it, clazz, created = false) }
@@ -302,6 +303,24 @@ class LearnerProvisioningService(
             gradeAuthority.isInSchool(actor, clazz.schoolId)
         if (!owns && !coordinates) throw ApiException(ApiErrorCode.FORBIDDEN, "Not your class")
         return clazz
+    }
+
+    /** Read-only list access: management plus a normal teacher's assigned subject class. */
+    private fun readableClass(actor: UserEntity, classIdRaw: String): TeacherClassEntity {
+        val clazz = classRepository.findById(parseUuid(classIdRaw, "classId")).orElse(null)
+            ?: throw notFound("Class not found")
+        if (actor.role == Role.ADMIN) return clazz
+        if (actor.subRole == com.afrithecus.brainbox.api.identity.model.SubRole.ICT_ADMIN &&
+            actor.schoolId != null && clazz.schoolId == actor.schoolId
+        ) {
+            return clazz
+        }
+        if (clazz.teacherUserId == actor.id) return clazz
+        if (gradeAuthority.overseesGrade(actor, clazz.gradeLevel) && gradeAuthority.isInSchool(actor, clazz.schoolId)) {
+            return clazz
+        }
+        if (accessPolicy.canAuthor(actor.id, clazz.id)) return clazz
+        throw ApiException(ApiErrorCode.FORBIDDEN, "Not your class")
     }
 
     private fun requireManagesLearner(actor: UserEntity, student: UserEntity) {

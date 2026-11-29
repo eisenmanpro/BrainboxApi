@@ -4,6 +4,7 @@ import com.afrithecus.brainbox.api.auth.web.UserPayload
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.exams.QuestionCodec
+import com.afrithecus.brainbox.api.identity.TeacherRoleInvariant
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
@@ -26,12 +27,14 @@ class UserPayloadFactory(
     private val classRepository: TeacherClassRepository,
     private val membershipRepository: ClassMembershipRepository,
     private val codec: QuestionCodec,
+    private val teacherRoleInvariant: TeacherRoleInvariant,
 ) {
 
     fun toPayload(user: UserEntity): UserPayload {
         val schoolName = user.schoolId?.let { id ->
             schoolRepository.findById(id).map { it.name }.orElse(null)
         }
+        val effectiveSubRole = if (user.role == Role.TEACHER) teacherRoleInvariant.effectiveSubRole(user) else user.subRole
         val base = UserPayload(
             id = user.id.toString(),
             phoneNumber = user.phoneNumber,
@@ -39,7 +42,7 @@ class UserPayloadFactory(
             emailVerified = user.emailVerifiedAt != null,
             name = user.name,
             role = user.role.name,
-            subRole = user.subRole?.name,
+            subRole = effectiveSubRole?.name,
             schoolId = user.schoolId?.toString(),
             schoolName = schoolName,
             studentAdmissionNumber = user.studentAdmissionNumber,
@@ -57,8 +60,8 @@ class UserPayloadFactory(
         )
         if (user.role != Role.TEACHER) return base
         return base.copy(
-            teacherSubRole = user.subRole?.name ?: "TEACHER",
-            managedSchoolId = if (user.subRole == SubRole.ICT_ADMIN) user.schoolId?.toString() else null,
+            teacherSubRole = effectiveSubRole?.name ?: "TEACHER",
+            managedSchoolId = if (effectiveSubRole == SubRole.ICT_ADMIN) user.schoolId?.toString() else null,
             verificationStatus = user.verificationStatus.name,
             ctcFrozen = teacherCodeRepository.findByTeacherUserIdAndActiveTrue(user.id)?.frozen ?: false,
             teacherCode = teacherCodeRepository.findByTeacherUserIdAndActiveTrue(user.id)?.code,

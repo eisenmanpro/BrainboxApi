@@ -223,7 +223,93 @@ class TraditionalListRendererTest {
         }
     }
 
-    // --------------------------------------------------------------- combined
+    @Test
+    fun optionalSubjectDoesNotMakeALearnerIncomplete() {
+        val base = spec(2)
+        val optionalExam = base.exam.copy(
+            subjects = base.exam.subjects.mapIndexed { index, subject ->
+                if (index == 0) subject.copy(isOptional = true) else subject
+            },
+        )
+        val row = StudentGradeRowDto(
+            rank = 1,
+            studentId = "optional-learner",
+            studentName = "Optional Learner",
+            classTag = "Grade 5 Lion",
+            subjects = listOf(
+                TraditionalSubjectResultDto(
+                    subjectName = base.exam.subjects[1].name,
+                    rawScore = 60,
+                    maxScore = base.exam.subjects[1].maxScore,
+                    percentage = 60.0,
+                    grade = "AE",
+                ),
+            ),
+            totalPercentage = 60.0,
+            totalScore = 60,
+            overallGrade = "AE",
+        )
+        val model = TraditionalReportModel.combined(
+            base.copy(exam = optionalExam, rows = listOf(row)),
+        )
+
+        assertTrue(model.subjects.first().optional)
+        assertEquals(1, model.ranked.size)
+        assertTrue(model.incomplete.isEmpty())
+        assertEquals(60.0, model.ranked.single().mean, 0.01)
+        assertEquals(0.0, model.subjectMeans.first(), 0.01)
+        assertEquals(60.0, model.subjectMeans[1], 0.01)
+    }
+
+    @Test
+    fun combinedSubjectSplitsComponentColumnsAndKeepsTheCombinedPercentage() {
+        val base = spec(1)
+        val combinedSubject = SubjectConfigDto(
+            subjectId = "combined-1",
+            name = "Science/Agriculture",
+            maxScore = 50,
+            type = com.afrithecus.brainbox.api.traditional.model.TraditionalSubjectType.COMBINED,
+            components = listOf(
+                com.afrithecus.brainbox.api.traditional.web.SubjectComponentDto("sci", "Scie/Tech", 25),
+                com.afrithecus.brainbox.api.traditional.web.SubjectComponentDto("agri", "AGR/NUT", 25),
+            ),
+        )
+        val row = StudentGradeRowDto(
+            rank = 1,
+            studentId = "combined-learner",
+            studentName = "Combined Learner",
+            classTag = "Grade 5 Lion",
+            subjects = listOf(
+                TraditionalSubjectResultDto(
+                    subjectName = combinedSubject.name,
+                    rawScore = 40,
+                    maxScore = 50,
+                    percentage = 80.0,
+                    grade = "EE",
+                    isCombined = true,
+                    components = listOf(
+                        com.afrithecus.brainbox.api.traditional.web.SubjectComponentResultDto("Scie/Tech", 20, 25, 80.0, "EE"),
+                        com.afrithecus.brainbox.api.traditional.web.SubjectComponentResultDto("AGR/NUT", 20, 25, 80.0, "EE"),
+                    ),
+                ),
+            ),
+            totalPercentage = 80.0,
+            totalScore = 40,
+            overallGrade = "EE",
+        )
+        val model = TraditionalReportModel.combined(
+            base.copy(exam = base.exam.copy(subjects = listOf(combinedSubject)), rows = listOf(row)),
+        )
+
+        assertEquals(3, model.subjects.size)
+        assertEquals(TraditionalColumnKind.COMPONENT, model.subjects[0].kind)
+        assertEquals(TraditionalColumnKind.COMPONENT, model.subjects[1].kind)
+        assertEquals(TraditionalColumnKind.COMBINED, model.subjects[2].kind)
+        assertEquals(20, model.ranked.single().cells[0].rawScore)
+        assertEquals(20, model.ranked.single().cells[1].rawScore)
+        assertEquals(80.0, model.ranked.single().cells[2].percentage, 0.01)
+    }
+
 
     @Test
     fun combinedFiveSubjectsIsPortraitWithTheApprovedGeometry() {

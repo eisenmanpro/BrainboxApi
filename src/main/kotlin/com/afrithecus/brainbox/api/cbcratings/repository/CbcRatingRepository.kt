@@ -16,6 +16,13 @@ interface CbcRatingRepository : JpaRepository<CbcRatingEntity, UUID> {
 
     fun findAllByStudentIdInAndTerm(studentIds: Collection<UUID>, term: String): List<CbcRatingEntity>
 
+    /** Term aliases: a report may ask for "Term 2 2026" while seed/legacy rows store TERM_2. */
+    fun findAllByStudentIdAndTermInOrderByStrandCodeAsc(studentId: UUID, terms: Collection<String>): List<CbcRatingEntity>
+
+    fun findAllByStudentIdInAndTermIn(studentIds: Collection<UUID>, terms: Collection<String>): List<CbcRatingEntity>
+
+    fun findAllByStudentIdIn(studentIds: Collection<UUID>): List<CbcRatingEntity>
+
     fun findAllByStudentIdInAndStrandCode(
         studentIds: Collection<UUID>,
         strandCode: String,

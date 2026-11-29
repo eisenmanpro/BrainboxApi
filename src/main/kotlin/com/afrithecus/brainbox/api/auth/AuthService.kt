@@ -12,6 +12,7 @@ import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.common.error.conflict
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
+import com.afrithecus.brainbox.api.identity.TeacherRoleInvariant
 import com.afrithecus.brainbox.api.identity.entity.RefreshTokenEntity
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
@@ -66,6 +67,7 @@ class AuthService(
     private val authThrottle: AuthThrottle,
     private val webCounterpart: WebCounterpartNoticeService,
     private val adminSignInPolicy: com.afrithecus.brainbox.api.identity.AdminSignInPolicyService,
+    private val teacherRoleInvariant: TeacherRoleInvariant,
     private val clock: Clock,
 ) {
 
@@ -177,6 +179,8 @@ class AuthService(
         // N4: a school may restrict administrator sign-in. The owner is exempt, and the
         // refusal happens AFTER the password check so it is not an account-enumeration oracle.
         adminSignInPolicy.enforceAllowed(user)
+        // A stale CTEACHER row with no owned class must never obtain class-teacher claims.
+        teacherRoleInvariant.normalize(user)
         authThrottle.clear(LOGIN_THROTTLE_PREFIX + identifier)
         user.lastLogin = clock.instant()
         userRepository.save(user)
@@ -228,6 +232,7 @@ class AuthService(
         }
         // N4: defence in depth for a token minted between the switch write and its revoke.
         adminSignInPolicy.enforceAllowed(user)
+        teacherRoleInvariant.normalize(user)
         stored.sessionId?.let { sessionId ->
             val session = sessionRepository.findByIdAndIsActiveTrue(sessionId)
             if (session == null) {

@@ -4,6 +4,7 @@ import com.afrithecus.brainbox.api.announcement.repository.TeacherAnnouncementRe
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMessageRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupReadRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupRepository
+import com.afrithecus.brainbox.api.classes.TeacherAccessPolicy
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.cbcratings.CbcAnalyticsService
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
@@ -57,6 +58,7 @@ import java.util.UUID
 class TeacherDashboardService(
     private val userRepository: UserRepository,
     private val classRepository: TeacherClassRepository,
+    private val accessPolicy: TeacherAccessPolicy,
     private val gradeAuthority: GradeAuthority,
     private val learnerCounts: com.afrithecus.brainbox.api.classes.ClassLearnerCountService,
     private val homeworkRepository: HomeworkRepository,
@@ -84,7 +86,10 @@ class TeacherDashboardService(
         }
         val zone = runCatching { ZoneId.of(schoolZone) }.getOrDefault(ZoneId.of("Africa/Nairobi"))
         val now = clock.instant()
-        val classes = classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(teacher.id)
+        // Owned class plus every class where the teacher has a subject assignment. This is
+        // the same read model every teacher surface uses, so the dashboard's Classes card
+        // and CBC snapshot agree with the class selector.
+        val classes = accessPolicy.classesForTeacher(teacher.id)
         val classViews = classes.map { toClassView(it, teacher) }
         val classById = classes.associateBy { it.id }
 

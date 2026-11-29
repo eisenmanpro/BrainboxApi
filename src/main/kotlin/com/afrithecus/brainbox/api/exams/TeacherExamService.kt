@@ -50,6 +50,7 @@ class TeacherExamService(
     private val mapper: ObjectMapper,
     private val clock: Clock,
     private val termService: SchoolTermService,
+    private val accessPolicy: com.afrithecus.brainbox.api.classes.TeacherAccessPolicy,
 ) {
 
     @Transactional(readOnly = true)
@@ -286,8 +287,8 @@ class TeacherExamService(
                 ?: throw invalidArgument("classId is not a valid identifier")
             val clazz = classRepository.findById(id).orElse(null)
                 ?: throw invalidArgument("Class not found")
-            if (clazz.teacherUserId != teacher.id) {
-                throw ApiException(ApiErrorCode.FORBIDDEN, "Not your class")
+            if (!accessPolicy.canAuthorSubject(teacher.id, clazz.id, subject)) {
+                throw ApiException(ApiErrorCode.FORBIDDEN, "You do not teach " + subject + " in " + clazz.name)
             }
             id
         }

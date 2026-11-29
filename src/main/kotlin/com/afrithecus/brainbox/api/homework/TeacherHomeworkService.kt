@@ -58,13 +58,14 @@ class TeacherHomeworkService(
     private val codec: QuestionCodec,
     private val mapper: ObjectMapper,
     private val notifications: NotificationService,
+    private val accessPolicy: com.afrithecus.brainbox.api.classes.TeacherAccessPolicy,
     private val clock: Clock,
 ) {
 
     @Transactional
     fun upsert(teacher: UserEntity, request: HomeworkUpsertRequest): HomeworkPayload {
         requireTeacher(teacher)
-        val clazz = ownClass(teacher, request.classId)
+        val clazz = authorizedClass(teacher, request.classId, request.subject)
         val type = parseSubmissionType(request.submissionType)
         val mode = request.gradingMode?.let { parseMode(it) }
         if (mode != null && mode != GradingMode.MANUAL && type != SubmissionType.EXAM_QUESTION_SET) {
@@ -313,12 +314,14 @@ class TeacherHomeworkService(
         return submission
     }
 
-    private fun ownClass(teacher: UserEntity, raw: String): TeacherClassEntity {
+    private fun authorizedClass(teacher: UserEntity, raw: String, subject: String): TeacherClassEntity {
         val id = runCatching { UUID.fromString(raw) }.getOrNull()
             ?: throw invalidArgument("classId is not a valid identifier")
         val clazz = classRepository.findById(id).orElse(null) ?: throw notFound("Class not found")
-        if (clazz.teacherUserId != teacher.id || !clazz.isActive) {
-            throw ApiException(ApiErrorCode.FORBIDDEN, "Not your class")
+        if (!clazz.isActive) throw ApiException(ApiErrorCode.FORBIDDEN, "That class is inactive")
+        // Owner: every subject. Subject teacher: only their assigned subjects in this class.
+        if (!accessPolicy.canAuthorSubject(teacher.id, clazz.id, subject)) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "You do not teach " + subject + " in " + clazz.name)
         }
         return clazz
     }

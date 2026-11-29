@@ -11,6 +11,7 @@ import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.traditional.entity.TraditionalConfirmationEntity
 import com.afrithecus.brainbox.api.traditional.entity.TraditionalEditRequestEntity
 import com.afrithecus.brainbox.api.traditional.entity.TraditionalExamEntity
 import com.afrithecus.brainbox.api.traditional.entity.TraditionalExamSubjectEntity
@@ -26,6 +27,7 @@ import com.afrithecus.brainbox.api.traditional.repository.TraditionalMarkReposit
 import com.afrithecus.brainbox.api.traditional.web.CaptureSummaryDto
 import com.afrithecus.brainbox.api.traditional.web.EditRequestDto
 import com.afrithecus.brainbox.api.traditional.web.MarkEntryDto
+import com.afrithecus.brainbox.api.traditional.web.TraditionalExamDto
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
@@ -37,10 +39,12 @@ import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
 import java.util.UUID
+import java.time.Instant
 
 /**
  * Findings "EXAM SESSION": the server, not the UI, enforces who sees what —
@@ -65,6 +69,7 @@ class TraditionalExamScopeWebTests(
     @Autowired private val subjectRepository: TraditionalExamSubjectRepository,
     @Autowired private val markRepository: TraditionalMarkRepository,
     @Autowired private val editRequestRepository: TraditionalEditRequestRepository,
+    @Autowired private val confirmationRepository: com.afrithecus.brainbox.api.traditional.repository.TraditionalConfirmationRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
     private lateinit var school: SchoolEntity
@@ -160,11 +165,13 @@ class TraditionalExamScopeWebTests(
         check(mine.ownClassOnly) { "class teacher summary was not scoped" }
         check(mine.classes.map { it.classTag } == listOf("Buffalo")) { "classes=" + mine.classes.map { it.classTag } }
         check(mine.totalStudents == 1) { "total=" + mine.totalStudents }
+        check(mine.sessionTotalStudents == 2) { "session total must span both classes: " + mine.sessionTotalStudents }
 
         val coordinators = summary(token(coordinator))
         check(!coordinators.ownClassOnly)
         check(coordinators.classes.map { it.classTag }.toSet() == setOf("Buffalo", "Lion"))
         check(coordinators.totalStudents == 2)
+        check(coordinators.sessionTotalStudents == 2)
     }
 
     @Test
@@ -177,6 +184,16 @@ class TraditionalExamScopeWebTests(
             post("/traditional/exams/" + exam.id + "/remind/" + classTeacher.id)
                 .header("Authorization", "Bearer " + token(coordinator)),
         ).andExpect(status().isNoContent)
+    }
+
+    @Test
+    fun `a class teacher can read their own roster in read-only status mode`() {
+        mockMvc.perform(
+            get("/traditional/exams/" + exam.id + "/students")
+                .param("grade", "Buffalo")
+                .param("readOnly", "true")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isOk)
     }
 
     @Test
@@ -262,6 +279,10 @@ class TraditionalExamScopeWebTests(
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val classes = objectMapper.readTree(classesJson)
         check(classes.any { it.get("lockedClassName")?.asString() == "Lion" }) { "classes=" + classesJson }
+        // The summary follows the register being captured, not the teacher's own class.
+        check(summary(teacherToken).classes.map { it.classTag } == listOf("Lion")) {
+            "summary must scope to the bound class: " + summary(teacherToken).classes.map { it.classTag }
+        }
 
         // A third class in the same grade is refused while the session is locked to Lion.
         val otherOwner = teacher("Other Class Owner", "0755500013", null, "Grade 5")
@@ -278,24 +299,40 @@ class TraditionalExamScopeWebTests(
         ).andExpect(status().isConflict).andReturn().response.contentAsString
         check(refused.contains("locked")) { "message=" + refused }
 
-        // A coordinator also captures another class, never their own (Lion is theirs).
+        // A coordinator also captures their own class (Lion is theirs); like every
+        // teacher they are then locked to that class for the session and cannot switch.
         val coordinatorToken = token(coordinator)
         mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/marks")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(listOf(lion))),
-        ).andExpect(status().isForbidden)
+        ).andExpect(status().isOk)
         mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/marks")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(listOf(switched))),
-        ).andExpect(status().isOk)
+        ).andExpect(status().isConflict)
     }
 
     @Test
-    fun `class binding prevents two teachers sharing a class and skips the caller's own class`() {
+    fun `the class selector never lists the caller's own class`() {
+        val body = mockMvc.perform(
+            get("/traditional/exams/" + exam.id + "/capture-classes")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val rows = objectMapper.readTree(body)
+        check(rows.none { it.get("name")?.asString() == "Buffalo" }) {
+            "own class must not be selectable: " + body
+        }
+        check(rows.any { it.get("name")?.asString() == "Lion" && it.get("allowed")?.asBoolean() == true }) {
+            "another class in the same grade must stay selectable: " + body
+        }
+    }
+
+    @Test
+    fun `class binding lets a coordinator capture their own class and blocks a second class`() {
         val otherOwner = teacher("Bind Owner", "0755500014", null, "Grade 5")
         exam.status = TraditionalExamStatus.IN_PROGRESS
         examRepository.save(exam)
@@ -303,26 +340,28 @@ class TraditionalExamScopeWebTests(
             teacherUserId = otherOwner.id; schoolId = school.id; name = "Tiger"; gradeLevel = "Grade 5"; subject = "Mathematics"; isActive = true
         })
         val coordinatorToken = token(coordinator)
-        // Coordinators cannot bind their own class (Lion).
+        // A coordinator must be able to capture and submit their own class.
         mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/capture-class")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"classId\":\"" + otherClass.id + "\"}"),
-        ).andExpect(status().isForbidden)
+        ).andExpect(status().isOk)
 
-        // They can bind another class; the second teacher then sees the conflict with a name.
+        // The same coordinator cannot switch to a second class in one session.
         mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/capture-class")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"classId\":\"" + tiger.id + "\"}"),
-        ).andExpect(status().isOk)
+        ).andExpect(status().isConflict)
+
+        // Another teacher sees the named conflict for the class the coordinator now holds.
         val conflict = mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/capture-class")
                 .header("Authorization", "Bearer " + token(classTeacher))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"classId\":\"" + tiger.id + "\"}"),
+                .content("{\"classId\":\"" + otherClass.id + "\"}"),
         ).andExpect(status().isConflict).andReturn().response.contentAsString
         check(conflict.contains("Grade 5 Coordinator")) { "conflict must name the holder: " + conflict }
 
@@ -333,9 +372,162 @@ class TraditionalExamScopeWebTests(
                     .header("Authorization", "Bearer " + token(classTeacher)),
             ).andExpect(status().isOk).andReturn().response.contentAsString,
         )
-        check(classes.none { it.get("name")?.asString() == "Tiger" && it.get("allowed")?.asBoolean() == true }) { "taken class still selectable: " + classes }
+        check(classes.none { it.get("name")?.asString() == "Lion" && it.get("allowed")?.asBoolean() == true }) { "taken class still selectable: " + classes }
     }
 
+
+    @Test
+    fun `a teacher can request a learner with no previous scores`() {
+        exam.status = TraditionalExamStatus.CONFIRMED
+        examRepository.save(exam)
+        val body = mapOf(
+            "studentIds" to listOf(ownLearner.id.toString()),
+            "reason" to "No previous score was captured",
+        )
+        val rows = objectMapper.readValue(
+            mockMvc.perform(
+                post("/traditional/exams/" + exam.id + "/edit-requests/batch")
+                    .header("Authorization", "Bearer " + token(classTeacher))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(body)),
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<EditRequestDto>::class.java,
+        )
+        check(rows.size == 1 && rows[0].studentId == ownLearner.id.toString()) { "no-score request rejected: ${rows.size}" }
+    }
+
+    @Test
+    fun `a non-owner confirmation does not submit the owner class`() {
+        val outsider = teacher("Outsider", "0755500030", null, "Grade 5")
+        confirmationRepository.save(TraditionalConfirmationEntity().apply {
+            this.examId = exam.id
+            teacherId = outsider.id
+            gradeLevel = "Buffalo"
+            confirmedAt = Instant.now()
+        })
+        val dto = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(dto.submittedClassCount == 0) { "outsider confirmation submitted the class: " + dto.submittedClassCount }
+    }
+
+    @Test
+    fun `denying an edit batch leaves the exam confirmed and grants nothing`() {
+        exam.status = TraditionalExamStatus.CONFIRMED
+        examRepository.save(exam)
+        val requested = objectMapper.readValue(
+            mockMvc.perform(
+                post("/traditional/exams/" + exam.id + "/edit-requests/batch")
+                    .header("Authorization", "Bearer " + token(classTeacher))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(mapOf(
+                        "studentIds" to listOf(ownLearner.id.toString()),
+                        "reason" to "Wrong learner",
+                    ))),
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<EditRequestDto>::class.java,
+        )
+        mockMvc.perform(
+            post("/traditional/edit-requests/batches/" + requested[0].batchId + "/deny")
+                .param("reason", "Keep the submitted scores")
+                .header("Authorization", "Bearer " + token(coordinator)),
+        ).andExpect(status().isOk)
+        check(examRepository.findById(exam.id).orElseThrow().status == TraditionalExamStatus.CONFIRMED) {
+            "denial must not reopen the exam"
+        }
+        mockMvc.perform(
+            get("/traditional/exams/" + exam.id + "/edit-permissions")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isOk).andExpect(content().json("[]"))
+    }
+
+    @Test
+    fun `pre-final edit requests wait for the coordinator audit window`() {
+        exam.status = TraditionalExamStatus.PRE_FINAL
+        examRepository.save(exam)
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/edit-requests/batch")
+                .header("Authorization", "Bearer " + token(classTeacher))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(mapOf(
+                    "studentIds" to listOf(ownLearner.id.toString()),
+                    "reason" to "Pre-final request must not enter the queue",
+                ))),
+        ).andExpect(status().isConflict)
+    }
+
+    @Test
+    fun `a corrected resubmission promotes the frozen exam back to confirmed`() {
+        exam.status = TraditionalExamStatus.IN_PROGRESS
+        examRepository.save(exam)
+        val reviewedAt = Instant.now().minusSeconds(60)
+        editRequestRepository.save(com.afrithecus.brainbox.api.traditional.entity.TraditionalEditRequestEntity().apply {
+            this.examId = exam.id
+            requesterId = classTeacher.id
+            studentId = ownLearner.id
+            subjectId = "*"
+            reason = "Wrong learner"
+            status = com.afrithecus.brainbox.api.traditional.model.TraditionalEditStatus.APPROVED
+            batchId = UUID.randomUUID()
+            this.reviewedAt = reviewedAt
+        })
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm").param("grade", "Buffalo")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isNoContent)
+        val dto = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(dto.status == TraditionalExamStatus.CONFIRMED) { "corrected resubmission stayed in progress: " + dto.status }
+        check(!dto.frozen && dto.correctionsCompleted) { "freeze did not clear after correction: " + dto.frozen }
+    }
+
+    @Test
+    fun `an approved edit batch freezes the exam until the class resubmits`() {
+        exam.status = TraditionalExamStatus.CONFIRMED
+        examRepository.save(exam)
+        val reviewedAt = Instant.now().minusSeconds(60)
+        editRequestRepository.save(com.afrithecus.brainbox.api.traditional.entity.TraditionalEditRequestEntity().apply {
+            this.examId = exam.id
+            requesterId = classTeacher.id
+            studentId = ownLearner.id
+            subjectId = "*"
+            reason = "Wrong learner"
+            status = com.afrithecus.brainbox.api.traditional.model.TraditionalEditStatus.APPROVED
+            batchId = UUID.randomUUID()
+            this.reviewedAt = reviewedAt
+        })
+        val frozen = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(frozen.frozen && frozen.frozenClassTags.contains("Buffalo")) { "freeze missing: $frozen" }
+        mockMvc.perform(post("/traditional/exams/" + exam.id + "/pre-final").header("Authorization", "Bearer " + token(coordinator)))
+            .andExpect(status().isConflict)
+
+        // The class teacher re-submits after the approval; the freeze clears.
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm").param("grade", "Buffalo")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isNoContent)
+        val thawed = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(!thawed.frozen) { "freeze did not clear: $thawed" }
+        // The other class is still outstanding; an explicit, audited override can advance.
+        mockMvc.perform(post("/traditional/exams/" + exam.id + "/pre-final")
+            .param("override", "true")
+            .param("reason", "Owner approved an early grade moderation window")
+            .header("Authorization", "Bearer " + token(coordinator)))
+            .andExpect(status().isOk)
+    }
 
     @Test
     fun `a coordinator correction after finalization reopens the session`() {

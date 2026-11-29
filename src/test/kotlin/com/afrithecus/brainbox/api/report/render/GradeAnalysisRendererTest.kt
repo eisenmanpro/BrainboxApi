@@ -108,7 +108,7 @@ class GradeAnalysisRendererTest {
         // "positions" extracts as "posions" until A14 fixes the font ligature (see class doc).
         assertTrue(page.contains("Classcomparison-subjectmeans"), page)
         assertTrue(page.contains("CLASSTEACHER"), page)
-        assertTrue(page.contains("GRADEMEAN"), page)
+        assertTrue(page.contains("GRADETOTAL"), page)
 
         // Rows are sorted by overall position, not by the payload order.
         val order = listOf("G5RHINO", "G5LION", "G5BUFFALO", "G5ELEPHANT", "G5CHEETAH").map { page.indexOf(it) }

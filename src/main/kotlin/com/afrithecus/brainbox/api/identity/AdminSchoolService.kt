@@ -669,8 +669,11 @@ class AdminSchoolService(
 
     private fun removeCoordinator(schoolId: UUID, actor: UserEntity, grade: String) {
         val holder = activeCoordinators(schoolId).firstOrNull { sameGrade(it.gradeLevel, grade) } ?: return
-        // Keep the class and grade rows: they stay a class teacher, they only lose the grade lead.
-        holder.subRole = SubRole.CTEACHER
+        // Keep the class when there is one. A subject teacher who coordinated without owning a
+        // class must fall back to an ordinary teacher, never to a classless CTEACHER.
+        val ownsClass = classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(holder.id).isNotEmpty()
+        holder.subRole = if (ownsClass) SubRole.CTEACHER else null
+        holder.gradeLevel = if (ownsClass) holder.gradeLevel else null
         userRepository.saveAndFlush(holder)
         auditLogService.record(schoolId, actor, "Removed coordinator for " + grade + ": " + holder.name)
     }
@@ -719,8 +722,11 @@ class AdminSchoolService(
         val currentHolder = coordinators.firstOrNull { sameGrade(it.gradeLevel, grade) }
         if (currentHolder?.id == teacher.id) return // already this grade's coordinator: idempotent
         if (currentHolder != null) {
-            // The previous holder returns to their class-teacher duties and keeps their class.
-            currentHolder.subRole = SubRole.CTEACHER
+            // The previous holder returns to their class-teacher duties when they own a class;
+            // a classless subject coordinator becomes a plain teacher.
+            val holderOwnsClass = classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(currentHolder.id).isNotEmpty()
+            currentHolder.subRole = if (holderOwnsClass) SubRole.CTEACHER else null
+            currentHolder.gradeLevel = if (holderOwnsClass) currentHolder.gradeLevel else null
             userRepository.saveAndFlush(currentHolder)
         }
         // Re-read after the demotion: under the school lock the grade must now be free.

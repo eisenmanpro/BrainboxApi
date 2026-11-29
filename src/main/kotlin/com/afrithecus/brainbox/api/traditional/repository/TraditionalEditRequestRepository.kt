@@ -12,4 +12,6 @@ interface TraditionalEditRequestRepository : JpaRepository<TraditionalEditReques
 
     /** Every request across a set of exams (the caller's scoped queue), newest first. */
     fun findAllByExamIdInOrderByCreatedAtDesc(examIds: Collection<UUID>): List<TraditionalEditRequestEntity>
+
+    fun findAllByBatchIdOrderByCreatedAtAsc(batchId: UUID): List<TraditionalEditRequestEntity>
 }

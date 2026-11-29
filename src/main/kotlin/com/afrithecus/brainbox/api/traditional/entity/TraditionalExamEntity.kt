@@ -106,4 +106,18 @@ class TraditionalExamEntity : BaseEntity() {
     /** When the class-teacher broadcast was sent; an outbox replay retries a missing one (F7-A7). */
     @Column(name = "broadcast_at")
     var broadcastAt: Instant? = null
+
+    /** Audit of an explicit advance despite outstanding class registers. */
+    @Column(name = "override_by")
+    var overrideBy: UUID? = null
+
+    @Column(name = "override_reason", columnDefinition = "text")
+    var overrideReason: String? = null
+
+    @Column(name = "override_at")
+    var overrideAt: Instant? = null
+
+    /** JSON array of class tags that were outstanding when the override was applied. */
+    @Column(name = "override_outstanding_class_tags", columnDefinition = "text")
+    var overrideOutstandingClassTags: String? = null
 }

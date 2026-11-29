@@ -1,11 +1,14 @@
 package com.afrithecus.brainbox.api.identity.web
 
 import com.afrithecus.brainbox.api.identity.AdminSchoolService
+import com.afrithecus.brainbox.api.identity.TeacherAssignmentService
+import com.afrithecus.brainbox.api.identity.TeacherRoleService
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import org.springframework.http.HttpHeaders
 import org.springframework.http.ResponseEntity
 import org.springframework.security.access.prepost.PreAuthorize
 import org.springframework.security.core.annotation.AuthenticationPrincipal
+import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
@@ -23,7 +26,11 @@ import org.springframework.web.bind.annotation.RestController
 @RestController
 @RequestMapping("/admin/schools")
 @PreAuthorize("hasAnyRole('ADMIN','ICT_ADMIN')")
-class AdminSchoolController(private val service: AdminSchoolService) {
+class AdminSchoolController(
+    private val service: AdminSchoolService,
+    private val teacherRoleService: TeacherRoleService,
+    private val teacherAssignmentService: TeacherAssignmentService,
+) {
 
     @GetMapping("/{schoolId}/analytics")
     fun analytics(
@@ -79,6 +86,66 @@ class AdminSchoolController(private val service: AdminSchoolService) {
         @AuthenticationPrincipal current: CurrentUser,
         @PathVariable schoolId: String,
     ): List<ManagedTeacherPayload> = service.managedTeachers(current, schoolId)
+
+    /**
+     * Promote/demote a teacher. NORMAL releases the owned class; CTEACHER keeps it; the
+     * coordinator step keeps it and demotes the previous holder. Credentials are never changed.
+     */
+    @PutMapping("/{schoolId}/teachers/{teacherId}/role")
+    fun changeTeacherRole(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable teacherId: String,
+        @RequestBody request: ChangeTeacherRoleRequest,
+    ): TeacherRoleChangePayload = teacherRoleService.changeRole(current, schoolId, teacherId, request)
+
+    @GetMapping("/{schoolId}/teachers/frozen")
+    fun frozenTeachers(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+    ): List<FrozenTeacherPayload> = teacherRoleService.frozenTeachers(current, schoolId)
+
+    @PostMapping("/{schoolId}/teachers/{teacherId}/unfreeze")
+    fun unfreezeTeacher(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable teacherId: String,
+        @RequestBody request: UnfreezeTeacherRequest,
+    ): TeacherRoleChangePayload = teacherRoleService.unfreeze(current, schoolId, teacherId, request)
+
+    @GetMapping("/{schoolId}/teachers/{teacherId}/teaching-assignments")
+    fun teachingAssignments(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable teacherId: String,
+    ): List<TeachingAssignmentPayload> = teacherAssignmentService.adminList(current, schoolId, teacherId)
+
+    @PostMapping("/{schoolId}/teachers/{teacherId}/teaching-assignments")
+    fun addTeachingAssignment(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable teacherId: String,
+        @RequestBody request: CreateTeachingAssignmentRequest,
+    ): List<TeachingAssignmentPayload> = teacherAssignmentService.adminCreate(current, schoolId, teacherId, request)
+
+    @PutMapping("/{schoolId}/teachers/{teacherId}/teaching-assignments/{classId}")
+    fun updateTeachingAssignment(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable teacherId: String,
+        @PathVariable classId: String,
+        @RequestBody request: UpdateTeachingAssignmentRequest,
+    ): List<TeachingAssignmentPayload> = teacherAssignmentService.adminUpdate(current, schoolId, teacherId, classId, request)
+
+    @DeleteMapping("/{schoolId}/teachers/{teacherId}/teaching-assignments/{classId}")
+    fun deleteTeachingAssignment(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable teacherId: String,
+        @PathVariable classId: String,
+    ) {
+        teacherAssignmentService.adminDelete(current, schoolId, teacherId, classId)
+    }
 
     /**
      * The school's learners for the admin audience picker (announcement targeting):

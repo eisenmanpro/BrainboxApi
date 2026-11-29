@@ -19,6 +19,7 @@ import com.afrithecus.brainbox.api.identity.SchoolConfigService
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.TeacherRoleInvariant
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -45,6 +46,7 @@ class AdminClassService(
     private val auditLogService: AuditLogService,
     private val classGroupRepository: ClassGroupRepository,
     private val classGroupMemberRepository: ClassGroupMemberRepository,
+    private val teacherRoleInvariant: TeacherRoleInvariant,
 ) {
 
     @Transactional
@@ -67,18 +69,16 @@ class AdminClassService(
         val name = requireName(request.name)
         val grade = requireGrade(request.gradeLevel)
         requireNameAvailable(schoolId, name, excludingId = null)
-        // teacher_classes.teacher_user_id is a NOT NULL foreign key to users; a school id
-        // cannot stand in for the owner (it used to, and class creation failed the FK). A
-        // class therefore starts with its class teacher, which the admin can reassign later.
-        val teacher = request.teacherUserId?.let { requireTeacher(schoolId, it) }
-            ?: throw invalidArgument("Select the class teacher for the new class")
+        // Ownership is nullable: a class can be created unassigned and a demoted class
+        // teacher releases it back to this pool. The admin can assign a teacher later.
+        val teacher = request.teacherUserId?.takeIf { it.isNotBlank() }?.let { requireTeacher(schoolId, it) }
         val entity = classRepository.save(TeacherClassEntity().apply {
             this.schoolId = schoolId
             this.name = name
             this.gradeLevel = grade
             this.subject = request.subject?.trim()?.takeIf { it.isNotEmpty() } ?: "General"
-            this.stream = request.stream?.trim()?.takeIf { it.isNotEmpty() }
-            teacherUserId = teacher.id
+            this.stream = request.stream?.trim()?.takeIf { value -> value.isNotEmpty() }
+            teacherUserId = teacher?.id
             isActive = true
         })
         schoolConfigService.syncClassCatalogue(schoolId)
@@ -107,7 +107,7 @@ class AdminClassService(
             removedNames = if (previousName.equals(entity.name, ignoreCase = true)) emptyList() else listOf(previousName),
         )
         auditLogService.record(schoolId, actor, "Updated class " + entity.name)
-        val teacher = userRepository.findById(entity.teacherUserId).orElse(null)
+        val teacher = entity.teacherUserId?.let { userRepository.findById(it).orElse(null) }
         return payload(entity, teacher, learnerCounts.count(entity.id))
     }
 
@@ -121,12 +121,13 @@ class AdminClassService(
         val previousTeacherId = entity.teacherUserId
         entity.teacherUserId = teacher.id
         classRepository.saveAndFlush(entity)
+        previousTeacherId?.takeIf { it != teacher.id }?.let { teacherRoleInvariant.normalizeById(it) }
         // Learners and marks stay attached to the class row, so the incoming teacher
         // inherits the roster automatically. Class chat groups are creator-owned, but a
         // group that targets the class's learners/parents belongs to the role: both the
         // outgoing and incoming class teacher keep access (messages keep their real
         // sender, so the new teacher never posts as the previous one).
-        val inheritedGroups = inheritClassGroups(previousTeacherId, teacher, entity.id)
+        val inheritedGroups = previousTeacherId?.let { inheritClassGroups(it, teacher, entity.id) } ?: 0
         schoolConfigService.syncClassCatalogue(schoolId)
         auditLogService.record(
             schoolId,
@@ -148,7 +149,10 @@ class AdminClassService(
         if (learners > 0) {
             throw conflict("This class still has " + learners + " learner(s). Move them to another class before deleting it.")
         }
+        val previousOwnerId = entity.teacherUserId
         classRepository.delete(entity)
+        classRepository.flush()
+        previousOwnerId?.let { teacherRoleInvariant.normalizeById(it) }
         schoolConfigService.syncClassCatalogue(schoolId, removedNames = listOf(entity.name))
         auditLogService.record(schoolId, actor, "Deleted class " + entity.name)
     }

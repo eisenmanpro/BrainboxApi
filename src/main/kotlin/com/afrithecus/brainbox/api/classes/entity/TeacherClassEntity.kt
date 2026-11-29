@@ -11,8 +11,8 @@ import java.util.UUID
 @Table(name = "teacher_classes")
 class TeacherClassEntity : BaseEntity() {
 
-    @Column(name = "teacher_user_id", nullable = false)
-    var teacherUserId: UUID = UUID.randomUUID()
+    @Column(name = "teacher_user_id")
+    var teacherUserId: UUID? = null
 
     @Column(name = "school_id")
     var schoolId: UUID? = null

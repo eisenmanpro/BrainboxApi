@@ -25,6 +25,8 @@ data class TeacherClassPayload(
     val subject: String,
     val studentCount: Int,
     val stream: String? = null,
+    /** Owner of the class; a normal teacher's subject class has another owner. */
+    val teacherId: String? = null,
 )
 
 data class AddStudentsRequest(

@@ -41,6 +41,7 @@ class ClassService(
     private val gradebookEntryRepository: GradebookEntryRepository,
     private val achievementsService: AchievementsService,
     private val cbcAnalytics: CbcAnalyticsService,
+    private val accessPolicy: TeacherAccessPolicy,
 ) {
 
     // ------------------------------------------------------------- teacher
@@ -66,7 +67,10 @@ class ClassService(
     @Transactional(readOnly = true)
     fun teacherClasses(teacher: UserEntity): List<TeacherClassPayload> {
         requireTeacher(teacher)
-        return classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(teacher.id).map(::toPayload)
+        // Owned class plus every class where the teacher has a subject assignment. The
+        // assignment rows are the same ones edited by the subjects CRUD, so a newly added
+        // subject class appears on the analytics/class selector without a code change.
+        return accessPolicy.classesForTeacher(teacher.id).map(::toPayload)
     }
 
     /**
@@ -163,6 +167,8 @@ class ClassService(
         ) {
             return clazz
         }
+        // A normal teacher reads the roster of a class where they teach at least one subject.
+        if (accessPolicy.canAuthor(teacher.id, clazz.id)) return clazz
         throw ApiException(ApiErrorCode.FORBIDDEN, "Not your class")
     }
 
@@ -189,6 +195,7 @@ class ClassService(
         // Memberships + roster-only learners: the count the roster screen already shows.
         studentCount = learnerCounts.count(clazz.id),
         stream = clazz.stream,
+        teacherId = clazz.teacherUserId?.toString(),
     )
 
     private fun toStudent(

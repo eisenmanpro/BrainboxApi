@@ -54,6 +54,7 @@ import com.afrithecus.brainbox.api.traditional.web.ClassGradeAnalysisDto
 import com.afrithecus.brainbox.api.traditional.web.CreateTraditionalExamRequest
 import com.afrithecus.brainbox.api.traditional.web.EditPermissionDto
 import com.afrithecus.brainbox.api.traditional.web.EditRequestDto
+import com.afrithecus.brainbox.api.traditional.web.BatchEditRequestDto
 import com.afrithecus.brainbox.api.traditional.web.ExamConfirmationStatusDto
 import com.afrithecus.brainbox.api.traditional.web.GradeCheckSummaryDto
 import com.afrithecus.brainbox.api.traditional.web.GradingBandDto
@@ -323,9 +324,9 @@ class TraditionalExamService(
                 if (exam.status != TraditionalExamStatus.IN_PROGRESS) {
                     throw conflict("Exam must be IN_PROGRESS before it can be CONFIRMED")
                 }
-                val tally = confirmationTally(exam.id)
-                if (tally.total == 0 || tally.confirmed != tally.total) {
-                    throw conflict("All teachers must confirm before the exam is CONFIRMED")
+                val allSubmitted = allClassesSubmitted(exam)
+                if (!allSubmitted) {
+                    throw conflict("All classes must submit before the exam is CONFIRMED")
                 }
                 exam.status = target
                 examRepository.save(exam)
@@ -348,7 +349,7 @@ class TraditionalExamService(
     fun confirmationStatus(current: CurrentUser, examIdRaw: String): ExamConfirmationStatusDto {
         requireStaffWriter(current)
         val exam = exam(current, examIdRaw)
-        val tally = confirmationTally(exam.id)
+        val tally = confirmationTally(exam)
         val names = userRepository.findAllById(tally.pending.mapNotNull { parseUuidOrNull(it) })
             .associate { it.id.toString() to it.name }
         return ExamConfirmationStatusDto(
@@ -436,12 +437,23 @@ class TraditionalExamService(
         // summary. Coordinators and ICT/platform admins keep the whole grade.
         val operator = user(current)
         val ownTags = if (current.role == Role.TEACHER) ownClassTags(operator.id) else emptySet()
-        val ownClassOnly = current.role == Role.TEACHER && ownTags.isNotEmpty() &&
+        // A class teacher may be capturing another class in the grade (the normal
+        // cross-class rule). Scope the summary to the class they are actually bound to,
+        // not to the class they own, or the card counts the wrong register.
+        val captureTag = if (current.role == Role.TEACHER) {
+            captureLockRepository.findByExamIdAndTeacherId(exam.id, current.userId)
+                ?.takeIf { !it.archived }?.classTag?.takeIf { it.isNotBlank() }
+        } else null
+        val scopedTags = captureTag?.let { setOf(it) } ?: ownTags
+        val ownClassOnly = current.role == Role.TEACHER && scopedTags.isNotEmpty() &&
             !gradeAuthority.isSchoolWide(operator) && !gradeAuthority.isCoordinator(operator)
-        val visibleClasses = if (ownClassOnly) classes.filter { it.classTag in ownTags } else classes
+        val visibleClasses = if (ownClassOnly) classes.filter { it.classTag in scopedTags } else classes
         val complete = visibleClasses.sumOf { it.completeStudents }
         val partial = visibleClasses.sumOf { it.partialStudents }
         val missing = visibleClasses.sumOf { it.missingStudents }
+        val sessionComplete = classes.sumOf { it.completeStudents }
+        val sessionPartial = classes.sumOf { it.partialStudents }
+        val sessionMissing = classes.sumOf { it.missingStudents }
         val myConfirmed = confirmationRepository.findAllByExamId(exam.id)
             .any { it.teacherId == current.userId && it.confirmedAt != null }
         return CaptureSummaryDto(
@@ -456,6 +468,10 @@ class TraditionalExamService(
             studentsWithEmptyFields = partial,
             studentsWithNoScores = missing,
             myConfirmed = myConfirmed,
+            sessionTotalStudents = sessionComplete + sessionPartial + sessionMissing,
+            sessionStudentsWithMarks = sessionComplete + sessionPartial,
+            sessionStudentsWithEmptyFields = sessionPartial,
+            sessionStudentsWithNoScores = sessionMissing,
             ownClassOnly = ownClassOnly,
             classes = visibleClasses,
         )
@@ -470,7 +486,7 @@ class TraditionalExamService(
         requireStaffReader(current)
         val exam = exam(current, examIdRaw)
         val target = request?.grade?.takeIf { it.isNotBlank() }
-        if (isOwnClass(current, target, exam.gradeLevel)) {
+        if (isOwnClass(current, target, exam.gradeLevel) && !canCaptureOwnClass(current)) {
             return ValidateAccessResponse(
                 allowed = false,
                 unverified = false,
@@ -481,16 +497,42 @@ class TraditionalExamService(
     }
 
     @Transactional
-    fun advanceToPreFinal(current: CurrentUser, examIdRaw: String): TraditionalExamDto {
+    fun advanceToPreFinal(
+        current: CurrentUser,
+        examIdRaw: String,
+        override: Boolean = false,
+        reason: String? = null,
+    ): TraditionalExamDto {
         val exam = exam(current, examIdRaw)
         requireCoordinatorForExam(current, exam)
         // Idempotent for the offline outbox: re-sending an applied transition is a no-op.
         if (TraditionalExamStatus.entries.indexOf(exam.status) >= TraditionalExamStatus.entries.indexOf(TraditionalExamStatus.PRE_FINAL)) {
             return examDto(exam, current)
         }
-        if (exam.status != TraditionalExamStatus.CONFIRMED) throw conflict("Exam must be CONFIRMED to advance to PRE_FINAL")
+        if (exam.status != TraditionalExamStatus.CONFIRMED && !(override && exam.status == TraditionalExamStatus.IN_PROGRESS)) {
+            throw conflict("Exam must be CONFIRMED to advance to PRE_FINAL")
+        }
+        val frozenTags = frozenClassTags(exam)
+        if (frozenTags.isNotEmpty()) {
+            throw conflict("Exam is frozen until " + frozenTags.joinToString(", ") + " resubmits")
+        }
         val rows = confirmationRepository.findAllByExamId(exam.id)
-        if (rows.isEmpty() || rows.any { it.confirmedAt == null }) throw conflict("All teachers must confirm before PRE_FINAL")
+        val (submittedClasses, totalClasses) = classSubmissionCounts(exam)
+        val allSubmitted = totalClasses == 0 || (submittedClasses >= totalClasses && rows.isNotEmpty() && rows.none { it.confirmedAt == null })
+        if (!allSubmitted) {
+            if (!override) {
+                throw conflict("All classes must submit before PRE_FINAL")
+            }
+            val overrideReason = reason?.trim().orEmpty()
+            if (overrideReason.length < 10) throw invalidArgument("An override reason of at least 10 characters is required")
+            val outstanding = teacherClassesForExam(exam)
+                .filter { cls -> classSubmissionAt(exam, confirmationRepository.findAllByExamId(exam.id), cls, teacherClassesForExam(exam).size) == null }
+                .map { it.name }
+            exam.overrideBy = current.userId
+            exam.overrideReason = overrideReason
+            exam.overrideAt = clock.instant()
+            exam.overrideOutstandingClassTags = mapper.writeValueAsString(outstanding)
+        }
         exam.status = TraditionalExamStatus.PRE_FINAL
         examRepository.save(exam)
         return examDto(exam, current)
@@ -511,7 +553,7 @@ class TraditionalExamService(
         val locks = captureLockRepository.findAllByExamId(exam.id).associateBy { it.classId }
         val marksByStudent = markRepository.findAllByExamId(exam.id).groupBy { it.studentId }
         val confirmations = confirmationRepository.findAllByExamId(exam.id)
-        val teachers = userRepository.findAllById(classes.map { it.teacherUserId }.distinct()).associateBy { it.id }
+        val teachers = userRepository.findAllById(classes.mapNotNull { it.teacherUserId }.distinct()).associateBy { it.id }
         val students = studentsForExam(exam)
         return classes.map { cls ->
             val lock = locks[cls.id]
@@ -523,14 +565,12 @@ class TraditionalExamService(
             }
             // A class register may be submitted by its own teacher, a coordinator or an
             // ICT admin; confirmations therefore carry the class tag, not only the
-            // class teacher's id. Fall back to the legacy teacher-id row for old data.
-            val submittedAt = confirmations
-                .filter { it.confirmedAt != null && (it.gradeLevel == cls.name || it.teacherId == cls.teacherUserId) }
-                .mapNotNull { it.confirmedAt }
-                .maxOrNull()
+            // class teacher's id. The teacher-id fallback is legacy-only and safe only
+            // when the exam has one class.
+            val submittedAt = classSubmissionAt(exam, confirmations, cls, classes.size)
             ClassSubmissionDto(
                 classTag = cls.name,
-                teacherId = cls.teacherUserId.toString(),
+                teacherId = cls.teacherUserId?.toString(),
                 teacherName = teachers[cls.teacherUserId]?.name,
                 submitted = submittedAt != null,
                 submittedAt = submittedAt?.toEpochMilli(),
@@ -702,11 +742,11 @@ class TraditionalExamService(
     }
 
     @Transactional(readOnly = true)
-    fun students(current: CurrentUser, examIdRaw: String, grade: String?): List<StudentDto> {
+    fun students(current: CurrentUser, examIdRaw: String, grade: String?, readOnly: Boolean = false): List<StudentDto> {
         requireStaffWriter(current)
         val exam = exam(current, examIdRaw)
         val target = grade?.takeIf { it.isNotBlank() } ?: exam.gradeLevel
-        if (isOwnClass(current, target, exam.gradeLevel)) {
+        if (!readOnly && isOwnClass(current, target, exam.gradeLevel) && !canCaptureOwnClass(current) && !hasAnyEditPermission(exam.id, current.userId)) {
             throw ApiException(ApiErrorCode.FORBIDDEN, "A class teacher cannot capture marks for their own class")
         }
         return studentsInScope(exam, target).map(::studentDto)
@@ -722,6 +762,7 @@ class TraditionalExamService(
         requireStaffReader(current)
         val exam = exam(current, examIdRaw)
         val lock = captureLockRepository.findByExamIdAndTeacherId(exam.id, current.userId)
+            ?.takeIf { !it.archived }
         val lockedClassId = lock?.classId?.toString()
         val lockedClassName = lock?.classTag?.takeIf { it.isNotBlank() }
         val schoolId = exam.schoolId
@@ -747,12 +788,12 @@ class TraditionalExamService(
             )
         }
         val classById = allClasses.associateBy { it.id }
-        val teachers = userRepository.findAllById(allClasses.map { it.teacherUserId }.distinct())
+        val teachers = userRepository.findAllById(allClasses.mapNotNull { it.teacherUserId }.distinct())
             .associateBy { it.id }
         // A class already held by another teacher is reported on every row, including
         // the caller's own locked row, so the web can name who holds the unavailable class.
         val otherLocks = captureLockRepository.findAllByExamId(exam.id)
-            .filter { it.teacherId != current.userId }
+            .filter { it.teacherId != current.userId && !it.archived }
             .associateBy { it.classId }
         val lockTeachers = userRepository.findAllById(otherLocks.values.map { it.teacherId }.distinct())
             .associateBy { it.id }
@@ -761,22 +802,25 @@ class TraditionalExamService(
             val teacher = lockTeachers[row.teacherId]?.name
             if (name != null && teacher != null) name to teacher else null
         }
-        // The caller's own class is never a capture target (this page belongs to the
-        // class teacher; someone else in the grade captures it).
-        val candidates = allClasses.filter { !isOwnClass(current, it.name, exam.gradeLevel) }
-        if (lock != null) {
+        // The caller's own class is a normal capture target for a coordinator (they must
+        // capture and submit their own register too); an ordinary class teacher gets it
+        // only through an approved learner-scoped correction.
+        val ownEdit = hasAnyEditPermission(exam.id, current.userId)
+        val ownAllowed = canCaptureOwnClass(current)
+        val candidates = allClasses.filter { !isOwnClass(current, it.name, exam.gradeLevel) || ownEdit || ownAllowed }
+        if (lock != null && !ownEdit && !ownAllowed) {
             val locked = classById[lock.classId] ?: return emptyList()
             return listOf(
                 TraditionalClassDto(
                     classId = locked.id.toString(),
                     name = locked.name,
                     gradeLevel = locked.gradeLevel,
-                    teacherId = locked.teacherUserId.toString(),
+                    teacherId = locked.teacherUserId?.toString(),
                     teacherName = teachers[locked.teacherUserId]?.name,
                     allowed = true,
                     lockedClassId = lockedClassId,
                     lockedClassName = lockedClassName,
-                    archived = lock?.archived == true,
+                    archived = lock.archived,
                     otherClassName = otherHolder?.first,
                     otherClassTeacherName = otherHolder?.second,
                 )
@@ -788,7 +832,7 @@ class TraditionalExamService(
                 classId = cls.id.toString(),
                 name = cls.name,
                 gradeLevel = cls.gradeLevel,
-                teacherId = cls.teacherUserId.toString(),
+                teacherId = cls.teacherUserId?.toString(),
                 teacherName = teachers[cls.teacherUserId]?.name,
                 allowed = other == null,
                 lockedClassId = lockedClassId,
@@ -823,10 +867,11 @@ class TraditionalExamService(
         if (!clazz.gradeLevel.equals(exam.gradeLevel, ignoreCase = true)) {
             throw invalidArgument("That class is not in the exam's grade")
         }
-        if (isOwnClass(current, clazz.name, exam.gradeLevel)) {
+        if (isOwnClass(current, clazz.name, exam.gradeLevel) && !canCaptureOwnClass(current)) {
             throw ApiException(ApiErrorCode.FORBIDDEN, "You cannot capture scores for your own class")
         }
         val existing = captureLockRepository.findByExamIdAndTeacherId(exam.id, current.userId)
+            ?.takeIf { !it.archived }
         if (existing != null) {
             if (existing.classId != clazz.id) {
                 val locked = existing.classTag.trim().ifEmpty { "one class" }
@@ -835,7 +880,7 @@ class TraditionalExamService(
             return boundClassDto(current, clazz, exam)
         }
         val other = captureLockRepository.findAllByExamId(exam.id)
-            .firstOrNull { it.classId == clazz.id && it.teacherId != current.userId }
+            .firstOrNull { it.classId == clazz.id && it.teacherId != current.userId && !it.archived }
         if (other != null) {
             val name = userRepository.findById(other.teacherId).orElse(null)?.name ?: "Another teacher"
             throw conflict(name + " is already filling the scores for " + clazz.name)
@@ -852,13 +897,14 @@ class TraditionalExamService(
     }
 
     private fun boundClassDto(current: CurrentUser, clazz: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity, exam: TraditionalExamEntity): TraditionalClassDto {
-        val classTeacher = userRepository.findById(clazz.teacherUserId).orElse(null)
+        val classTeacher = clazz.teacherUserId?.let { userRepository.findById(it).orElse(null) }
         val lock = captureLockRepository.findByExamIdAndTeacherId(exam.id, current.userId)
+            ?.takeIf { !it.archived }
         return TraditionalClassDto(
             classId = clazz.id.toString(),
             name = clazz.name,
             gradeLevel = clazz.gradeLevel,
-            teacherId = clazz.teacherUserId.toString(),
+            teacherId = clazz.teacherUserId?.toString(),
             teacherName = classTeacher?.name,
             allowed = true,
             lockedClassId = lock?.classId?.toString(),
@@ -968,7 +1014,7 @@ class TraditionalExamService(
                     throw invalidArgument("The learner is not a member of that class")
                 }
             }
-            if (ownClasses.isNotEmpty() && !(coordinatorOperator && reviewStage)) {
+            if (ownClasses.isNotEmpty() && !coordinatorOperator) {
                 val student = userRepository.findById(studentId).orElse(null)
                 if (student != null && ownClasses.any { it.equals(classTagOf(student, exam), ignoreCase = true) }) {
                     throw ApiException(ApiErrorCode.FORBIDDEN, "You cannot capture marks for your own class")
@@ -1042,7 +1088,16 @@ class TraditionalExamService(
             (exam.status == TraditionalExamStatus.FINALIZED && coordinatorOperator)
         ) {
             if (exam.status == TraditionalExamStatus.CONFIRMED || exam.status == TraditionalExamStatus.FINALIZED) {
+                // Reopen only the confirmation(s) affected by this correction. Clearing every
+                // class's confirmation made one teacher's edit silently undo the whole grade's
+                // submissions.
+                val affectedTags = entries.mapNotNull { entry ->
+                    entry.classId?.let { raw -> parseUuidOrNull(raw)?.let { teacherClassRepository.findById(it).orElse(null)?.name } }
+                }.toSet()
                 val confirmations = confirmationRepository.findAllByExamId(exam.id)
+                    .filter { row ->
+                        row.teacherId == operator.id || affectedTags.any { tag -> row.gradeLevel.equals(tag, ignoreCase = true) }
+                    }
                 confirmations.forEach { it.confirmedAt = null }
                 confirmationRepository.saveAll(confirmations)
             }
@@ -1068,7 +1123,11 @@ class TraditionalExamService(
         // A confirm replayed after publication is a no-op, not an error: the client
         // outbox retries lifecycle steps and must not get stuck on an applied one.
         if (exam.status == TraditionalExamStatus.PUBLISHED) return
-        val target = grade?.takeIf { it.isNotBlank() } ?: exam.gradeLevel
+        val requestedTarget = grade?.takeIf { it.isNotBlank() } ?: exam.gradeLevel
+        // Legacy clients confirm with the grade label. When the teacher owns exactly one
+        // class in this grade, make that row class-scoped so it cannot be read as a
+        // submission for another class or for the whole grade.
+        val target = normalizeConfirmationTarget(exam, current, requestedTarget)
         val now = clock.instant()
         val rows = confirmationRepository.findAllByExamId(exam.id)
         val existing = rows.firstOrNull { it.teacherId == current.userId && it.gradeLevel == target }
@@ -1089,11 +1148,15 @@ class TraditionalExamService(
             }
             markRepository.saveAll(gradeMarks)
         }
-        // Promote only once every teacher of record has confirmed, not merely every
-        // existing confirmation row: a teacher who entered marks but has not confirmed
-        // must keep the exam open (the client gates on totalTeachers == confirmedCount).
-        val tally = confirmationTally(exam.id)
-        if (exam.status == TraditionalExamStatus.IN_PROGRESS && tally.total > 0 && tally.confirmed == tally.total) {
+        // Promote only when every class register has submitted. Counting teacher ids
+        // is not enough: two teachers can confirm the same class while another class
+        // has no submission at all. A class with an approved correction also moves the
+        // session to CONFIRMED once its corrected register is re-submitted: the
+        // coordinator must advance it, not sit in the frozen/in-progress capture loop.
+        val allSubmitted = allClassesSubmitted(exam)
+        val correctedClass = studentIds.isNotEmpty() && editRequestRepository.findAllByExamIdOrderByCreatedAtDesc(exam.id)
+            .any { it.status == TraditionalEditStatus.APPROVED && it.studentId in studentIds }
+        if (exam.status == TraditionalExamStatus.IN_PROGRESS && (allSubmitted || correctedClass)) {
             exam.status = TraditionalExamStatus.CONFIRMED
             examRepository.save(exam)
         }
@@ -1212,7 +1275,7 @@ class TraditionalExamService(
         val subjectAverages = marks.groupBy { it.subjectId }.mapValues { (_, rows) -> rows.mapNotNull { it.percentage }.average() }
         val gradeDistribution = marks.mapNotNull { it.gradeBand }.groupingBy { it }.eachCount()
         val classComparison = classComparison(exam, byStudent.keys, studentPercentages)
-        val tally = confirmationTally(exam.id)
+        val tally = confirmationTally(exam)
         return TraditionalExamAnalyticsDto(
             examId = publicExamId(exam),
             examTitle = exam.title,
@@ -1238,7 +1301,7 @@ class TraditionalExamService(
     @Transactional(readOnly = true)
     fun gradeWideRanking(current: CurrentUser, examIdRaw: String): List<StudentGradeRowDto> {
         requireStaffReader(current)
-        return gradeTable(exam(current, examIdRaw))
+        return reportGradeTable(exam(current, examIdRaw))
     }
 
     /**
@@ -1248,7 +1311,7 @@ class TraditionalExamService(
     @Transactional(readOnly = true)
     fun perClassRankings(current: CurrentUser, examIdRaw: String): Map<String, List<StudentGradeRowDto>> {
         requireStaffReader(current)
-        return gradeTable(exam(current, examIdRaw))
+        return reportGradeTable(exam(current, examIdRaw))
             .groupBy { it.classTag }
             .toSortedMap()
             .mapValues { (_, classRows) -> classRows.rankedWithinClass() }
@@ -1271,40 +1334,68 @@ class TraditionalExamService(
     fun gradeAnalysis(current: CurrentUser, examIdRaw: String): TraditionalGradeAnalysisDto {
         requireStaffReader(current)
         val exam = exam(current, examIdRaw)
-        val view = analysisView(exam)
-        val subjects = view.subjects
-        val table = gradeTable(exam)
+        // Grade analysis is a printable report, not the analysis snapshot: use the
+        // raw capture table so finalisation's omit/REPLACE policy cannot create
+        // synthetic marks or remove learners from this PDF.
+        val subjects = subjectRepository.findAllByExamIdOrderByOrderIndexAsc(exam.id)
+        val table = reportGradeTable(exam)
         if (table.isEmpty()) throw notFound("No marks recorded for this exam")
-        // Complete learners = every subject present and no zero subject total. A zero
-        // component inside a combined subject is a data-quality flag for D15, not a reason
-        // to hide the learner (§2.5B); the subject total is still a real mark there.
+        // Complete = every required subject has a positive mark. Optional subjects may be
+        // absent without excluding the learner; when present they are counted in totals/means.
+        val requiredSubjects = subjects.filter { !it.isOptional }
         val complete = table.filter { row ->
-            row.subjects.size >= subjects.size && row.subjects.none { it.rawScore == 0 }
+            requiredSubjects.all { subject ->
+                row.subjects.any { it.subjectName.equals(subject.name, ignoreCase = true) && it.rawScore > 0 }
+            }
         }
         if (complete.isEmpty()) throw notFound("No complete marks recorded for this exam")
-        // Percentages come from the mark rows so the class and grade means use the same
-        // percentage measure as the lists (D17), keyed by subject id to be name-collision safe.
+        // Report columns: combined subjects expose each component and the combined subject,
+        // so grade analysis is detailed at both levels.
+        val analysisSubjectNames = subjects.flatMap { subject ->
+            if (subject.subjectType == TraditionalSubjectType.COMBINED) {
+                subjectComponentDtos(subject).map { it.name } + subject.name
+            } else {
+                listOf(subject.name)
+            }
+        }
         val subjectMaxById = subjects.associate { it.subjectId to it.maxScore }
-        val marksByStudent = view.marks.groupBy { it.studentId }
+        val marksByStudent = markRepository.findAllByExamId(exam.id).groupBy { it.studentId }
         val percentagesByStudent = complete.associate { row ->
             val studentId = UUID.fromString(row.studentId)
             studentId to marksByStudent[studentId].orEmpty().associate { mark ->
                 mark.subjectId to (mark.percentage ?: percentage(mark.rawScore, subjectMaxById[mark.subjectId] ?: exam.maxScore))
             }
         }
-        // Page-1 subject means in exam subject order (§2.5D): percentage mean over the same
-        // complete learners the lists use. These keys are what the renderer prints.
+        val reportPercentagesByStudent = complete.associate { row ->
+            val studentId = UUID.fromString(row.studentId)
+            val marks = marksByStudent[studentId].orEmpty()
+            val values = LinkedHashMap<String, Double>()
+            marks.forEach { mark ->
+                val subject = subjects.firstOrNull { it.subjectId == mark.subjectId } ?: return@forEach
+                val pct = mark.percentage ?: percentage(mark.rawScore, subjectMaxById[mark.subjectId] ?: exam.maxScore)
+                values[subject.name] = pct
+                if (subject.subjectType == TraditionalSubjectType.COMBINED) {
+                    val componentScores = parseComponentScores(mark.componentScores)
+                    subjectComponentDtos(subject).forEach { component ->
+                        val score = componentScores[component.componentId] ?: 0
+                        values[component.name] = percentage(score, component.maxScore)
+                    }
+                }
+            }
+            studentId to values
+        }
+        // Page-1 subject means in exam subject order (§2.5D), expanded to component columns.
         val gradeSubjectMeans = LinkedHashMap<String, Double>()
-        subjects.forEach { subject ->
-            val values = percentagesByStudent.values.mapNotNull { it[subject.subjectId] }
-            gradeSubjectMeans[subject.name] = round2(if (values.isEmpty()) 0.0 else values.average())
+        analysisSubjectNames.forEach { name ->
+            val values = reportPercentagesByStudent.values.mapNotNull { it[name] }
+            gradeSubjectMeans[name] = round2(if (values.isEmpty()) 0.0 else values.average())
         }
         val teacherNames = classTeacherNames(exam)
         val summaries = complete.groupBy { it.classTag }.map { (classTag, rows) ->
             val subjectAverages = LinkedHashMap<String, Double>()
-            subjects.forEach { subject ->
-                val values = rows.mapNotNull { percentagesByStudent[UUID.fromString(it.studentId)]?.get(subject.subjectId) }
-                if (values.isNotEmpty()) subjectAverages[subject.name] = round2(values.average())
+            analysisSubjectNames.forEach { name ->
+                val values = rows.mapNotNull { reportPercentagesByStudent[UUID.fromString(it.studentId)]?.get(name) }
+                if (values.isNotEmpty()) subjectAverages[name] = round2(values.average())
             }
             ClassGradeAnalysisDto(
                 classTag = classTag,
@@ -1318,7 +1409,7 @@ class TraditionalExamService(
         }
         // Subject and overall positions are unique sequential, mean desc then class name asc
         // (§2.5D/G tie rule), and follow the exam subject order rather than map iteration (F29).
-        val keys = subjects.map { it.name }
+        val keys = analysisSubjectNames
         val positions = keys.associateWith { key ->
             summaries.filter { it.subjectAverages.containsKey(key) }
                 .sortedWith(compareByDescending<ClassGradeAnalysisDto> { it.subjectAverages[key] ?: 0.0 }.thenBy { it.classTag })
@@ -1457,6 +1548,158 @@ class TraditionalExamService(
         return rows.filter { it.requesterId == user.id }
     }
 
+    /**
+     * A class teacher selects several learners on the edit-request page. One row is
+     * created per learner (subject "*" means the whole learner row), sharing a batch id
+     * so the coordinator reviews and decides the whole selection once.
+     */
+    @Transactional
+    fun requestEditBatch(current: CurrentUser, examIdRaw: String, request: BatchEditRequestDto): List<EditRequestDto> {
+        requireEditRequester(current)
+        val exam = exam(current, examIdRaw)
+        if (exam.status == TraditionalExamStatus.PUBLISHED) {
+            throw conflict("Published exam marks are immutable")
+        }
+        if (exam.status == TraditionalExamStatus.PENDING || exam.status == TraditionalExamStatus.IN_PROGRESS) {
+            throw conflict("Submit the marks before requesting an edit")
+        }
+        requireEditRequestWindow(exam)
+        val studentIds = request.studentIds.map { parseUuid(it, "student id") }.distinct()
+        if (studentIds.isEmpty()) throw invalidArgument("Choose at least one learner")
+        val reason = request.reason?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "Teacher requested edit access for selected learners."
+        val batchId = UUID.randomUUID()
+        val rows = studentIds.map { studentId ->
+            verifyEditRequesterTeaches(current, exam, studentId)
+            TraditionalEditRequestEntity().apply {
+                this.examId = exam.id
+                requesterId = current.userId
+                this.studentId = studentId
+                subjectId = "*"
+                oldScore = 0
+                newScore = 0
+                this.reason = reason.take(300)
+                status = TraditionalEditStatus.PENDING
+                this.batchId = batchId
+            }
+        }
+        editRequestRepository.saveAll(rows)
+        notifyEditReviewers(current, exam)
+        return rows.map { editRequestDto(it, publicExamId(exam)) }
+    }
+
+    @Transactional
+    fun approveEditBatch(current: CurrentUser, batchIdRaw: String, coordinatorId: String?): List<EditRequestDto> {
+        val batchId = parseUuid(batchIdRaw, "batch id")
+        val rows = editRequestRepository.findAllByBatchIdOrderByCreatedAtAsc(batchId)
+        if (rows.isEmpty()) throw notFound("Edit request batch not found")
+        val exam = examRepository.findById(rows.first().examId).orElse(null)
+            ?: throw notFound("Exam not found")
+        requireCoordinatorForExam(current, exam)
+        if (rows.any { it.status == TraditionalEditStatus.DENIED }) {
+            throw conflict("One or more requests in this batch were already denied")
+        }
+        if (rows.all { it.status == TraditionalEditStatus.APPROVED }) {
+            return rows.map { editRequestDto(it, publicExamId(exam)) }
+        }
+        val now = clock.instant()
+        rows.forEach {
+            it.status = TraditionalEditStatus.APPROVED
+            it.reviewedBy = coordinatorId?.let { id -> parseUuidOrNull(id) } ?: current.userId
+            it.reviewedAt = now
+        }
+        editRequestRepository.saveAll(rows)
+        if (exam.status != TraditionalExamStatus.PUBLISHED) {
+            exam.status = TraditionalExamStatus.IN_PROGRESS
+            exam.analyticsSnapshot = null
+            examRepository.save(exam)
+            // Approval reopens the class register, so clear every confirmation for that
+            // class, not just the requester's row. Otherwise another teacher/coordinator
+            // who confirmed the same class leaves it looking submitted while frozen.
+            val affectedTags = studentsForExam(exam).associate { it.id to classTagOf(it, exam) }
+                .let { tags -> rows.mapNotNull { tags[it.studentId] }.toSet() }
+            confirmationRepository.findAllByExamId(exam.id)
+                .filter { it.teacherId == rows.first().requesterId || affectedTags.any { tag -> it.gradeLevel.equals(tag, ignoreCase = true) } }
+                .forEach { it.confirmedAt = null }
+            confirmationRepository.flush()
+        }
+        val teacherId = rows.first().requesterId
+        rows.map { it.studentId }.distinct().forEach { studentId ->
+            grantPermission(current, exam.id, studentId, teacherId)
+        }
+        notify(
+            teacherId,
+            "Edit request approved",
+            "Your edit request for " + rows.size + " learner" + (if (rows.size == 1) "" else "s") +
+                " was approved. The exam is open again; correct the marks and submit.",
+            "teacher-mark-entry?examId=" + publicExamId(exam),
+            "Open capture",
+            "HIGH",
+            "HIGH",
+        )
+        return rows.map { editRequestDto(it, publicExamId(exam)) }
+    }
+
+    @Transactional
+    fun denyEditBatch(current: CurrentUser, batchIdRaw: String, coordinatorId: String?, reason: String?): List<EditRequestDto> {
+        val batchId = parseUuid(batchIdRaw, "batch id")
+        val rows = editRequestRepository.findAllByBatchIdOrderByCreatedAtAsc(batchId)
+        if (rows.isEmpty()) throw notFound("Edit request batch not found")
+        val exam = examRepository.findById(rows.first().examId).orElse(null)
+            ?: throw notFound("Exam not found")
+        requireCoordinatorForExam(current, exam)
+        if (rows.any { it.status == TraditionalEditStatus.APPROVED }) {
+            throw conflict("One or more requests in this batch were already approved")
+        }
+        val now = clock.instant()
+        val comment = reason?.trim()?.takeIf { it.isNotEmpty() }
+        rows.forEach {
+            it.status = TraditionalEditStatus.DENIED
+            it.reviewedBy = coordinatorId?.let { id -> parseUuidOrNull(id) } ?: current.userId
+            it.reviewedAt = now
+            it.coordinatorComment = comment
+        }
+        editRequestRepository.saveAll(rows)
+        notify(
+            rows.first().requesterId,
+            "Edit request denied",
+            "Your edit request was denied" + (comment?.let { ": " + it } ?: "."),
+            examRoute(exam),
+            "View exam",
+            "HIGH",
+            "HIGH",
+        )
+        return rows.map { editRequestDto(it, publicExamId(exam)) }
+    }
+
+    @Transactional(readOnly = true)
+    fun myEditPermissions(current: CurrentUser, examIdRaw: String): List<String> {
+        requireStaffReader(current)
+        val exam = exam(current, examIdRaw)
+        val now = clock.instant()
+        return editPermissionRepository.findAllByExamIdAndTeacherIdOrderByGrantedAtDesc(exam.id, current.userId)
+            .filter { !it.used && it.expiresAt.isAfter(now) }
+            .map { it.studentId.toString() }
+            .distinct()
+    }
+
+    /**
+     * Pre-final is still the coordinator's confirmation phase. A class teacher may
+     * request an edit only after finalisation has opened the audit window, and only
+     * while that window is still live.
+     */
+    private fun requireEditRequestWindow(exam: TraditionalExamEntity) {
+        when (exam.status) {
+            TraditionalExamStatus.PRE_FINAL -> throw conflict("Wait for the coordinator to finalise this exam and open the audit window")
+            TraditionalExamStatus.FINALIZED -> {
+                val deadline = exam.auditDeadlineAt
+                    ?: throw conflict("The audit window is not open")
+                if (!deadline.isAfter(clock.instant())) throw conflict("The audit window has closed")
+            }
+            else -> Unit
+        }
+    }
+
     @Transactional
     fun requestEdit(current: CurrentUser, examIdRaw: String, request: EditRequestDto): EditRequestDto {
         requireEditRequester(current)
@@ -1488,6 +1731,7 @@ class TraditionalExamService(
         if (exam.status == TraditionalExamStatus.PENDING || exam.status == TraditionalExamStatus.IN_PROGRESS) {
             throw conflict("Submit the marks before requesting an edit")
         }
+        requireEditRequestWindow(exam)
         if (request.reason.isBlank()) throw invalidArgument("An edit reason is required")
         val subject = subjectRepository.findAllByExamIdOrderByOrderIndexAsc(exam.id)
             .firstOrNull { it.subjectId == request.subjectId }
@@ -1527,6 +1771,11 @@ class TraditionalExamService(
         // panel which nobody remembers to open. Grade coordinators for this exam's grade
         // and the school's ICT admins are the reviewers; a self-requesting reviewer is
         // excluded because they already see the confirmation on screen.
+        notifyEditReviewers(current, exam)
+        return editRequestDto(row, publicExamId(row.examId))
+    }
+
+    private fun notifyEditReviewers(current: CurrentUser, exam: TraditionalExamEntity) {
         val reviewers = mutableSetOf<UUID>()
         exam.schoolId?.let { schoolId ->
             userRepository.findAllBySchoolIdAndSubRoleAndIsActiveTrue(schoolId, SubRole.GRADE_COORDINATOR)
@@ -1540,13 +1789,12 @@ class TraditionalExamService(
                 reviewerId,
                 "New edit request",
                 "A teacher requested a score correction for " + exam.title + ". Review and decide.",
-                examRoute(exam),
-                "Review request",
+                "coordinator-panel?tab=requests",
+                "Review requests",
                 "HIGH",
                 "HIGH",
             )
         }
-        return editRequestDto(row, publicExamId(row.examId))
     }
 
     @Transactional
@@ -1581,8 +1829,8 @@ class TraditionalExamService(
             row.requesterId,
             "Edit request approved",
             "Your edit request for " + row.subjectId + " was approved. The exam is open again; correct the mark and submit it.",
-            if (exam != null) examRoute(exam) else examRoute(row.examId),
-            "Open exam",
+            "teacher-mark-entry?examId=" + publicExamId(row.examId),
+            "Open capture",
             "HIGH",
             "HIGH",
         )
@@ -1698,12 +1946,16 @@ class TraditionalExamService(
      * an exam; the client gates auto-promotion on totalTeachers == confirmedCount,
      * so the server must count the teachers who actually have marks at stake.
      */
-    private fun confirmationTally(examId: UUID): ConfirmationTally {
-        val confirmations = confirmationRepository.findAllByExamId(examId)
+    private fun confirmationTally(exam: TraditionalExamEntity): ConfirmationTally {
+        val confirmations = confirmationRepository.findAllByExamId(exam.id)
         val confirmed = confirmations.filter { it.confirmedAt != null }.map { it.teacherId }.toSet()
         val pending = confirmations.filter { it.confirmedAt == null }.map { it.teacherId }.toSet()
-        val authors = markRepository.findAllByExamId(examId).mapNotNull { it.enteredBy }.toSet()
-        val all = authors + confirmed + pending
+        val authors = markRepository.findAllByExamId(exam.id).mapNotNull { it.enteredBy }.toSet()
+        // Every class teacher of record is a confirmer even before they have entered a
+        // mark. Counting only mark authors/confirmation rows let the first teacher's
+        // submit promote the whole exam while the coordinator's own class was untouched.
+        val classTeachers = teacherClassesForExam(exam).mapNotNull { it.teacherUserId }.toSet()
+        val all = authors + confirmed + pending + classTeachers
         return ConfirmationTally(
             total = all.size,
             confirmed = all.count { it in confirmed },
@@ -1798,15 +2050,16 @@ class TraditionalExamService(
             examRepository.findAll().sortedByDescending { it.createdAt }
         }
         if (user.role != Role.TEACHER || gradeAuthority.isSchoolWide(user)) return schoolScoped
-        // A coordinator sees their own grade plus any grade they actually teach; a plain
-        // teacher keeps the legacy view of the grades they own a class in.
-        val grades = gradeAuthority.teachingGrades(user.id) +
-            listOfNotNull(gradeAuthority.coordinatorGrade(user))
-        if (grades.isEmpty()) {
-            return if (gradeAuthority.isCoordinator(user)) emptyList() else schoolScoped
-        }
-        val normalized = grades.map { it.lowercase() }.toSet()
-        return schoolScoped.filter { it.gradeLevel.trim().lowercase() in normalized }
+        // Paper exams are grade scoped for every teaching account (owner decision):
+        // a class teacher and a coordinator both see only the grade on their account.
+        // Owning or teaching a class in another grade does not widen the list. Only a
+        // legacy teacher with no grade on record falls back to the grades of the
+        // classes they own; with neither, no sessions are listed (never the school).
+        val ownGrade = user.gradeLevel?.takeIf { it.isNotBlank() }?.let(::canonicalGrade)
+        val grades = ownGrade?.let { setOf(it) } ?: gradeAuthority.teachingGrades(user.id)
+        if (grades.isEmpty()) return emptyList()
+        val normalized = grades.map { canonicalGrade(it).lowercase() }.toSet()
+        return schoolScoped.filter { canonicalGrade(it.gradeLevel).lowercase() in normalized }
     }
 
     private fun resolveReportStudent(current: CurrentUser, studentIdRaw: String?): UserEntity {
@@ -1845,9 +2098,17 @@ class TraditionalExamService(
         }
         val totalScore = subjectResults.sumOf { it.rawScore }
         val totalPercentage = subjectResults.sumOf { it.percentage }
-        val overallPercentage = TraditionalGradingBands.meanPercentage(totalPercentage, subjectResults.size)
+        // Optional subjects are not required: a learner who did not sit one is complete and
+        // the blank optional must not deflate the mean. Required subjects always count, even
+        // when the learner is partial, so a missing required subject cannot inflate the mean.
+        val requiredCount = subjects.values.count { !it.isOptional }
+        val optionalCount = subjects.values.count { subject ->
+            subject.isOptional && marks.any { it.subjectId == subject.subjectId && it.rawScore > 0 }
+        }
+        val subjectCount = (requiredCount + optionalCount).coerceAtLeast(1)
+        val overallPercentage = TraditionalGradingBands.meanPercentage(totalPercentage, subjectCount)
         val classTag = classTagOf(student, exam)
-        val cohort = gradeTable(exam).filter { it.classTag == classTag }
+        val cohort = reportGradeTable(exam).filter { it.classTag == classTag }
         val ordered = cohort.sortedByDescending { it.totalPercentage }
         val position = ordered.indexOfFirst { it.studentId == student.id.toString() }.let { if (it < 0) 0 else it + 1 }
         val school = exam.schoolId?.let { schoolRepository.findById(it).orElse(null) } ?: student.schoolId?.let { schoolRepository.findById(it).orElse(null) }
@@ -1865,7 +2126,7 @@ class TraditionalExamService(
             // D17/G1.4: the overall level is the band of the MEAN percentage, not of the raw
             // score total (raw thresholds were sized for a five-subject total and printed
             // "44.5 % · Grade EE" on an eight-subject exam).
-            overallGrade = TraditionalGradingBands.bandForMean(totalPercentage, subjectResults.size, grading),
+            overallGrade = TraditionalGradingBands.bandForMean(totalPercentage, subjectCount, grading),
             classPosition = position,
             totalStudentsInClass = ordered.size,
             teacherRemarks = exam.coordinatorRemarks,
@@ -1918,8 +2179,14 @@ class TraditionalExamService(
      */
     private fun analysisView(exam: TraditionalExamEntity): AnalysisView {
         val allSubjects = subjectRepository.findAllByExamIdOrderByOrderIndexAsc(exam.id)
-        val rawMarks = markRepository.findAllByExamId(exam.id)
-        val students = studentsForExam(exam)
+        val allRawMarks = markRepository.findAllByExamId(exam.id)
+        val allStudents = studentsForExam(exam)
+        val includedClassTags = includedTags(exam)
+        val students = if (includedClassTags.isEmpty()) allStudents else allStudents.filter { student ->
+            includedClassTags.any { it.equals(classTagOf(student, exam), ignoreCase = true) }
+        }
+        val allowedStudentIds = students.map { it.id }.toSet()
+        val rawMarks = if (includedClassTags.isEmpty()) allRawMarks else allRawMarks.filter { it.studentId in allowedStudentIds }
         val finalized = exam.status == TraditionalExamStatus.FINALIZED || exam.status == TraditionalExamStatus.PUBLISHED
         if (!finalized) {
             return AnalysisView(
@@ -2012,24 +2279,93 @@ class TraditionalExamService(
         val grading = sessionGrading(exam)
         val marks = view.marks
         if (marks.isEmpty()) return emptyList()
+        return buildGradeRows(exam, subjects, marks, grading, includedOnly = false)
+    }
+
+    /**
+     * The reportable paper table: raw capture for the finalised exam, with the
+     * coordinator's class inclusion applied but **not** the analysis-only omit
+     * policy or the 10% subject-column rule. Reports must show every learner's
+     * actual marks and put partial learners in the appendix; finalisation must
+     * not turn missing marks into 1s or silently replace a partial row with zeros.
+     */
+    private fun reportGradeTable(exam: TraditionalExamEntity): List<StudentGradeRowDto> {
+        val subjects = subjectRepository.findAllByExamIdOrderByOrderIndexAsc(exam.id)
+        val subjectMap = subjects.associateBy { it.subjectId }
+        val grading = sessionGrading(exam)
+        val marks = markRepository.findAllByExamId(exam.id)
+        val actual = buildGradeRows(exam, subjectMap, marks, grading, includedOnly = true)
+        val present = actual.map { it.studentId }.toSet()
+        val included = includedTags(exam)
+        val zeroGrade = grading.bands.minByOrNull { it.minPercentage }?.grade
+            ?: grading.bands.lastOrNull()?.grade ?: "-"
+        val overallZero = grading.overallBands?.minByOrNull { it.minRawScore }?.grade ?: zeroGrade
+        val absent = studentsForExam(exam)
+            .filter { student ->
+                student.id.toString() !in present &&
+                    (included.isEmpty() || included.any { it.equals(classTagOf(student, exam), ignoreCase = true) })
+            }
+            .map { student ->
+                StudentGradeRowDto(
+                    rank = 0,
+                    studentId = student.id.toString(),
+                    studentName = student.name,
+                    classTag = classTagOf(student, exam),
+                    subjects = subjects.map { subject ->
+                        TraditionalSubjectResultDto(
+                            subjectName = subject.name,
+                            rawScore = 0,
+                            maxScore = subject.maxScore,
+                            percentage = 0.0,
+                            grade = zeroGrade,
+                            isCombined = subject.subjectType == TraditionalSubjectType.COMBINED,
+                        )
+                    },
+                    totalPercentage = 0.0,
+                    totalScore = 0,
+                    overallGrade = overallZero,
+                )
+            }
+        return (actual + absent)
+            .sortedWith(compareByDescending<StudentGradeRowDto> { it.totalPercentage }.thenBy { it.studentName })
+            .mapIndexed { index, row -> row.copy(rank = index + 1) }
+    }
+
+    private fun buildGradeRows(
+        exam: TraditionalExamEntity,
+        subjects: Map<String, TraditionalExamSubjectEntity>,
+        marks: List<TraditionalMarkEntity>,
+        grading: GradingConfigDto,
+        includedOnly: Boolean,
+    ): List<StudentGradeRowDto> {
         val students = userRepository.findAllById(marks.map { it.studentId }.distinct()).associateBy { it.id }
+        val included = if (includedOnly) includedTags(exam) else emptySet()
         val rows = marks.groupBy { it.studentId }.mapNotNull { (studentId, studentMarks) ->
             val student = students[studentId] ?: return@mapNotNull null
+            val tag = classTagOf(student, exam)
+            if (included.isNotEmpty() && included.none { it.equals(tag, ignoreCase = true) }) return@mapNotNull null
             val results = studentMarks.mapNotNull { mark ->
                 subjects[mark.subjectId]?.let { subjectResult(it, mark, grading) }
             }
             val totalScore = results.sumOf { it.rawScore }
             val totalPercentage = round2(results.sumOf { it.percentage })
+            val requiredCount = subjects.values.count { !it.isOptional }
+            val optionalCount = subjects.values.count { subject ->
+                subject.isOptional && studentMarks.any { it.subjectId == subject.subjectId && it.rawScore > 0 }
+            }
+            val meanSubjectCount = (requiredCount + optionalCount).coerceAtLeast(1)
             StudentGradeRowDto(
                 rank = 0,
                 studentId = studentId.toString(),
                 studentName = student.name,
-                classTag = classTagOf(student, exam),
+                classTag = tag,
                 subjects = results,
                 totalPercentage = totalPercentage,
                 totalScore = totalScore,
                 // D17/G1.4: overall level = band of MEAN %, not of the raw score total.
-                overallGrade = TraditionalGradingBands.bandForMean(totalPercentage, results.size, grading),
+                // Required subjects always count; optional blanks are excluded, so a learner
+                // without an optional subject is not penalised.
+                overallGrade = TraditionalGradingBands.bandForMean(totalPercentage, meanSubjectCount, grading),
             )
         }
         // The school sheets rank total desc, then name asc, with unique sequential positions
@@ -2091,7 +2427,7 @@ class TraditionalExamService(
     private fun rawClassTeacherNames(exam: TraditionalExamEntity): Map<String, String> {
         val classes = teacherClassesForExam(exam)
         if (classes.isEmpty()) return emptyMap()
-        val teachers = userRepository.findAllById(classes.map { it.teacherUserId }.distinct()).associateBy { it.id }
+        val teachers = userRepository.findAllById(classes.mapNotNull { it.teacherUserId }.distinct()).associateBy { it.id }
         return buildMap {
             classes.forEach { cls ->
                 val name = teachers[cls.teacherUserId]?.name?.takeIf { it.isNotBlank() } ?: return@forEach
@@ -2117,7 +2453,7 @@ class TraditionalExamService(
         val teachersById = if (classRows.isEmpty()) {
             emptyMap()
         } else {
-            userRepository.findAllById(classRows.map { it.teacherUserId }.distinct()).associateBy { it.id }
+            userRepository.findAllById(classRows.mapNotNull { it.teacherUserId }.distinct()).associateBy { it.id }
         }
         val assignments = classRows.mapNotNull { cls ->
             val subjectKey = TraditionalSubjectTeacherAttribution.normalizeSubject(cls.subject)
@@ -2227,7 +2563,28 @@ class TraditionalExamService(
         // the effective bands (snapshot else live); list reads use the snapshot only, so a
         // long exam list never issues a grading-config query per legacy exam.
         grading: GradingConfigDto? = gradingConfigService.parseSnapshot(exam.gradingSnapshot),
-    ): TraditionalExamDto = TraditionalExamDto(
+    ): TraditionalExamDto {
+        val submissionCounts = classSubmissionCounts(exam)
+        val frozenTags = frozenClassTags(exam)
+        val approvedEdits = editRequestRepository.findAllByExamIdOrderByCreatedAtDesc(exam.id)
+            .filter { it.status == TraditionalEditStatus.APPROVED }
+        val correctionsCompleted = approvedEdits.isNotEmpty() && frozenTags.isEmpty()
+        val correctionStudentIds = approvedEdits.map { it.studentId }.toSet()
+        val correctionTags = if (correctionStudentIds.isEmpty()) emptySet() else studentsForExam(exam)
+            .filter { it.id in correctionStudentIds }
+            .map { classTagOf(it, exam) }
+            .toSet()
+        val correctionConfirmations = confirmationRepository.findAllByExamId(exam.id)
+            .filter { it.confirmedAt != null && correctionTags.any { tag -> it.gradeLevel.equals(tag, ignoreCase = true) } }
+        val lastCorrectionAt = (approvedEdits.mapNotNull { it.reviewedAt } + correctionConfirmations.mapNotNull { it.confirmedAt })
+            .maxOrNull()?.toEpochMilli()
+        val myClass = if (current != null) {
+            val classes = teacherClassesForExam(exam)
+            val confirmations = confirmationRepository.findAllByExamId(exam.id)
+            val row = classes.firstOrNull { it.teacherUserId == current.userId }
+            row?.let { it.name to (classSubmissionAt(exam, confirmations, it, classes.size) != null) }
+        } else null
+        return TraditionalExamDto(
         examId = publicExamId(exam),
         title = exam.title,
         term = exam.term,
@@ -2246,6 +2603,18 @@ class TraditionalExamService(
                 .firstOrNull { it.teacherId == caller.userId && it.confirmedAt != null }
                 ?.confirmedAt?.toEpochMilli()
         },
+        submittedClassCount = submissionCounts.first,
+        totalClassCount = submissionCounts.second,
+        myClassTag = myClass?.first,
+        myClassSubmitted = myClass?.second == true,
+        correctionsCompleted = correctionsCompleted,
+        lastCorrectionAt = lastCorrectionAt,
+        frozenClassTags = frozenTags,
+        frozen = frozenTags.isNotEmpty(),
+        overrideBy = exam.overrideBy?.toString(),
+        overrideReason = exam.overrideReason,
+        overrideAt = exam.overrideAt?.toEpochMilli(),
+        overrideOutstandingClassTags = jsonTags(exam.overrideOutstandingClassTags).toList(),
         createdAt = exam.createdAt.toEpochMilli(),
         finalizedAt = exam.finalizedAt?.toEpochMilli(),
         finalizedBy = exam.finalizedBy?.toString(),
@@ -2257,7 +2626,115 @@ class TraditionalExamService(
         includedClassTags = includedTags(exam).toList(),
         schoolId = exam.schoolId?.toString(),
         grading = grading,
-    )
+        )
+    }
+
+    /** Submitted class tags vs the grade's active classes, for the coordinator's card. */
+    private fun classSubmissionCounts(exam: TraditionalExamEntity): Pair<Int, Int> {
+        val classes = teacherClassesForExam(exam)
+        val confirmations = confirmationRepository.findAllByExamId(exam.id)
+        val submitted = classes.count { cls -> classSubmissionAt(exam, confirmations, cls, classes.size) != null }
+        return submitted to classes.size
+    }
+
+    private fun allClassesSubmitted(exam: TraditionalExamEntity): Boolean {
+        val (submitted, total) = classSubmissionCounts(exam)
+        if (total > 0) return submitted >= total
+        // Legacy exams with no class rows fall back to the teacher tally.
+        val tally = confirmationTally(exam)
+        return tally.total > 0 && tally.confirmed == tally.total
+    }
+
+    private fun normalizeConfirmationTarget(
+        exam: TraditionalExamEntity,
+        current: CurrentUser,
+        requested: String,
+    ): String {
+        if (!requested.equals(exam.gradeLevel, ignoreCase = true)) return requested
+        val owned = ownClassTags(current.userId)
+        val inExam = teacherClassesForExam(exam).filter { cls -> owned.any { it.equals(cls.name, ignoreCase = true) } }
+        return if (inExam.size == 1) inExam.single().name else requested
+    }
+
+    /**
+     * A confirmation belongs to a class when it names that class. The teacher-id fallback
+     * is only safe on a single-class exam, where a legacy "Grade N" row is unambiguous.
+     * In a multi-class exam, a generic grade confirmation must not mark every class or the
+     * coordinator's own class as submitted.
+     */
+    private fun classSubmissionAt(
+        exam: TraditionalExamEntity,
+        confirmations: List<TraditionalConfirmationEntity>,
+        cls: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity,
+        classCount: Int,
+    ): java.time.Instant? {
+        // A teacher with an approved correction for this class may submit the
+        // corrected register even when they are not the class teacher of record.
+        // Without this, the class stays frozen after the approved edit is re-submitted.
+        val approvedRequesters = approvedRequestersForClass(exam, cls.name)
+        return confirmations
+            .filter { it.confirmedAt != null }
+            .filter { row ->
+                val namesClass = row.gradeLevel.equals(cls.name, ignoreCase = true)
+                val accepted = maySubmitClass(row.teacherId, cls) || row.teacherId in approvedRequesters
+                (namesClass && accepted) ||
+                    (classCount == 1 && cls.teacherUserId != null && row.teacherId == cls.teacherUserId)
+            }
+            .mapNotNull { it.confirmedAt }
+            .maxOrNull()
+    }
+
+    private fun approvedRequestersForClass(exam: TraditionalExamEntity, classTag: String): Set<java.util.UUID> {
+        val studentIds = studentsForExam(exam)
+            .filter { classTagOf(it, exam).equals(classTag, ignoreCase = true) }
+            .map { it.id }
+            .toSet()
+        if (studentIds.isEmpty()) return emptySet()
+        return editRequestRepository.findAllByExamIdOrderByCreatedAtDesc(exam.id)
+            .filter {
+                it.status == TraditionalEditStatus.APPROVED &&
+                    it.reviewedAt != null &&
+                    it.studentId in studentIds
+            }
+            .map { it.requesterId }
+            .toSet()
+    }
+
+    private fun maySubmitClass(teacherId: java.util.UUID, cls: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity): Boolean {
+        if (cls.teacherUserId != null && teacherId == cls.teacherUserId) return true
+        val user = userRepository.findById(teacherId).orElse(null) ?: return false
+        return user.role == Role.ADMIN || user.subRole == SubRole.GRADE_COORDINATOR || user.subRole == SubRole.ICT_ADMIN
+    }
+
+    /**
+     * Approved edit batches freeze the affected class until that class has a newer
+     * submission. Rows are grouped by batch so one approval is one freeze unit.
+     */
+    private fun frozenClassTags(exam: TraditionalExamEntity): List<String> {
+        val requests = editRequestRepository.findAllByExamIdOrderByCreatedAtDesc(exam.id)
+            .filter { it.status == TraditionalEditStatus.APPROVED }
+        if (requests.isEmpty()) return emptyList()
+        val classes = teacherClassesForExam(exam)
+        if (classes.isEmpty()) return emptyList()
+        val classByName = classes.associateBy { it.name.lowercase() }
+        val tagsByStudent = studentsForExam(exam).associate { it.id to classTagOf(it, exam) }
+        val confirmations = confirmationRepository.findAllByExamId(exam.id)
+        val frozen = linkedSetOf<String>()
+        requests.groupBy { it.batchId ?: it.id }.forEach { (_, rows) ->
+            val reviewedAt = rows.mapNotNull { it.reviewedAt }.maxOrNull() ?: return@forEach
+            val tag = rows.mapNotNull { tagsByStudent[it.studentId] }
+                .groupingBy { it }
+                .eachCount()
+                .maxByOrNull { it.value }
+                ?.key
+                ?: return@forEach
+            val cls = classByName[tag.lowercase()] ?: return@forEach
+            val resubmitted = classSubmissionAt(exam, confirmations, cls, classes.size)
+                ?.isAfter(reviewedAt) == true
+            if (!resubmitted) frozen.add(tag)
+        }
+        return frozen.sorted()
+    }
 
     private fun subjectDto(entity: TraditionalExamSubjectEntity): SubjectConfigDto = SubjectConfigDto(
         subjectId = entity.subjectId,
@@ -2306,21 +2783,31 @@ class TraditionalExamService(
         admissionNumber = entity.studentAdmissionNumber.orEmpty(),
     )
 
-    private fun editRequestDto(entity: TraditionalEditRequestEntity, examPublicId: String): EditRequestDto = EditRequestDto(
-        id = entity.id.toString(),
-        examId = examPublicId,
-        teacherId = entity.requesterId.toString(),
-        studentId = entity.studentId.toString(),
-        subjectId = entity.subjectId,
-        oldScore = entity.oldScore,
-        newScore = entity.newScore,
-        reason = entity.reason,
-        status = entity.status,
-        reviewedBy = entity.reviewedBy?.toString(),
-        reviewedAt = entity.reviewedAt?.toEpochMilli(),
-        coordinatorComment = entity.coordinatorComment,
-        createdAt = entity.createdAt.toEpochMilli(),
-    )
+    private fun editRequestDto(entity: TraditionalEditRequestEntity, examPublicId: String): EditRequestDto {
+        val exam = examRepository.findById(entity.examId).orElse(null)
+        val student = userRepository.findById(entity.studentId).orElse(null)
+        val teacher = userRepository.findById(entity.requesterId).orElse(null)
+        return EditRequestDto(
+            id = entity.id.toString(),
+            examId = examPublicId,
+            teacherId = entity.requesterId.toString(),
+            studentId = entity.studentId.toString(),
+            subjectId = entity.subjectId,
+            oldScore = entity.oldScore,
+            newScore = entity.newScore,
+            reason = entity.reason,
+            status = entity.status,
+            reviewedBy = entity.reviewedBy?.toString(),
+            reviewedAt = entity.reviewedAt?.toEpochMilli(),
+            coordinatorComment = entity.coordinatorComment,
+            createdAt = entity.createdAt.toEpochMilli(),
+            batchId = entity.batchId?.toString(),
+            studentName = student?.name,
+            className = if (exam != null && student != null) classTagOf(student, exam) else null,
+            examTitle = exam?.title,
+            teacherName = teacher?.name,
+        )
+    }
 
     // ---------------------------------------------------------------- persistence helpers
 
@@ -2357,6 +2844,12 @@ class TraditionalExamService(
             .any { !it.used && it.expiresAt.isAfter(now) }
     }
 
+    private fun hasAnyEditPermission(examId: UUID, teacherId: UUID): Boolean {
+        val now = clock.instant()
+        return editPermissionRepository.findAllByExamIdAndTeacherIdOrderByGrantedAtDesc(examId, teacherId)
+            .any { !it.used && it.expiresAt.isAfter(now) }
+    }
+
     private fun consumeEditPermission(examId: UUID, studentIds: Set<UUID>, teacherId: UUID) {
         val now = clock.instant()
         val rows = studentIds.flatMap {
@@ -2376,12 +2869,17 @@ class TraditionalExamService(
 
     // ---------------------------------------------------------------- auth helpers
 
-    /** True when [target] is the caller's own class; the owner rule forbids capturing it. */
+    /** True when [target] is the caller's own class. Coordinators may still capture it. */
     private fun isOwnClass(current: CurrentUser, target: String?, examGrade: String? = null): Boolean {
         if (current.role != Role.TEACHER || target.isNullOrBlank()) return false
-        // Capture always skips the caller's own class, coordinators included. A coordinator
-        // captures another class in the grade and later corrects learners in the review tab.
         return ownClassTags(current.userId).any { it.equals(target, ignoreCase = true) }
+    }
+
+    /** Coordinators (and school-wide admins) capture their own class as part of their load. */
+    private fun canCaptureOwnClass(current: CurrentUser): Boolean {
+        if (current.role != Role.TEACHER) return true
+        val operator = user(current)
+        return gradeAuthority.isCoordinator(operator) || gradeAuthority.isSchoolWide(operator)
     }
 
     private fun ownClassTags(teacherId: UUID): Set<String> =
@@ -2718,8 +3216,11 @@ class TraditionalExamService(
     // ---------------------------------------------------------------- json helpers
 
     /** Class tags included in finalisation; empty means "all submitted classes" (legacy). */
-    private fun includedTags(exam: TraditionalExamEntity): Set<String> {
-        val node = runCatching { mapper.readTree(exam.includedClassTags) }.getOrNull() ?: return emptySet()
+    private fun includedTags(exam: TraditionalExamEntity): Set<String> =
+        jsonTags(exam.includedClassTags)
+
+    private fun jsonTags(raw: String?): Set<String> {
+        val node = runCatching { mapper.readTree(raw) }.getOrNull() ?: return emptySet()
         if (!node.isArray) return emptySet()
         return (0 until node.size()).mapNotNull { node.get(it)?.asString() }.toSet()
     }
