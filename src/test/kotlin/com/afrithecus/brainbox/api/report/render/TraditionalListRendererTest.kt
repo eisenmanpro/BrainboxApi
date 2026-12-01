@@ -224,6 +224,50 @@ class TraditionalListRendererTest {
     }
 
     @Test
+    fun aMissingCombinedComponentPutsTheLearnerInTheIncompleteTable() {
+        val base = spec(1)
+        val combinedSubject = SubjectConfigDto(
+            subjectId = "combined-1",
+            name = "Science/Agriculture",
+            maxScore = 50,
+            type = com.afrithecus.brainbox.api.traditional.model.TraditionalSubjectType.COMBINED,
+            components = listOf(
+                com.afrithecus.brainbox.api.traditional.web.SubjectComponentDto("sci", "Scie/Tech", 25),
+                com.afrithecus.brainbox.api.traditional.web.SubjectComponentDto("agri", "AGR/NUT", 25),
+            ),
+        )
+        val row = StudentGradeRowDto(
+            rank = 1,
+            studentId = "partial-component",
+            studentName = "Partial Component",
+            classTag = "Grade 5 Lion",
+            subjects = listOf(
+                TraditionalSubjectResultDto(
+                    subjectName = combinedSubject.name,
+                    rawScore = 20,
+                    maxScore = 50,
+                    percentage = 40.0,
+                    grade = "AE",
+                    isCombined = true,
+                    components = listOf(
+                        com.afrithecus.brainbox.api.traditional.web.SubjectComponentResultDto("Scie/Tech", 20, 25, 80.0, "EE"),
+                    ),
+                ),
+            ),
+            totalPercentage = 40.0,
+            totalScore = 20,
+            overallGrade = "AE",
+        )
+        val model = TraditionalReportModel.combined(
+            base.copy(exam = base.exam.copy(subjects = listOf(combinedSubject)), rows = listOf(row)),
+        )
+
+        assertTrue(model.ranked.isEmpty())
+        assertEquals(1, model.incomplete.size)
+        assertEquals(80.0, model.incomplete.single().total, 0.01)
+    }
+
+    @Test
     fun optionalSubjectDoesNotMakeALearnerIncomplete() {
         val base = spec(2)
         val optionalExam = base.exam.copy(
@@ -239,14 +283,14 @@ class TraditionalListRendererTest {
             subjects = listOf(
                 TraditionalSubjectResultDto(
                     subjectName = base.exam.subjects[1].name,
-                    rawScore = 60,
+                    rawScore = 24,
                     maxScore = base.exam.subjects[1].maxScore,
                     percentage = 60.0,
                     grade = "AE",
                 ),
             ),
             totalPercentage = 60.0,
-            totalScore = 60,
+            totalScore = 24,
             overallGrade = "AE",
         )
         val model = TraditionalReportModel.combined(
@@ -301,13 +345,19 @@ class TraditionalListRendererTest {
             base.copy(exam = base.exam.copy(subjects = listOf(combinedSubject)), rows = listOf(row)),
         )
 
-        assertEquals(3, model.subjects.size)
+        assertEquals(5, model.subjects.size)
         assertEquals(TraditionalColumnKind.COMPONENT, model.subjects[0].kind)
-        assertEquals(TraditionalColumnKind.COMPONENT, model.subjects[1].kind)
-        assertEquals(TraditionalColumnKind.COMBINED, model.subjects[2].kind)
+        assertEquals(TraditionalColumnKind.COMPONENT_LEVEL, model.subjects[1].kind)
+        assertEquals(TraditionalColumnKind.COMPONENT, model.subjects[2].kind)
+        assertEquals(TraditionalColumnKind.COMPONENT_LEVEL, model.subjects[3].kind)
+        assertEquals(TraditionalColumnKind.COMBINED, model.subjects[4].kind)
+        assertEquals(listOf("Scie/Tech", "Scie/Tech", "AGR/NUT", "AGR/NUT", "Science/Agriculture"), model.subjects.map { it.name })
         assertEquals(20, model.ranked.single().cells[0].rawScore)
-        assertEquals(20, model.ranked.single().cells[1].rawScore)
-        assertEquals(80.0, model.ranked.single().cells[2].percentage, 0.01)
+        assertEquals("EE", model.ranked.single().cells[1].level)
+        assertEquals(20, model.ranked.single().cells[2].rawScore)
+        assertEquals(80.0, model.ranked.single().cells[4].percentage, 0.01)
+        assertEquals(20.0, model.subjectRawTotals[0], 0.01)
+        assertEquals(20.0, model.subjectRawMeans[0], 0.01)
     }
 
 
@@ -344,7 +394,7 @@ class TraditionalListRendererTest {
         assertTrue(layout.compact)
         val expectedPages = layout.plan(model.rankedCount).size + layout.incompletePages(model.incompleteCount)
         Loader.loadPDF(combinedRenderer.render(spec)).use { document ->
-            assertEquals(15, document.numberOfPages)
+            assertEquals(16, document.numberOfPages)
             assertEquals(expectedPages, document.numberOfPages)
             document.assertLandscape()
             assertTrue(document.pageText(0).contains("KISW"))
@@ -419,7 +469,7 @@ class TraditionalListRendererTest {
             assertTrue(text.contains("STUDENTS WITH INCOMPLETE MARKS"))
             // The embedded-Lato 'ti' ligature has no ToUnicode mapping yet (register F20/A14), so the
             // note is asserted through phrases that do not contain it.
-            assertTrue(text.contains("At least one subject has no mark"))
+            assertTrue(text.contains("At least one required subject or component has no mark"))
             assertTrue(text.contains("request a mark"))
             assertTrue(text.contains("from your coordinator"))
             assertTrue(text.contains("genuine zero must be corrected to 1"))

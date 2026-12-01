@@ -11,21 +11,21 @@ data class PagePlan(val rows: Int, val totals: Boolean)
  * page are derived from one number — the exam's configured subject count — and shared by the
  * combined and per-class renderers so both documents of one exam always agree.
  *
- * Geometries approved in the lab (L7), 500 learners:
- *  5 subjects  portrait   41 rows, 16 pt rows, 53.5 pt triples
- *  9 subjects  landscape  31 rows, 14 pt rows, 57.1 pt triples
- * 13 subjects  landscape  35 rows, 12.5 pt rows, 41.8 pt triples (compact)
- * 17 subjects  landscape  35 rows, 34.5 pt triples (resilience fixture only, decision 21)
+ * Column widths are built from one proportional grid unit. If the natural table is wider than
+ * the A4 content area it is scaled down by a single factor; if it is narrower it is centred
+ * with equal left/right margins instead of stretching the subject columns.
  */
-class ReportTableLayout(val subjectCount: Int) {
+class ReportTableLayout(val subjectCount: Int, val groupCount: Int = subjectCount, val cellCount: Int = subjectCount * 3) {
 
     init {
         require(subjectCount > 0) { "An exam must have at least one subject" }
+        require(groupCount > 0) { "An exam must have at least one subject group" }
+        require(cellCount > 0) { "An exam must have at least one printed cell" }
     }
 
-    val landscape: Boolean = subjectCount > 5
-    val compact: Boolean = subjectCount >= 10
-    val extreme: Boolean = subjectCount >= 16
+    val landscape: Boolean = groupCount > 5
+    val compact: Boolean = groupCount >= 10
+    val extreme: Boolean = groupCount >= 16
 
     val pageWidth: Float
     val pageHeight: Float
@@ -34,6 +34,10 @@ class ReportTableLayout(val subjectCount: Int) {
     val headerH: Float = 26f
     val rowH: Float
     val body: Float
+
+    /** The centred table: narrower exams leave equal outer margins instead of stretching columns. */
+    val tableWidth: Float
+    val tableLeft: Float
 
     var posW: Float = 0f
         private set
@@ -58,7 +62,7 @@ class ReportTableLayout(val subjectCount: Int) {
     var blockRows: Int = 0
         private set
 
-    val blockHeight: Float = 54f
+    val blockHeight: Float
 
     init {
         pageWidth = if (landscape) 841.89f else 595.28f
@@ -71,29 +75,38 @@ class ReportTableLayout(val subjectCount: Int) {
         stripH = if (landscape) 24f else 28f
         rowH = when {
             landscape && compact -> 12.5f
+            landscape && groupCount <= 6 -> 13f
             landscape -> 14f
             else -> 16f
         }
         body = if (compact) 7.5f else 8.6f
-        posW = if (compact) (if (extreme) 22f else 24f) else 26f
-        totalW = if (compact) (if (extreme) 42f else 46f) else 50f
-        lvlW = if (compact) (if (extreme) 20f else 22f) else 24f
-        meanW = if (compact) (if (extreme) 30f else 34f) else 38f
-        var name = if (compact) (if (extreme) 70f else 100f) else 118f
+        blockHeight = rowH * 2f + 44f
         val usable = pageWidth - MARGIN * 2
-        var pair = (usable - posW - name - totalW - lvlW - meanW) / subjectCount
-        if (pair < MIN_TRIPLE_WIDTH) {
-            name = (name - (MIN_TRIPLE_WIDTH - pair) * subjectCount).coerceAtLeast(70f)
-            pair = (usable - posW - name - totalW - lvlW - meanW) / subjectCount
-        }
-        nameW = name
-        pairW = pair
+        // Every printed column - including each component level and each fixed
+        // POS/NAME/SUM/LVL/MEAN column - is derived from the same cell unit. A wider
+        // exam scales the single unit down; a narrower exam keeps the unit and is
+        // centred instead of stretching the columns.
+        val baseCell = usable / 24f
+        val fixedUnits = 0.60f + 5.20f + 1.30f + 0.70f + 1.10f
+        val naturalUnits = fixedUnits + cellCount
+        val scale = (usable / (baseCell * naturalUnits)).coerceAtMost(1f)
+        posW = baseCell * 0.60f * scale
+        nameW = baseCell * 5.20f * scale
+        totalW = baseCell * 1.30f * scale
+        lvlW = baseCell * 0.70f * scale
+        meanW = baseCell * 1.10f * scale
+        pairW = baseCell * scale
         scoreW = pairW * 0.40f
         pctW = pairW * 0.34f
         levelW = pairW - scoreW - pctW
-        rowsPerPage = floor((pageHeight - bandH - stripH - headerH - 32f) / rowH).toInt().coerceAtLeast(10)
-        blockRows = ceil(60f / rowH).toInt()
+        tableWidth = pairW * cellCount + posW + nameW + totalW + lvlW + meanW
+        tableLeft = (pageWidth - tableWidth) / 2f
+        rowsPerPage = floor((pageHeight - bandH - stripH - headerH - (if (landscape && groupCount <= 6) 0f else 32f)) / rowH).toInt().coerceAtLeast(10)
+        blockRows = ceil(blockHeight / rowH).toInt()
     }
+
+    /** Width of one physical cell inside a configured subject group. */
+    fun columnWidth(groupColumnCount: Int): Float = pairW / groupColumnCount.coerceAtLeast(1)
 
     /** Top-of-table offset under the band and strip. */
     fun tableTop(): Float = bandH + stripH

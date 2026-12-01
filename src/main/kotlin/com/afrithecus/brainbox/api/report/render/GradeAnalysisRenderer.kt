@@ -21,7 +21,7 @@ import kotlin.math.min
  * TRADITIONAL_GRADE_ANALYSIS renderer (plan A10/A21, spec §2.5D + §2.5I).
  *
  * Page 1 is the class comparison the school sheet prints: one row per class with the
- * per-subject percentage MEAN and POS pair, the class total (sum of subject %) and POS,
+ * per-subject percentage MEAN and POS pair, the sum of the row's subject means and POS,
  * a learner-weighted GRADE TOTAL row and the "strongest subject"/"widest class gap"
  * callouts. Pages 2+ are the owner-requested subject-teacher contribution charts: one
  * panel per exam subject, one horizontal bar per teacher's mean subject percentage with
@@ -180,9 +180,10 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
             canvas.textC("POS", px + MEAN_W + POS_W / 2f, base2, theme.sans, 4.6f, headerMuted)
         }
         val overallLeft = subjectLeft + chunk.size * SUBJECT_PAIR_W
-        canvas.textC("OVERALL", overallLeft + (OVERALL_MEAN_W + OVERALL_POS_W) / 2f, base1, theme.sansBold, 5.4f, ReportTheme.PAPER)
-        canvas.textC("TOTAL", overallLeft + OVERALL_MEAN_W / 2f, base2, theme.sans, 4.6f, headerMuted)
-        canvas.textC("POS", overallLeft + OVERALL_MEAN_W + OVERALL_POS_W / 2f, base2, theme.sans, 4.6f, headerMuted)
+        canvas.textC("OVERALL", overallLeft + (OVERALL_SUM_W + OVERALL_MEAN_W + OVERALL_POS_W) / 2f, base1, theme.sansBold, 5.4f, ReportTheme.PAPER)
+        canvas.textC("TOTAL", overallLeft + OVERALL_SUM_W / 2f, base2, theme.sans, 4.6f, headerMuted)
+        canvas.textC("MEAN", overallLeft + OVERALL_SUM_W + OVERALL_MEAN_W / 2f, base2, theme.sans, 4.6f, headerMuted)
+        canvas.textC("POS", overallLeft + OVERALL_SUM_W + OVERALL_MEAN_W + OVERALL_POS_W / 2f, base2, theme.sans, 4.6f, headerMuted)
 
         val bestBySubject = chunk.associateWith { subjectIndex -> bestClassTag(classes, subjects[subjectIndex]) }
         val tableTop = headerTop + HEADER_H
@@ -234,16 +235,24 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
                 px += SUBJECT_PAIR_W
             }
             canvas.textR(
-                ReportTheme.oneDecimal(row.totalAverage),
-                overallLeft + OVERALL_MEAN_W - 5f,
+                ReportTheme.oneDecimal(totalValue(row)),
+                overallLeft + OVERALL_SUM_W - 5f,
                 baseline(centre, 8f),
                 theme.sansBold,
                 8f,
                 ReportTheme.NAVY,
             )
+            canvas.textR(
+                ReportTheme.oneDecimal(row.meanAverage),
+                overallLeft + OVERALL_SUM_W + OVERALL_MEAN_W - 5f,
+                baseline(centre, 8f),
+                theme.sansBold,
+                8f,
+                ReportTheme.TEAL_DARK,
+            )
             canvas.textC(
                 row.overallPosition.toString(),
-                overallLeft + OVERALL_MEAN_W + OVERALL_POS_W / 2f,
+                overallLeft + OVERALL_SUM_W + OVERALL_MEAN_W + OVERALL_POS_W / 2f,
                 baseline(centre, 6.8f),
                 theme.sansBold,
                 6.8f,
@@ -284,7 +293,16 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         val overall = weightedOverallMean(analysis)
         canvas.textR(
             if (overall == null) "-" else ReportTheme.oneDecimal(overall),
-            overallLeft + OVERALL_MEAN_W - 5f,
+            overallLeft + OVERALL_SUM_W - 5f,
+            gradeBase,
+            theme.sansBold,
+            8f,
+            ReportTheme.TEAL_DARK,
+        )
+        val overallMean = weightedMeanAverage(analysis)
+        canvas.textR(
+            if (overallMean == null) "-" else ReportTheme.oneDecimal(overallMean),
+            overallLeft + OVERALL_SUM_W + OVERALL_MEAN_W - 5f,
             gradeBase,
             theme.sansBold,
             8f,
@@ -361,7 +379,7 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
                 canvas,
                 "SUBJECT TEACHER CONTRIBUTION - " + analysis.gradeLevel.uppercase(Locale.US)
                     + " - " + analysis.term.uppercase(Locale.US) + " " + analysis.year,
-                "Mean subject percentage by subject teacher   \u00b7   chart page "
+                "Subject mean by class   \u00b7   chart page "
                     + (chartPageIndex + 1) + " of " + chartPages,
                 BAND_H,
                 STRIP_H,
@@ -393,9 +411,7 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         canvas.text(panel.title.uppercase(Locale.US), x + 8f, canvas.top(top + 13f), theme.sansBold, 7f, ReportTheme.NAVY)
         val caption = when {
             panel.empty -> "no complete marks"
-            panel.bars.all { it.unassigned } ->
-                "no current assignment   \u00b7   grade mean " + ReportTheme.pct(panel.gradeMean)
-            else -> "grade mean " + ReportTheme.pct(panel.gradeMean)
+            else -> "class means   \u00b7   grade mean " + ReportTheme.pct(panel.gradeMean)
         }
         canvas.text(caption, x + 8f, canvas.top(top + 22f), theme.sans, 5.8f, ReportTheme.MUTED)
         if (panel.empty) {
@@ -410,96 +426,60 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
             )
             return
         }
-        val columns = if (panel.bars.size > BARS_PER_COLUMN) 2 else 1
-        val columnGap = 8f
-        val columnWidth = (width - 16f - columnGap * (columns - 1)) / columns
-        val perColumn = ceil(panel.bars.size / columns.toDouble()).toInt()
-        val labelWidth = if (columns == 1) 88f else 44f
-        val valueWidth = if (columns == 1) 30f else 20f
-        for (column in 0 until columns) {
-            val bars = panel.bars.drop(column * perColumn).take(perColumn)
-            if (bars.isEmpty()) continue
-            drawBarColumn(
-                canvas = canvas,
-                theme = theme,
-                x = x + 8f + column * (columnWidth + columnGap),
-                top = top,
-                height = height,
-                columnWidth = columnWidth,
-                labelWidth = labelWidth,
-                valueWidth = valueWidth,
-                panel = panel,
-                bars = bars,
-                dense = columns == 2,
-            )
-        }
-    }
 
-    private fun drawBarColumn(
-        canvas: ReportCanvas,
-        theme: ReportTheme,
-        x: Float,
-        top: Float,
-        height: Float,
-        columnWidth: Float,
-        labelWidth: Float,
-        valueWidth: Float,
-        panel: Panel,
-        bars: List<Bar>,
-        dense: Boolean,
-    ) {
-        val chartX = x + labelWidth
-        val chartWidth = columnWidth - labelWidth - valueWidth
-        val axisTop = top + 34f
-        val axisBottom = top + height - 20f
-        val labelFont = if (dense) 5f else 5.6f
-        val valueFont = if (dense) 5.2f else 5.8f
+        val total = panel.slices.sumOf { it.mean }.coerceAtLeast(0.01)
+        val pieCx = x + width * 0.29f
+        val pieCy = canvas.top(top + 34f + (height - 48f) * 0.48f)
+        val radius = min(width * 0.23f, (height - 52f) / 2f).coerceAtLeast(22f)
 
-        listOf(0, 25, 50, 75, 100).forEach { gridPercent ->
-            val gridX = chartX + chartWidth * gridPercent / 100f
-            canvas.line(
-                gridX,
-                canvas.top(axisBottom),
-                gridX,
-                canvas.top(axisTop),
-                ReportTheme.LINE2,
-                if (gridPercent == 0) 0.8f else 0.4f,
-            )
-            canvas.textC(gridPercent.toString(), gridX, canvas.top(axisBottom + 7f), theme.sans, 4.2f, ReportTheme.MUTED)
-        }
-        if (panel.gradeMean > 0.0) {
-            val referenceX = chartX + chartWidth * (min(100.0, panel.gradeMean).toFloat() / 100f)
-            canvas.dashedLine(referenceX, canvas.top(axisBottom), referenceX, canvas.top(axisTop), ReportTheme.GOLD2_DEEP, 0.7f)
-            // Above the plot area so the label never sits on the first bar (§2.5I).
-            canvas.text("mean", referenceX + 2f, canvas.top(axisTop - 3f), theme.sans, 4.4f, ReportTheme.GOLD2_DEEP)
-        }
-
-        val barGap = 4f
-        val barHeight = min(12f, (axisBottom - axisTop - 6f) / max(1, bars.size) - barGap).coerceAtLeast(4f)
-        val highestTeacherMean = panel.highestMean
-        bars.forEachIndexed { index, bar ->
-            val barTop = axisTop + index * (barHeight + barGap)
-            val barBottom = canvas.top(barTop + barHeight)
-            val filledWidth = max(1.5f, chartWidth * (min(100.0, bar.mean).toFloat() / 100f))
-            val fill = when {
-                bar.unassigned -> ReportTheme.mix(ReportTheme.MUTED2, ReportTheme.PAPER, 0.45f)
-                highestTeacherMean != null && abs(bar.mean - highestTeacherMean) < 1e-9 -> ReportTheme.GOLD2
-                bar.mean >= panel.gradeMean -> ReportTheme.TEAL2
-                else -> ReportTheme.mix(ReportTheme.MUTED2, ReportTheme.PAPER, 0.45f)
+        // Pie sections are the class subject means from the analysis table. The
+        // class name is printed in the slice when it is large enough and always
+        // repeated in the colour legend at the right.
+        var startAngle = 90f
+        panel.slices.forEach { slice ->
+            val sweep = (slice.mean / total * 360.0).toFloat()
+            if (sweep <= 0f) return@forEach
+            canvas.fillWedge(pieCx, pieCy, radius, startAngle, sweep, slice.color)
+            if (sweep >= 24f) {
+                val mid = Math.toRadians((startAngle + sweep / 2f).toDouble())
+                val labelX = pieCx + (Math.cos(mid) * radius * 0.58).toFloat()
+                val labelY = pieCy + (Math.sin(mid) * radius * 0.58).toFloat() + 2f
+                canvas.textC(
+                    canvas.ellipsis(slice.label, theme.sansBold, 4.8f, radius * 0.95f),
+                    labelX,
+                    labelY,
+                    theme.sansBold,
+                    4.8f,
+                    ReportTheme.PAPER,
+                )
             }
-            canvas.fillRect(chartX, barBottom, filledWidth, barHeight, fill)
-            val baseline = barBottom + max(0f, (barHeight - labelFont * 0.72f) / 2f)
+            startAngle += sweep
+        }
+        canvas.ring(pieCx, pieCy, radius, ReportTheme.LINE2, 0.6f)
+
+        val legendX = x + width * 0.52f
+        val legendRight = x + width - 8f
+        val rowGap = min(15f, (height - 54f) / panel.slices.size.coerceAtLeast(1))
+        panel.slices.forEachIndexed { index, slice ->
+            val rowTop = top + 44f + index * rowGap
+            canvas.fillRect(legendX, canvas.top(rowTop + 2f), 6f, 6f, slice.color)
+            val baseline = canvas.top(rowTop + 7f)
             canvas.text(
-                canvas.ellipsis(bar.label, theme.sans, labelFont, labelWidth - 4f),
-                x,
+                canvas.ellipsis(slice.label, theme.sans, 5.4f, legendX - x - 20f),
+                legendX + 9f,
                 baseline,
                 theme.sans,
-                labelFont,
-                if (bar.unassigned) ReportTheme.MUTED else ReportTheme.INK,
+                5.4f,
+                ReportTheme.INK,
             )
-            val value = ReportTheme.oneDecimal(bar.mean)
-            val valueX = min(chartX + filledWidth + 3f, chartX + chartWidth - canvas.textWidth(value, theme.sansBold, valueFont))
-            canvas.text(value, valueX, baseline, theme.sansBold, valueFont, ReportTheme.NAVY)
+            canvas.textR(
+                ReportTheme.oneDecimal(slice.mean),
+                legendRight,
+                baseline,
+                theme.sansBold,
+                5.6f,
+                ReportTheme.NAVY,
+            )
         }
     }
 
@@ -531,21 +511,19 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
     }
 
     private fun tableWidth(subjectColumns: Int): Float =
-        CLASS_W + TEACHER_W + subjectColumns * SUBJECT_PAIR_W + OVERALL_MEAN_W + OVERALL_POS_W
+        CLASS_W + TEACHER_W + subjectColumns * SUBJECT_PAIR_W + OVERALL_SUM_W + OVERALL_MEAN_W + OVERALL_POS_W
 
     // ------------------------------------------------------------------ data
 
-    private data class Bar(
+    private data class PieSlice(
         val label: String,
         val mean: Double,
-        val unassigned: Boolean = false,
+        val color: java.awt.Color,
     )
 
     private data class Panel(
         val title: String,
-        /** Highest teacher mean across every panel of the subject (the gold bar, §2.5I). */
-        val highestMean: Double?,
-        val bars: List<Bar>,
+        val slices: List<PieSlice>,
         val gradeMean: Double,
         val empty: Boolean,
     )
@@ -555,46 +533,28 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         subjects: List<String>,
     ): List<Panel> {
         val pageMeans = weightedSubjectMeans(analysis, subjects)
+        val classes = analysis.classes.sortedWith(compareBy({ it.overallPosition }, { it.classTag }))
+        val colours = classes.mapIndexed { index, row -> row.classTag to PIE_COLOURS[index % PIE_COLOURS.size] }.toMap()
         val panels = mutableListOf<Panel>()
         analysis.subjectTeacherContributions.forEach { contribution ->
             val subjectIndex = subjects.indexOfFirst { it.equals(contribution.subjectName.trim(), ignoreCase = true) }
             val pageMean = if (subjectIndex >= 0) pageMeans.getOrNull(subjectIndex) else null
             val gradeMean = contribution.gradeMean.takeIf { it > 0.0 } ?: pageMean ?: 0.0
-            val bars = barsFor(contribution)
-            if (bars.isEmpty()) {
-                panels.add(Panel(contribution.subjectName, null, emptyList(), gradeMean, true))
-                return@forEach
+            val slices = classes.mapNotNull { row ->
+                val mean = row.subjectAverages[contribution.subjectName] ?: return@mapNotNull null
+                val label = row.classTag.trim().ifBlank { "Class" }
+                PieSlice(label, mean.coerceAtLeast(0.0), colours[row.classTag] ?: PIE_COLOURS[0])
             }
-            val highestMean = bars.filterNot { it.unassigned }.maxOfOrNull { it.mean }
-            bars.chunked(BARS_PER_PANEL).forEachIndexed { index, chunk ->
-                val title = if (index == 0) contribution.subjectName else contribution.subjectName + " (continued)"
-                panels.add(Panel(title, highestMean, chunk, gradeMean, false))
-            }
+            panels.add(
+                Panel(
+                    title = analysisTitle(contribution.subjectName),
+                    slices = slices,
+                    gradeMean = gradeMean,
+                    empty = slices.isEmpty() || slices.sumOf { it.mean } <= 0.0,
+                ),
+            )
         }
         return panels
-    }
-
-    private fun barsFor(contribution: SubjectTeacherContributionDto): List<Bar> {
-        val bars = contribution.teachers
-            .sortedByDescending { it.mean }
-            .map { teacher ->
-                val label = when {
-                    teacher.former -> "Former teacher"
-                    teacher.teacherName.isBlank() -> "Teacher"
-                    else -> teacher.teacherName.trim()
-                } + if (teacher.shared && !teacher.former) " (shared)" else ""
-                Bar(label + tagsSuffix(teacher.classTags), teacher.mean)
-            }
-            .toMutableList()
-        contribution.unassigned?.takeIf { it.learners > 0 || it.mean > 0.0 }?.let {
-            bars.add(Bar("Unassigned", it.mean, unassigned = true))
-        }
-        return bars
-    }
-
-    private fun tagsSuffix(tags: List<String>): String {
-        val cleaned = tags.map { it.trim() }.filter { it.isNotEmpty() }
-        return if (cleaned.isEmpty()) "" else " - " + cleaned.joinToString(", ")
     }
 
     // ------------------------------------------------------------- derivations
@@ -654,9 +614,9 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
     }
 
     private fun legendNote(classes: List<ClassGradeAnalysisDto>): String {
-        val weighting = if (usesLearnerWeights(classes)) "learner-weighted GRADE TOTAL" else "GRADE TOTAL (unweighted)"
-        return "MEAN = percentage mean for the subject   \u00b7   TOTAL = class mean of learner totals " +
-            "(sum of subject %)   \u00b7   POS = rank among the grade's classes (1 = best)   \u00b7   " +
+        val weighting = if (usesLearnerWeights(classes)) "learner-weighted GRADE TOTAL/MEAN" else "GRADE TOTAL/MEAN (unweighted)"
+        return "MEAN = percentage mean for the subject   \u00b7   TOTAL = sum of the row's subject means " +
+            "(combined subjects use their component means)   \u00b7   MEAN OVERALL = TOTAL ÷ subjects   \u00b7   POS = rank among the grade's classes (1 = best)   \u00b7   " +
             weighting + " at the foot"
     }
 
@@ -687,18 +647,34 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         private const val HEADER_H = 32f
         private const val ROW_H = 26f
         private const val GRADE_MEAN_H = 22f
-        private const val CLASS_W = 110f
-        private const val TEACHER_W = 130f
-        private const val MEAN_W = 44f
-        private const val POS_W = 28f
+        private const val CLASS_W = 100f
+        private const val TEACHER_W = 120f
+        // 54 pt per subject pair lets the standard 8-component analysis fit one
+        // landscape A4 table page: 337 fixed + 8 × 54 = 769 pt within the 769.89 pt
+        // content width. Do not widen these without re-checking the subject window.
+        private const val MEAN_W = 32f
+        private const val POS_W = 22f
         private const val SUBJECT_PAIR_W = MEAN_W + POS_W
-        private const val OVERALL_MEAN_W = 60f
-        private const val OVERALL_POS_W = 32f
+        private const val OVERALL_SUM_W = 54f
+        private const val OVERALL_MEAN_W = 35f
+        private const val OVERALL_POS_W = 28f
         private const val STAMP_Y = 30f
 
         internal const val CLASS_ROWS_PER_PAGE = 10
         internal const val PANELS_PER_CHART_PAGE = 6
         internal const val CHART_COLUMNS = 3
+
+        /** Distinct, legible fills on white paper; one colour per class. */
+        private val PIE_COLOURS = listOf(
+            ReportTheme.TEAL2,
+            ReportTheme.GOLD2,
+            ReportTheme.CORAL,
+            ReportTheme.BLUE_INK,
+            ReportTheme.AMBER,
+            ReportTheme.TEAL_DARK,
+            ReportTheme.NAVY_SOFT,
+            ReportTheme.MUTED2,
+        )
         private const val CHART_TOP = BAND_H + STRIP_H + 6f
         private const val PANEL_GAP = 12f
         private const val FOOTNOTE_BAND = 78f
@@ -708,8 +684,8 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         internal const val BARS_PER_PANEL = 16
 
         internal const val FOOTNOTE =
-            "Teacher means use complete marks, attributed from current class/subject assignments; " +
-                "later reassignments change this page, not the marks."
+            "Pie sections are the class subject means from the analysis table; each colour is one class. " +
+                "Slice size is proportional to the class mean."
 
         private val ABBREVIATIONS = mapOf(
             "mathematics" to "MATH",
@@ -743,6 +719,10 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
             "science and technology" to "SCI & TECH",
         )
 
+        /** Keep full names for single subjects; compact slash component names only. */
+        private fun analysisTitle(name: String): String =
+            if (name.contains("/")) abbreviation(name) else name.trim()
+
         /** Fixed header map (§2.4): the analysis columns are 72 pt so short labels only. */
         internal fun abbreviation(name: String): String {
             val key = name.trim().lowercase(Locale.US)
@@ -750,7 +730,9 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
             // Combined-subject and component names use slashes ("Scie/Tech", "scie/agri combo").
             // Their first token is more informative than initials from both words.
             if (key.contains("/")) {
-                return key.substringBefore(" ").uppercase(Locale.US).take(9)
+                // Components are individual analysis columns: use the same compact
+                // abbreviation as the class table (SCIE, AGRN), not the pair name.
+                return TraditionalSubjectAbbreviations.of(name)
             }
             val words = key.split(Regex("\\s+")).filter { it.isNotBlank() && it != "&" && it != "and" }
             if (words.size == 1) return words.first().uppercase(Locale.US).take(5)
@@ -784,9 +766,24 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
             weightedMean(analysis.classes.mapNotNull { it.subjectAverages[subject]?.let { mean -> mean to it.studentCount } })
         }
 
-        /** Learner-weighted GRADE MEAN of the OVERALL column (the class mean of learner totals). */
+        /**
+         * The analysis TOTAL column: the sum of the displayed subject means across the
+         * row. Combined subjects contribute their component means; no aggregate combined
+         * percentage is added a second time.
+         */
+        internal fun totalValue(row: ClassGradeAnalysisDto): Double = row.totalAverage
+
+        /** Learner-weighted GRADE TOTAL of the OVERALL column. */
         internal fun weightedOverallMean(analysis: TraditionalGradeAnalysisDto): Double? =
-            weightedMean(analysis.classes.map { it.totalAverage to it.studentCount })
+            weightedMean(analysis.classes.map { totalValue(it) to it.studentCount })
+
+        /** Learner-weighted mean of the per-learner percentage means. */
+        internal fun weightedMeanAverage(analysis: TraditionalGradeAnalysisDto): Double? {
+            val count = analysis.subjects.size.coerceAtLeast(1)
+            return weightedMean(analysis.classes.map { row ->
+                (if (row.meanAverage != 0.0) row.meanAverage else row.totalAverage / count) to row.studentCount
+            })
+        }
 
         private fun weightedMean(values: List<Pair<Double, Int>>): Double? {
             if (values.isEmpty()) return null
@@ -798,7 +795,7 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         }
 
         private fun subjectsPerTablePage(): Int = floor(
-            (PAGE_WIDTH - MARGIN * 2 - CLASS_W - TEACHER_W - OVERALL_MEAN_W - OVERALL_POS_W) / SUBJECT_PAIR_W,
+            (PAGE_WIDTH - MARGIN * 2 - CLASS_W - TEACHER_W - OVERALL_SUM_W - OVERALL_MEAN_W - OVERALL_POS_W) / SUBJECT_PAIR_W,
         ).toInt().coerceAtLeast(1)
     }
 }

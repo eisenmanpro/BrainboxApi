@@ -19,22 +19,24 @@ class ReportCanvasTest {
         assertEquals(595.28f, s5.pageWidth, 0.01f)
         assertEquals(841.89f, s5.pageHeight, 0.01f)
         assertEquals(41, s5.rowsPerPage)
-        assertEquals(53.5f, s5.pairW, 0.1f)
+        assertEquals(21.8f, s5.pairW, 0.1f)
+        assertTrue(s5.tableWidth < s5.pageWidth - 72f)
+        assertEquals((s5.pageWidth - s5.tableWidth) / 2f, s5.tableLeft, 0.01f)
 
         val s9 = ReportTableLayout(9)
         assertTrue(s9.landscape)
         assertEquals(31, s9.rowsPerPage)
-        assertEquals(57.1f, s9.pairW, 0.1f)
+        assertEquals(21.5f, s9.pairW, 0.1f)
 
         val s13 = ReportTableLayout(13)
         assertTrue(s13.compact)
         assertEquals(35, s13.rowsPerPage)
-        assertEquals(41.8f, s13.pairW, 0.1f)
+        assertEquals(16.1f, s13.pairW, 0.1f)
 
         val s17 = ReportTableLayout(17)
         assertTrue(s17.extreme)
         assertEquals(35, s17.rowsPerPage)
-        assertEquals(34.5f, s17.pairW, 0.1f)
+        assertEquals(12.9f, s17.pairW, 0.1f)
     }
 
     @Test

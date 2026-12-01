@@ -84,7 +84,7 @@ class TraditionalCombinedRenderer(
                     )
                 }
                 if (plan.totals) {
-                    val blockTop = layout.tableTop() + layout.headerH + plan.rows * layout.rowH + 6f
+                    val blockTop = layout.tableTop() + layout.headerH + plan.rows * layout.rowH
                     TraditionalListPainter.totalsBlock(
                         canvas,
                         model,

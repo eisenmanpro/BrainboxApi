@@ -138,6 +138,23 @@ class ReportCanvas(
         stream.stroke()
     }
 
+    /** Filled pie wedge; angles are degrees, clockwise from 12 o'clock. */
+    fun fillWedge(cx: Float, cy: Float, radius: Float, startDeg: Float, sweepDeg: Float, color: Color) {
+        if (radius <= 0f || sweepDeg <= 0f) return
+        fillInk(color)
+        stream.moveTo(cx, cy)
+        val steps = maxOf(3, kotlin.math.ceil(kotlin.math.abs(sweepDeg) / 2f).toInt())
+        for (index in 0..steps) {
+            val angle = Math.toRadians((startDeg + sweepDeg * index / steps).toDouble())
+            stream.lineTo(
+                cx + (Math.cos(angle) * radius).toFloat(),
+                cy + (Math.sin(angle) * radius).toFloat(),
+            )
+        }
+        stream.closePath()
+        stream.fill()
+    }
+
     fun star(cx: Float, cy: Float, outer: Float, color: Color) {
         val inner = outer * 0.42f
         fillInk(color)

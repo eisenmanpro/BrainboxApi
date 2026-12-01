@@ -1,6 +1,7 @@
 package com.afrithecus.brainbox.api.traditional
 
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.TeacherAccessPolicy
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
@@ -121,6 +122,7 @@ class TraditionalExamService(
     private val schoolRepository: SchoolRepository,
     private val classMembershipRepository: ClassMembershipRepository,
     private val gradeAuthority: GradeAuthority,
+    private val teacherAccessPolicy: TeacherAccessPolicy,
     private val teacherClassRepository: TeacherClassRepository,
     private val notificationService: NotificationService,
     private val mapper: ObjectMapper,
@@ -1334,6 +1336,7 @@ class TraditionalExamService(
     fun gradeAnalysis(current: CurrentUser, examIdRaw: String): TraditionalGradeAnalysisDto {
         requireStaffReader(current)
         val exam = exam(current, examIdRaw)
+        val grading = sessionGrading(exam)
         // Grade analysis is a printable report, not the analysis snapshot: use the
         // raw capture table so finalisation's omit/REPLACE policy cannot create
         // synthetic marks or remove learners from this PDF.
@@ -1344,27 +1347,45 @@ class TraditionalExamService(
         // absent without excluding the learner; when present they are counted in totals/means.
         val requiredSubjects = subjects.filter { !it.isOptional }
         val complete = table.filter { row ->
-            requiredSubjects.all { subject ->
-                row.subjects.any { it.subjectName.equals(subject.name, ignoreCase = true) && it.rawScore > 0 }
-            }
+            requiredSubjects.all { subject -> subjectIsComplete(row, subject) }
         }
         if (complete.isEmpty()) throw notFound("No complete marks recorded for this exam")
         // Report columns: combined subjects expose each component and the combined subject,
         // so grade analysis is detailed at both levels.
         val analysisSubjectNames = subjects.flatMap { subject ->
+            // The analysis sheet represents a combined subject as its individual
+            // components; each component mean is calculated against its own maximum.
+            // Do not add the aggregate combined column as a separate subject.
             if (subject.subjectType == TraditionalSubjectType.COMBINED) {
-                subjectComponentDtos(subject).map { it.name } + subject.name
+                subjectComponentDtos(subject).map { it.name }
             } else {
                 listOf(subject.name)
             }
         }
         val subjectMaxById = subjects.associate { it.subjectId to it.maxScore }
+        val subjectMaxByName = LinkedHashMap<String, Int>()
+        subjects.forEach { subject ->
+            if (subject.subjectType == TraditionalSubjectType.COMBINED) {
+                subjectComponentDtos(subject).forEach { component -> subjectMaxByName[component.name] = component.maxScore }
+            } else {
+                subjectMaxByName[subject.name] = subject.maxScore
+            }
+        }
         val marksByStudent = markRepository.findAllByExamId(exam.id).groupBy { it.studentId }
         val percentagesByStudent = complete.associate { row ->
             val studentId = UUID.fromString(row.studentId)
-            studentId to marksByStudent[studentId].orEmpty().associate { mark ->
-                mark.subjectId to (mark.percentage ?: percentage(mark.rawScore, subjectMaxById[mark.subjectId] ?: exam.maxScore))
+            val values = LinkedHashMap<String, Double>()
+            marksByStudent[studentId].orEmpty().forEach { mark ->
+                val subject = subjects.firstOrNull { it.subjectId == mark.subjectId } ?: return@forEach
+                val result = subjectResult(subject, mark, grading)
+                values[subject.subjectId] = result.percentage
+                if (subject.subjectType == TraditionalSubjectType.COMBINED) {
+                    result.components.orEmpty().forEach { component ->
+                        values[component.name] = component.percentage
+                    }
+                }
             }
+            studentId to values
         }
         val reportPercentagesByStudent = complete.associate { row ->
             val studentId = UUID.fromString(row.studentId)
@@ -1372,14 +1393,29 @@ class TraditionalExamService(
             val values = LinkedHashMap<String, Double>()
             marks.forEach { mark ->
                 val subject = subjects.firstOrNull { it.subjectId == mark.subjectId } ?: return@forEach
-                val pct = mark.percentage ?: percentage(mark.rawScore, subjectMaxById[mark.subjectId] ?: exam.maxScore)
-                values[subject.name] = pct
+                val result = subjectResult(subject, mark, grading)
+                values[subject.name] = result.percentage
                 if (subject.subjectType == TraditionalSubjectType.COMBINED) {
-                    val componentScores = parseComponentScores(mark.componentScores)
-                    subjectComponentDtos(subject).forEach { component ->
-                        val score = componentScores[component.componentId] ?: 0
-                        values[component.name] = percentage(score, component.maxScore)
+                    result.components.orEmpty().forEach { component ->
+                        values[component.name] = component.percentage
                     }
+                }
+            }
+            studentId to values
+        }
+        // Raw scores are kept alongside percentages because the school's footer formula
+        // is AVERAGE(raw scores) / subject max * 100, not the mean of cached percentages.
+        // A combined subject contributes each component separately, against its own max.
+        val rawValuesByStudent = complete.associate { row ->
+            val studentId = UUID.fromString(row.studentId)
+            val values = LinkedHashMap<String, Double>()
+            marksByStudent[studentId].orEmpty().forEach { mark ->
+                val subject = subjects.firstOrNull { it.subjectId == mark.subjectId } ?: return@forEach
+                val result = subjectResult(subject, mark, grading)
+                if (subject.subjectType == TraditionalSubjectType.COMBINED) {
+                    result.components.orEmpty().forEach { component -> values[component.name] = component.rawScore.toDouble() }
+                } else {
+                    values[subject.name] = result.rawScore.toDouble()
                 }
             }
             studentId to values
@@ -1387,24 +1423,34 @@ class TraditionalExamService(
         // Page-1 subject means in exam subject order (§2.5D), expanded to component columns.
         val gradeSubjectMeans = LinkedHashMap<String, Double>()
         analysisSubjectNames.forEach { name ->
-            val values = reportPercentagesByStudent.values.mapNotNull { it[name] }
-            gradeSubjectMeans[name] = round2(if (values.isEmpty()) 0.0 else values.average())
+            val values = rawValuesByStudent.values.mapNotNull { it[name] }
+            val max = subjectMaxByName[name] ?: 0
+            gradeSubjectMeans[name] = round2(
+                if (values.isEmpty() || max <= 0) 0.0 else values.average() / max * 100.0,
+            )
         }
         val teacherNames = classTeacherNames(exam)
         val summaries = complete.groupBy { it.classTag }.map { (classTag, rows) ->
             val subjectAverages = LinkedHashMap<String, Double>()
             analysisSubjectNames.forEach { name ->
-                val values = rows.mapNotNull { reportPercentagesByStudent[UUID.fromString(it.studentId)]?.get(name) }
-                if (values.isNotEmpty()) subjectAverages[name] = round2(values.average())
+                val values = rows.mapNotNull { rawValuesByStudent[UUID.fromString(it.studentId)]?.get(name) }
+                val max = subjectMaxByName[name] ?: 0
+                if (values.isNotEmpty() && max > 0) {
+                    subjectAverages[name] = round2(values.average() / max * 100.0)
+                }
             }
             ClassGradeAnalysisDto(
                 classTag = classTag,
                 teacherName = teacherNames[TraditionalSubjectTeacherAttribution.normalizeKey(classTag)].orEmpty(),
                 subjectAverages = subjectAverages,
                 subjectPositions = emptyMap(),
-                totalAverage = round2(rows.map { it.totalPercentage }.average()),
+                // The analysis TOTAL is the sum of the displayed subject means
+                // (one mean per configured subject/component), not the learner's
+                // aggregate percentage and not the raw mark total.
+                totalAverage = round2(subjectAverages.values.sum()),
                 overallPosition = 0,
                 studentCount = rows.size,
+                meanAverage = round2(if (subjectAverages.isEmpty()) 0.0 else subjectAverages.values.average()),
             )
         }
         // Subject and overall positions are unique sequential, mean desc then class name asc
@@ -2050,13 +2096,21 @@ class TraditionalExamService(
             examRepository.findAll().sortedByDescending { it.createdAt }
         }
         if (user.role != Role.TEACHER || gradeAuthority.isSchoolWide(user)) return schoolScoped
-        // Paper exams are grade scoped for every teaching account (owner decision):
-        // a class teacher and a coordinator both see only the grade on their account.
-        // Owning or teaching a class in another grade does not widen the list. Only a
-        // legacy teacher with no grade on record falls back to the grades of the
-        // classes they own; with neither, no sessions are listed (never the school).
+        // Paper exams are grade scoped for teaching accounts: a class teacher and a
+        // coordinator see only the grade on their account. A plain subject teacher
+        // sees the grades of every class where they hold a subject row (plus their
+        // profile grade when set) so a class-table request can surface that class's
+        // finalised papers. With no profile grade and no assigned class, no sessions
+        // are listed (never the school).
         val ownGrade = user.gradeLevel?.takeIf { it.isNotBlank() }?.let(::canonicalGrade)
-        val grades = ownGrade?.let { setOf(it) } ?: gradeAuthority.teachingGrades(user.id)
+        val assignedGrades = teacherAccessPolicy.classesForTeacher(user.id)
+            .mapNotNull { it.gradeLevel?.takeIf(String::isNotBlank)?.let(::canonicalGrade) }
+            .toSet()
+        val grades = if (user.subRole == null) {
+            ownGrade?.let { assignedGrades + it } ?: assignedGrades
+        } else {
+            ownGrade?.let { setOf(it) } ?: assignedGrades
+        }
         if (grades.isEmpty()) return emptyList()
         val normalized = grades.map { canonicalGrade(it).lowercase() }.toSet()
         return schoolScoped.filter { canonicalGrade(it.gradeLevel).lowercase() in normalized }
@@ -2136,8 +2190,22 @@ class TraditionalExamService(
         )
     }
 
+    private fun subjectIsComplete(row: StudentGradeRowDto, subject: TraditionalExamSubjectEntity): Boolean {
+        val result = row.subjects.firstOrNull { it.subjectName.equals(subject.name, ignoreCase = true) } ?: return false
+        if (result.rawScore <= 0) return false
+        val components = subjectComponentDtos(subject)
+        if (subject.subjectType == TraditionalSubjectType.COMBINED && components.isNotEmpty()) {
+            val present = result.components.orEmpty()
+            return components.all { config ->
+                present.any {
+                    it.name.equals(config.name, ignoreCase = true) && it.rawScore > 0
+                }
+            }
+        }
+        return true
+    }
+
     private fun subjectResult(subject: TraditionalExamSubjectEntity, mark: TraditionalMarkEntity, grading: GradingConfigDto): TraditionalSubjectResultDto {
-        val percentage = mark.percentage ?: percentage(mark.rawScore, subject.maxScore)
         val components = subjectComponentDtos(subject)
         val componentScores = parseComponentScores(mark.componentScores)
         val componentResults = if (subject.subjectType == TraditionalSubjectType.COMBINED && components.isNotEmpty()) {
@@ -2149,15 +2217,25 @@ class TraditionalExamService(
         } else {
             null
         }
+        // Reports always recompute from the current session configuration. The cached
+        // mark.percentage/gradeBand may have been calculated before a coordinator changed
+        // a subject maximum or the grading bands; using it here would keep stale values.
+        val raw = if (componentResults != null) componentResults.sumOf { it.rawScore } else mark.rawScore
+        val effectiveMax = if (componentResults != null && componentResults.isNotEmpty()) {
+            componentResults.sumOf { it.maxScore }
+        } else {
+            subject.maxScore
+        }
+        val pct = percentage(raw, effectiveMax)
         val details = componentScores.entries.joinToString(", ") { (id, score) ->
             (components.find { it.componentId == id }?.name ?: id) + ": " + score
         }.ifBlank { null }
         return TraditionalSubjectResultDto(
             subjectName = subject.name,
-            rawScore = mark.rawScore,
-            maxScore = subject.maxScore,
-            percentage = round2(percentage),
-            grade = mark.gradeBand ?: gradeBand(percentage, grading),
+            rawScore = raw,
+            maxScore = effectiveMax,
+            percentage = round2(pct),
+            grade = gradeBand(pct, grading),
             isCombined = subject.subjectType == TraditionalSubjectType.COMBINED,
             componentDetails = details,
             components = componentResults,
@@ -2437,10 +2515,12 @@ class TraditionalExamService(
     }
 
     /**
-     * D13/D14: one contribution panel per exam subject in exam order. The attribution
-     * rules live in [TraditionalSubjectTeacherAttribution]; this method batch-loads the
-     * class assignments and the teacher accounts once (no query per bar), then feeds the
-     * complete learners and the page-1 subject means so the bars reconcile.
+     * D13/D14: one contribution panel per displayed analysis subject in exam order.
+     * Combined exam subjects are split into their components, matching the page-1
+     * component columns and the class-table footer. The attribution rules live in
+     * [TraditionalSubjectTeacherAttribution]; this method batch-loads the class
+     * assignments and teacher accounts once, then feeds the complete learners and the
+     * page-1 means so the bars reconcile.
      */
     private fun subjectTeacherContributions(
         exam: TraditionalExamEntity,
@@ -2474,15 +2554,29 @@ class TraditionalExamService(
                 percentages = percentagesByStudent[UUID.fromString(row.studentId)].orEmpty(),
             )
         }
-        val panels = subjects.map { subject ->
+        // One contribution panel per displayed analysis subject. Combined subjects are
+        // split into their components so the panel means match the component columns on
+        // page 1 and the class-table footer, not the aggregate combined percentage.
+        val panels = gradeSubjectMeans.keys.mapNotNull { name ->
+            val configured = subjects.firstOrNull { subject ->
+                if (subject.subjectType == TraditionalSubjectType.COMBINED) {
+                    subjectComponentDtos(subject).any { it.name == name }
+                } else {
+                    subject.name == name
+                }
+            } ?: return@mapNotNull null
+            val component = if (configured.subjectType == TraditionalSubjectType.COMBINED) {
+                subjectComponentDtos(configured).firstOrNull { it.name == name }
+            } else null
             TraditionalSubjectTeacherAttribution.SubjectPanel(
-                subjectId = subject.subjectId,
-                subjectName = subject.name,
-                matchKeys = TraditionalSubjectTeacherAttribution.subjectMatchKeys(
-                    subject.name,
-                    subjectComponentDtos(subject).map { it.name },
-                ),
-                gradeMean = gradeSubjectMeans[subject.name] ?: 0.0,
+                subjectId = component?.name ?: configured.subjectId,
+                subjectName = name,
+                matchKeys = if (component != null) {
+                    TraditionalSubjectTeacherAttribution.subjectMatchKeys(name, listOf(configured.name))
+                } else {
+                    TraditionalSubjectTeacherAttribution.subjectMatchKeys(configured.name)
+                },
+                gradeMean = gradeSubjectMeans[name] ?: 0.0,
             )
         }
         return TraditionalSubjectTeacherAttribution.build(panels, rows, assignments)

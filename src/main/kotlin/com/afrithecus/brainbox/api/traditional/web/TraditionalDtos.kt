@@ -457,11 +457,13 @@ data class ClassGradeAnalysisDto(
     /** Subject percentage means in exam subject order (D10); keys are subject names (§2.5F). */
     val subjectAverages: Map<String, Double>,
     val subjectPositions: Map<String, Int>,
-    /** Class mean of learner totals (Σ subject %), the sheet's TOTAL column (§2.5D). */
+    /** Class mean of learner totals (Σ subject %); kept for the existing API contract. */
     val totalAverage: Double,
     val overallPosition: Int,
     /** Ranked (complete) learners behind this row (D3): the weight of the GRADE MEAN row. */
     val studentCount: Int = 0,
+    /** Class mean of the per-learner percentage mean; printed alongside the unweighted total. */
+    val meanAverage: Double = 0.0,
 )
 
 /** One bar on the §2.5I subject-teacher contribution page: a teacher's marks in one subject. */

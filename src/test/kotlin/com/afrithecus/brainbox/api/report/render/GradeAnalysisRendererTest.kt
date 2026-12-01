@@ -109,6 +109,7 @@ class GradeAnalysisRendererTest {
         assertTrue(page.contains("Classcomparison-subjectmeans"), page)
         assertTrue(page.contains("CLASSTEACHER"), page)
         assertTrue(page.contains("GRADETOTAL"), page)
+        assertTrue(page.contains("MEAN"), page)
 
         // Rows are sorted by overall position, not by the payload order.
         val order = listOf("G5RHINO", "G5LION", "G5BUFFALO", "G5ELEPHANT", "G5CHEETAH").map { page.indexOf(it) }
@@ -146,7 +147,9 @@ class GradeAnalysisRendererTest {
         // "CONTRIBUTION" extracts as "CONTRIBUON" until A14 fixes the ligature.
         assertTrue(chartPage.contains("SUBJECTTEACHER"), chartPage)
         assertTrue(chartPage.contains("-GRADE5-TERM32026"), chartPage)
-        assertTrue(chartPage.contains("currentclass/subjectassignments"), chartPage)
+        assertTrue(chartPage.contains("Piesectionsaretheclasssubjectmeans"), chartPage)
+        assertTrue(chartPage.contains("classmeans"), chartPage)
+        assertTrue(chartPage.contains("G5RHINO"), chartPage)
         assertTrue(chartPage.contains("grademean"), chartPage)
         assertTrue(chartPage.contains("Page2of2"), chartPage)
     }
@@ -247,31 +250,31 @@ class GradeAnalysisRendererTest {
         40.0 + 2.0 * subjectsB.indexOf(subject) + 5.0 * classIndex
 
     @Test
-    fun `chart pages print six subject panels each with every teacher mark`() {
+    fun `chart pages print a class pie for each subject`() {
         val bytes = renderer.render(spec(fixtureB()))
         val pages = textByPage(bytes)
 
-        // 13 subjects = 3 table pages (6 columns each) + 3 chart pages (6 panels each).
-        assertEquals(6, pages.size)
+        // 13 subjects = 2 table pages (8 columns each) + 3 chart pages (6 panels each).
+        assertEquals(5, pages.size)
         pages.forEach { page ->
             assertFalse(flatten(page).isEmpty(), "every page must have content")
         }
-        assertEquals(3, pages.count { flatten(it).contains("CLASSTEACHER") }, "one header per table page")
+        assertEquals(2, pages.count { flatten(it).contains("CLASSTEACHER") }, "one header per table page")
 
-        val firstChartPage = flatten(pages[3])
-        assertEquals(6, firstChartPage.split("grademean").size - 1, "six panels on a chart page")
-        assertTrue(firstChartPage.contains("J.Mwangi"), firstChartPage)
-        assertTrue(firstChartPage.contains("Formerteacher"), firstChartPage)
-        assertTrue(firstChartPage.contains("Unassigned"), firstChartPage)
-        assertTrue(firstChartPage.contains("(shared)"), firstChartPage)
+        val firstChartPage = flatten(pages[2])
+        assertTrue(firstChartPage.contains("classmeans"), firstChartPage)
+        assertTrue(firstChartPage.contains("MATHEMATICS"), firstChartPage)
         assertTrue(firstChartPage.contains("G5LION"), firstChartPage)
-        assertTrue(firstChartPage.contains("Teachermeansusecompletemarks"), firstChartPage)
+        assertTrue(firstChartPage.contains("G5BUFFALO"), firstChartPage)
+        assertTrue(firstChartPage.contains("Piesectionsaretheclasssubjectmeans"), firstChartPage)
+        assertFalse(firstChartPage.contains("J.Mwangi"), "teacher bars are replaced by class pies")
+        assertFalse(firstChartPage.contains("Formerteacher"), firstChartPage)
+        assertFalse(firstChartPage.contains("Unassigned"), firstChartPage)
 
-        assertEquals(6, flatten(pages[4]).split("grademean").size - 1)
-        val lastChartPage = flatten(pages[5])
+        val lastChartPage = flatten(pages[4])
         assertTrue(lastChartPage.contains("Nocomplete"), lastChartPage)
         assertEquals(0, lastChartPage.split("grademean").size - 1, "the last subject has no complete marks")
-        assertTrue(lastChartPage.contains("Teachermeansusecompletemarks"), lastChartPage)
+        assertTrue(lastChartPage.contains("Piesectionsaretheclasssubjectmeans"), lastChartPage)
     }
 
     @Test
@@ -285,14 +288,14 @@ class GradeAnalysisRendererTest {
         assertEquals(50.0, pageMean, 1e-9)
         assertEquals(pageMean, weightedBars, 1e-9, "bars must account for the page-1 subject mean")
 
-        val chartPage = flatten(textByPage(renderer.render(spec(analysis)))[3])
+        val chartPage = flatten(textByPage(renderer.render(spec(analysis)))[2])
         assertTrue(chartPage.contains("50.0%"), "the panel caption prints the same grade mean: " + chartPage)
     }
 
     // --------------------------------------------------------------- fixture C
 
     @Test
-    fun `more than sixteen teachers continue the panel on the next one`() {
+    fun `pie sections name every class on the same panel`() {
         val analysis = TraditionalGradeAnalysisDto(
             examId = "exam-c",
             gradeLevel = "Grade 4",
@@ -318,10 +321,12 @@ class GradeAnalysisRendererTest {
 
         assertEquals(2, pages.size)
         val chartPage = flatten(pages[1])
-        assertTrue(chartPage.contains("MATHEMATICS(CONTINUED)"), chartPage)
-        assertTrue(chartPage.contains("Teacher18"), chartPage)
-        assertTrue(chartPage.contains("Teacher09"), chartPage)
-        assertTrue(chartPage.contains("Teacher01"), chartPage)
+        assertTrue(chartPage.contains("MATHEMATICS"), chartPage)
+        assertTrue(chartPage.contains("4A"), chartPage)
+        assertTrue(chartPage.contains("4B"), chartPage)
+        assertTrue(chartPage.contains("70.0"), chartPage)
+        assertTrue(chartPage.contains("60.0"), chartPage)
+        assertFalse(chartPage.contains("CONTINUED"), "class pies fit one panel")
     }
 
     // --------------------------------------------------------------- fixture D

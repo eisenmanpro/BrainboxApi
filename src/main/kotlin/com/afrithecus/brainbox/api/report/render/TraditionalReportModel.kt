@@ -10,6 +10,7 @@ import com.afrithecus.brainbox.api.traditional.web.SubjectConfigDto
 import org.apache.pdfbox.pdmodel.PDDocument
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject
 import java.util.Locale
+import kotlin.math.roundToLong
 
 /**
  * Render model for the two dense traditional list documents (plan A9a/A9b, sections 2.5B/2.5C),
@@ -24,12 +25,15 @@ import java.util.Locale
  *    absent without making a learner incomplete;
  *  - incomplete learners (missing required subject or a zero required subject total) kept out of
  *    positions, totals and means, ordered class then name;
- *  - TOTAL = StudentGradeRowDto.totalPercentage (the sheet's G.TOTAL = sum of subject percentages),
- *    MEAN = TOTAL / subjects offered (required subjects always count; an offered optional subject
+ *  - TOTAL/SUM = StudentGradeRowDto.totalPercentage (the sheet's G.TOTAL = sum of subject percentages),
+ *    MEAN = SUM / subjects offered (required subjects always count; an offered optional subject
  *    counts, an absent optional does not), level = the band resolved from MEAN (D17/D18).
  *
- * A zero COMPONENT inside a combined subject does not hide the learner: the combined subject's
- * raw total is still a real mark, so only a whole-subject zero/missing is incomplete (decision 15).
+ * Incomplete learners are placed in the separate table below; their SUM is printed but no MEAN is
+ * calculated or printed.
+ *
+ * A missing or zero component inside a combined subject makes that subject incomplete for report
+ * ranking; the learner goes to the separate incomplete table but keeps the SUM of available scores.
  *
  * The TraditionalListPainter in this file is the shared page furniture of both list renderers
  * (two-row header, zebra rows, totals block, incomplete section, stamp, footer). It lives here so
@@ -43,15 +47,21 @@ data class TraditionalSubjectColumn(
     val maxScore: Int,
     /** Optional subjects do not make a learner incomplete when absent. */
     val optional: Boolean = false,
-    /** SINGLE = the subject itself; COMPONENT = one raw component; COMBINED = the subject percentage. */
+    /** SINGLE = the subject itself; COMPONENT = one raw component; COMPONENT_LEVEL = that component's level; COMBINED = the subject percentage. */
     val kind: TraditionalColumnKind = TraditionalColumnKind.SINGLE,
     /** Parent subject name used to locate the DTO result. */
     val parentName: String? = null,
     /** Component name used to locate the component result. */
     val componentName: String? = null,
+    /** Configured subject group (single subject or combined set) this column belongs to. */
+    val groupIndex: Int = 0,
+    /** Number of physical columns in that group: 3 for a single, 2 per component + 2 for the combined %. */
+    val groupColumnCount: Int = 1,
+    /** Number of printable cells in that group: 3 for a single, 2 per component + 2 for the combined %. */
+    val groupCellCount: Int = if (kind == TraditionalColumnKind.SINGLE) 3 else 1,
 )
 
-enum class TraditionalColumnKind { SINGLE, COMPONENT, COMBINED }
+enum class TraditionalColumnKind { SINGLE, COMPONENT, COMPONENT_LEVEL, COMBINED }
 
 /** One printed SCORE / % / LVL triple; present is false for a subject the learner did not sit. */
 data class TraditionalSubjectCell(
@@ -89,6 +99,9 @@ data class TraditionalListModel(
     val ranked: List<TraditionalListRow>,
     val incomplete: List<TraditionalListRow>,
     val subjectMeans: List<Double>,
+    val subjectRawTotals: List<Double>,
+    val subjectPercentageTotals: List<Double>,
+    val subjectRawMeans: List<Double>,
     val learnerTotalSum: Double,
     val overallMean: Double,
     val overallGrade: String,
@@ -238,18 +251,37 @@ object TraditionalReportModel {
     /** Printed columns: single subjects keep one trio; combined subjects expose components then the combined %. */
     fun subjectColumns(spec: GradeTableSpec): List<TraditionalSubjectColumn> {
         val configured = spec.exam.subjects
-        if (configured.isNotEmpty()) return configured.flatMap { config ->
+        if (configured.isNotEmpty()) return configured.mapIndexed { groupIndex, config ->
             if (config.type == TraditionalSubjectType.COMBINED && !config.components.isNullOrEmpty()) {
-                config.components.map { component ->
-                    TraditionalSubjectColumn(
-                        subjectId = config.subjectId,
-                        name = component.name,
-                        abbreviation = TraditionalSubjectAbbreviations.of(component.name),
-                        maxScore = component.maxScore,
-                        optional = config.isOptional,
-                        kind = TraditionalColumnKind.COMPONENT,
-                        parentName = config.name,
-                        componentName = component.name,
+                val groupColumns = config.components.size * 2 + 2
+                config.components.flatMap { component ->
+                    listOf(
+                        TraditionalSubjectColumn(
+                            subjectId = config.subjectId,
+                            name = component.name,
+                            abbreviation = TraditionalSubjectAbbreviations.of(component.name),
+                            maxScore = component.maxScore,
+                            optional = config.isOptional,
+                            kind = TraditionalColumnKind.COMPONENT,
+                            parentName = config.name,
+                            componentName = component.name,
+                            groupIndex = groupIndex,
+                            groupColumnCount = groupColumns,
+                            groupCellCount = 1,
+                        ),
+                        TraditionalSubjectColumn(
+                            subjectId = config.subjectId,
+                            name = component.name,
+                            abbreviation = "",
+                            maxScore = component.maxScore,
+                            optional = config.isOptional,
+                            kind = TraditionalColumnKind.COMPONENT_LEVEL,
+                            parentName = config.name,
+                            componentName = component.name,
+                            groupIndex = groupIndex,
+                            groupColumnCount = groupColumns,
+                            groupCellCount = 1,
+                        ),
                     )
                 } + TraditionalSubjectColumn(
                     subjectId = config.subjectId,
@@ -259,31 +291,36 @@ object TraditionalReportModel {
                     optional = config.isOptional,
                     kind = TraditionalColumnKind.COMBINED,
                     parentName = config.name,
+                    groupIndex = groupIndex,
+                    groupColumnCount = groupColumns,
+                    groupCellCount = 2,
                 )
             } else {
-                listOf(column(config))
+                listOf(column(config, groupIndex))
             }
-        }
+        }.flatten()
         // Defensive: an exam snapshot without subjects still renders from the rows it carries.
         val sample = spec.rows.firstOrNull { it.subjects.isNotEmpty() }?.subjects ?: return emptyList()
-        return sample.map { result ->
+        return sample.mapIndexed { index, result ->
             TraditionalSubjectColumn(
                 subjectId = result.subjectName,
                 name = result.subjectName,
                 abbreviation = TraditionalSubjectAbbreviations.of(result.subjectName),
                 maxScore = result.maxScore,
                 parentName = result.subjectName,
+                groupIndex = index,
             )
         }
     }
 
-    private fun column(config: SubjectConfigDto): TraditionalSubjectColumn = TraditionalSubjectColumn(
+    private fun column(config: SubjectConfigDto, groupIndex: Int): TraditionalSubjectColumn = TraditionalSubjectColumn(
         subjectId = config.subjectId,
         name = config.name,
         abbreviation = TraditionalSubjectAbbreviations.of(config.name),
         maxScore = config.maxScore,
         optional = config.isOptional,
         parentName = config.name,
+        groupIndex = groupIndex,
     )
 
     private fun build(
@@ -294,23 +331,23 @@ object TraditionalReportModel {
         val subjects = subjectColumns(spec)
         val bands = resolveBands(spec.bands)
         val configured = spec.exam.subjects
-        val requiredNames = configured.filter { !it.isOptional }.map { it.name }
+        val requiredSubjects = configured.filter { !it.isOptional }
         val complete = ArrayList<TraditionalListRow>()
         val incomplete = ArrayList<TraditionalListRow>()
         rows.forEach { dto ->
             val cells = subjects.map { subjectCell(it, dto, bands) }
-            val total = dto.totalPercentage
-                .takeIf { it.isFinite() }
-                ?.coerceAtLeast(0.0)
-                ?: cells.sumOf { it.percentage }
-            val countedSubjects = if (configured.isNotEmpty()) {
-                configured.count { it.isOptional.not() } +
-                    configured.count { subject ->
-                        subject.isOptional && dto.subjectResult(subject.name)?.rawScore?.let { it > 0 } == true
-                    }
-            } else {
-                cells.count { it.present && it.rawScore > 0 }
+            // Combined subjects are calculated as their individual components.
+            // Sum those component percentages only; the aggregate combined % cell
+            // is a display value and must not be counted a second time.
+            val countedColumns = subjects.indices.filter { index ->
+                val column = subjects[index]
+                column.kind != TraditionalColumnKind.COMBINED &&
+                    column.kind != TraditionalColumnKind.COMPONENT_LEVEL &&
+                    (!column.optional || dto.subjectResult(column.parentName ?: column.name)
+                        ?.rawScore?.let { it > 0 } == true)
             }
+            val total = countedColumns.sumOf { cells[it].percentage }
+            val countedSubjects = countedColumns.size
             val mean = if (countedSubjects == 0) 0.0 else total / countedSubjects
             val level = levelFor(mean, bands)
             val row = TraditionalListRow(
@@ -323,10 +360,8 @@ object TraditionalReportModel {
                 mean = mean,
                 level = level.uppercase(Locale.US),
             )
-            val isComplete = if (requiredNames.isNotEmpty()) {
-                requiredNames.all { name ->
-                    dto.subjectResult(name)?.let { it.rawScore > 0 } == true
-                }
+            val isComplete = if (requiredSubjects.isNotEmpty()) {
+                requiredSubjects.all { subject -> dto.subjectIsComplete(subject) }
             } else {
                 cells.all { it.present && it.rawScore > 0 }
             }
@@ -342,15 +377,30 @@ object TraditionalReportModel {
             )
             .mapIndexed { index, row -> row.copy(position = index + 1) }
 
+        // Footer MEAN follows the imported sheet formula =AVERAGE(first:last)/max*100:
+        // average the raw scores for the column, then divide by that column's dynamic
+        // maximum. Averaging pre-computed percentages is wrong when maxima differ.
         val subjectMeans = subjects.indices.map { index ->
             val values = ranked.mapNotNull { row ->
                 row.cells.getOrNull(index)
-                    ?.takeIf { it.present && it.rawScore > 0 }
-                    ?.percentage
+                    ?.takeIf { it.present }
+                    ?.rawScore
+                    ?.toDouble()
             }
-            if (values.isEmpty()) 0.0 else values.average()
+            val max = subjects[index].maxScore
+            if (values.isEmpty() || max <= 0) 0.0 else values.average() / max * 100.0
         }
         val learnerTotalSum = ranked.sumOf { it.total }
+        val subjectRawTotals = subjects.indices.map { index ->
+            ranked.sumOf { row -> row.cells.getOrNull(index)?.takeIf { it.present }?.rawScore?.toDouble() ?: 0.0 }
+        }
+        val subjectPercentageTotals = subjects.indices.map { index ->
+            ranked.sumOf { row -> row.cells.getOrNull(index)?.takeIf { it.present }?.percentage ?: 0.0 }
+        }
+        val subjectRawMeans = subjects.indices.map { index ->
+            val values = ranked.mapNotNull { row -> row.cells.getOrNull(index)?.takeIf { it.present }?.rawScore?.toDouble() }
+            if (values.isEmpty()) 0.0 else values.average()
+        }
         val overallMean = if (ranked.isEmpty()) 0.0 else ranked.sumOf { it.mean } / ranked.size
         val classMean = if (classTag == null) null else overallMean
         val classTeacher = classTag?.let { tag ->
@@ -373,11 +423,18 @@ object TraditionalReportModel {
             examTitle = spec.exam.title.trim(),
             termLabel = "${spec.exam.term.displayName()} ${spec.exam.year}",
             schoolName = spec.branding.schoolName.trim(),
-            layout = ReportTableLayout(subjects.size.coerceAtLeast(1)),
+            layout = ReportTableLayout(
+                subjects.size.coerceAtLeast(1),
+                subjects.map { it.groupIndex }.maxOrNull()?.plus(1) ?: 1,
+                subjects.sumOf { it.groupCellCount }.coerceAtLeast(1),
+            ),
             subjects = subjects,
             ranked = ranked,
             incomplete = orderedIncomplete,
             subjectMeans = subjectMeans,
+            subjectRawTotals = subjectRawTotals,
+            subjectPercentageTotals = subjectPercentageTotals,
+            subjectRawMeans = subjectRawMeans,
             learnerTotalSum = learnerTotalSum,
             overallMean = overallMean,
             overallGrade = levelFor(overallMean, bands),
@@ -405,14 +462,15 @@ object TraditionalReportModel {
     ): TraditionalSubjectCell {
         val result = row.subjectResult(column.parentName ?: column.name)
             ?: return TraditionalSubjectCell(rawScore = 0, percentage = 0.0, level = "", present = false)
-        if (column.kind == TraditionalColumnKind.COMPONENT) {
+        if (column.kind == TraditionalColumnKind.COMPONENT || column.kind == TraditionalColumnKind.COMPONENT_LEVEL) {
             val component = result.components.orEmpty().firstOrNull {
                 TraditionalSubjectAbbreviations.normalise(it.name) == TraditionalSubjectAbbreviations.normalise(column.componentName ?: column.name)
             } ?: return TraditionalSubjectCell(rawScore = 0, percentage = 0.0, level = "", present = false)
             return TraditionalSubjectCell(
                 rawScore = component.rawScore.coerceAtLeast(0),
                 percentage = component.percentage.coerceIn(0.0, 100.0),
-                level = component.grade.trim().uppercase(Locale.US),
+                level = component.grade.trim().uppercase(Locale.US).takeIf { it.isNotEmpty() }
+                    ?: levelFor(component.percentage.coerceIn(0.0, 100.0), bands),
                 present = true,
             )
         }
@@ -430,6 +488,20 @@ object TraditionalReportModel {
     private fun StudentGradeRowDto.subjectResult(name: String) = subjects.firstOrNull {
         TraditionalSubjectAbbreviations.normalise(it.subjectName) == TraditionalSubjectAbbreviations.normalise(name)
     }
+
+    private fun StudentGradeRowDto.subjectIsComplete(subject: SubjectConfigDto): Boolean {
+        val result = subjectResult(subject.name) ?: return false
+        if (result.rawScore <= 0) return false
+        val components = subject.components.orEmpty()
+        if (components.isEmpty()) return true
+        val present = result.components.orEmpty()
+        return components.all { config ->
+            present.any {
+                TraditionalSubjectAbbreviations.normalise(it.name) == TraditionalSubjectAbbreviations.normalise(config.name) &&
+                    it.rawScore > 0
+            }
+        }
+    }
 }
 
 /**
@@ -438,7 +510,8 @@ object TraditionalReportModel {
  * (54 pt) totals block with the EXAM OFFICE horizontal stamp and the grading legend, and the
  * "Students with incomplete marks" section with its own headers and repair note.
  */
-/** "1 learner" / "39 learners" for the totals and incomplete labels. */
+/** Printed totals are whole marks/percentages; means keep one decimal. */
+internal fun whole(value: Double): String = value.roundToLong().toString()
 internal fun learnerCount(count: Int): String = count.toString() + " " + (if (count == 1) "learner" else "learners")
 
 /** "1 ranked learner" / "39 ranked learners" for the totals block label. */
@@ -484,8 +557,8 @@ internal object TraditionalListPainter {
     fun header(canvas: ReportCanvas, model: TraditionalListModel, tableTop: Float = model.layout.tableTop()) {
         val layout = model.layout
         val theme = canvas.theme
-        val x = MARGIN
-        val width = canvas.width - MARGIN * 2
+        val x = layout.tableLeft
+        val width = layout.tableWidth
         val row1H = 13f
         val row2H = layout.headerH - row1H
         val base1 = canvas.top(tableTop + row1H / 2f + 2.1f)
@@ -498,26 +571,34 @@ internal object TraditionalListPainter {
         canvas.fillRect(x, canvas.top(tableTop + layout.headerH), width, layout.headerH, ReportTheme.NAVY)
         canvas.tracked("POS", x + 2f, base1, theme.sansBold, 5.2f, 1.0f, ReportTheme.PAPER)
         canvas.tracked("NAME", x + layout.posW + 4f, base1, theme.sansBold, 5.2f, 1.0f, ReportTheme.PAPER)
-        model.subjects.forEachIndexed { index, subject ->
-            val px = subjectX + index * layout.pairW
-            canvas.textC(subject.abbreviation, px + layout.pairW / 2f, base1, theme.sansBold, headerFont, ReportTheme.PAPER)
+        var px = subjectX
+        model.subjects.forEach { subject ->
+            val itemW = when (subject.kind) { TraditionalColumnKind.SINGLE -> layout.pairW * 3f; TraditionalColumnKind.COMBINED -> layout.pairW * 2f; else -> layout.pairW }
+            val center = px + itemW / 2f
+            if (subject.kind != TraditionalColumnKind.COMPONENT_LEVEL) {
+                canvas.textC(subject.abbreviation, center, base1, theme.sansBold, headerFont, ReportTheme.PAPER)
+            }
             when (subject.kind) {
+                TraditionalColumnKind.COMPONENT_LEVEL -> {
+                    canvas.textC("LVL", center, base2, theme.sans, subFont, dim)
+                }
                 TraditionalColumnKind.COMPONENT -> {
-                    canvas.textC("SCORE", px + layout.pairW / 2f, base2, theme.sans, subFont, dim)
+                    canvas.textC("SCORE", center, base2, theme.sans, subFont, dim)
                 }
                 TraditionalColumnKind.COMBINED -> {
-                    canvas.textR("%", px + layout.scoreW + layout.pctW - 2f, base2, theme.sans, subFont, dim)
-                    canvas.textC("LVL", px + layout.scoreW + layout.pctW + layout.levelW / 2f, base2, theme.sans, subFont, dim)
+                    canvas.textC("%", px + itemW * 0.25f, base2, theme.sans, subFont, dim)
+                    canvas.textC("LVL", px + itemW * 0.75f, base2, theme.sans, subFont, dim)
                 }
                 else -> {
-                    canvas.textR("SCORE", px + layout.scoreW - 2f, base2, theme.sans, subFont, dim)
-                    canvas.textR("%", px + layout.scoreW + layout.pctW - 2f, base2, theme.sans, subFont, dim)
-                    canvas.textC("LVL", px + layout.scoreW + layout.pctW + layout.levelW / 2f, base2, theme.sans, subFont, dim)
+                    canvas.textC("SCORE", px + itemW / 6f, base2, theme.sans, subFont, dim)
+                    canvas.textC("%", px + itemW / 2f, base2, theme.sans, subFont, dim)
+                    canvas.textC("LVL", px + itemW * 5f / 6f, base2, theme.sans, subFont, dim)
                 }
             }
+            px += itemW
         }
-        val totalX = subjectX + layout.subjectCount * layout.pairW
-        canvas.textC("TOTAL", totalX + layout.totalW / 2f, base1, theme.sansBold, headerFont, ReportTheme.PAPER)
+        val totalX = subjectX + layout.cellCount * layout.pairW
+        canvas.textC("SUM", totalX + layout.totalW / 2f, base1, theme.sansBold, headerFont, ReportTheme.PAPER)
         canvas.textR("\u03a3%", totalX + layout.totalW - 2f, base2, theme.sans, subFont, dim)
         canvas.textC("LVL", totalX + layout.totalW + layout.lvlW / 2f, base1, theme.sansBold, headerFont, ReportTheme.PAPER)
         val meanX = totalX + layout.totalW + layout.lvlW
@@ -542,8 +623,8 @@ internal object TraditionalListPainter {
     ) {
         val layout = model.layout
         val theme = canvas.theme
-        val x = MARGIN
-        val width = canvas.width - MARGIN * 2
+        val x = layout.tableLeft
+        val width = layout.tableWidth
         val top = tableTop + layout.headerH + indexInPage * layout.rowH
         val bottom = canvas.top(top + layout.rowH)
         if (indexInPage % 2 == 1) {
@@ -580,21 +661,57 @@ internal object TraditionalListPainter {
         val subjectX = x + layout.posW + layout.nameW
         val scoreFont = if (layout.extreme) 6.5f else if (layout.compact) 7.2f else layout.body - 0.2f
         val pctFont = if (layout.extreme) 5.9f else if (layout.compact) 6.6f else layout.body - 0.6f
+        var px = subjectX
         row.cells.forEachIndexed { index, cell ->
-            val px = subjectX + index * layout.pairW
             val kind = model.subjects.getOrNull(index)?.kind ?: TraditionalColumnKind.SINGLE
+            val groupColumns = model.subjects.getOrNull(index)?.groupColumnCount ?: 1
+            val itemW = when (kind) { TraditionalColumnKind.SINGLE -> layout.pairW * 3f; TraditionalColumnKind.COMBINED -> layout.pairW * 2f; else -> layout.pairW }
+            val center = px + itemW / 2f
             if (!cell.present) {
                 val dim = ReportTheme.mix(ReportTheme.MUTED, ReportTheme.PAPER, 0.35f)
-                canvas.textR("\u2013", px + layout.scoreW - 3f, base, theme.sans, layout.body - 0.2f, dim)
-                canvas.textR("\u2013", px + layout.scoreW + layout.pctW - 3f, base, theme.sans, layout.body - 0.4f, dim)
-                canvas.textC(
-                    "\u2013",
-                    px + layout.scoreW + layout.pctW + layout.levelW / 2f,
-                    base,
-                    theme.sans,
-                    layout.body - 0.6f,
-                    dim,
-                )
+                if (kind == TraditionalColumnKind.COMPONENT_LEVEL) {
+                    canvas.textC("\u2013", center, base, theme.sans, layout.body - 0.6f, dim)
+                    px += itemW
+                    return@forEachIndexed
+                }
+                if (kind == TraditionalColumnKind.COMPONENT) {
+                    canvas.textC("\u2013", center, base, theme.sans, layout.body - 0.2f, dim)
+                    px += itemW
+                    return@forEachIndexed
+                }
+                if (kind == TraditionalColumnKind.COMBINED) {
+                    canvas.textC("\u2013", px + itemW * 0.25f, base, theme.sans, layout.body - 0.2f, dim)
+                    canvas.textC("\u2013", px + itemW * 0.75f, base, theme.sans, layout.body - 0.6f, dim)
+                    px += itemW
+                    return@forEachIndexed
+                }
+                canvas.textC("\u2013", px + itemW / 6f, base, theme.sans, layout.body - 0.2f, dim)
+                canvas.textC("\u2013", px + itemW / 2f, base, theme.sans, layout.body - 0.4f, dim)
+                canvas.textC("\u2013", px + itemW * 5f / 6f, base, theme.sans, layout.body - 0.6f, dim)
+                px += itemW
+                return@forEachIndexed
+            }
+            if (kind == TraditionalColumnKind.COMPONENT_LEVEL) {
+                if (layout.compact) {
+                    canvas.textC(
+                        cell.level.ifBlank { "-" },
+                        center,
+                        base,
+                        theme.sansBold,
+                        if (layout.extreme) 4.8f else 5.3f,
+                        ReportTheme.gradeInk(cell.level),
+                    )
+                } else {
+                    ReportFurniture.levelCell(
+                        canvas,
+                        cell.level.ifBlank { "-" },
+                        center,
+                        canvas.top(top + layout.rowH / 2f),
+                        minOf(20f, itemW - 2f),
+                        minOf(11f, layout.rowH - 3f),
+                    )
+                }
+                px += itemW
                 return@forEachIndexed
             }
             if (kind == TraditionalColumnKind.COMPONENT) {
@@ -602,37 +719,68 @@ internal object TraditionalListPainter {
                 // in the COMBINED column; component %/LVL would duplicate the combined result.
                 canvas.textC(
                     cell.rawScore.toString(),
-                    px + layout.pairW / 2f,
+                    center,
                     base,
                     theme.sansBold,
                     scoreFont,
                     if (cell.rawScore == 0) ReportTheme.RED else ReportTheme.INK,
                 )
+                px += itemW
                 return@forEachIndexed
             }
-            if (kind != TraditionalColumnKind.COMBINED) {
-                canvas.textR(
-                    cell.rawScore.toString(),
-                    px + layout.scoreW - 2f,
+            if (kind == TraditionalColumnKind.COMBINED) {
+                canvas.textC(
+                    roundedPercentage(cell.percentage),
+                    px + itemW * 0.25f,
                     base,
-                    theme.sansBold,
-                    scoreFont,
-                    if (cell.rawScore == 0) ReportTheme.RED else ReportTheme.INK,
+                    theme.sans,
+                    pctFont,
+                    ReportTheme.MUTED,
                 )
+                val chipCenter = px + itemW * 0.75f
+                if (layout.compact) {
+                    canvas.textC(
+                        cell.level.ifBlank { "-" },
+                        chipCenter,
+                        base,
+                        theme.sansBold,
+                        if (layout.extreme) 4.8f else 5.3f,
+                        ReportTheme.gradeInk(cell.level),
+                    )
+                } else {
+                    ReportFurniture.levelCell(
+                        canvas,
+                        cell.level.ifBlank { "-" },
+                        chipCenter,
+                        canvas.top(top + layout.rowH / 2f),
+                        minOf(20f, itemW * 0.5f - 2f),
+                        minOf(11f, layout.rowH - 3f),
+                    )
+                }
+                px += itemW
+                return@forEachIndexed
             }
-            canvas.textR(
+            canvas.textC(
+                cell.rawScore.toString(),
+                px + itemW / 6f,
+                base,
+                theme.sansBold,
+                scoreFont,
+                if (cell.rawScore == 0) ReportTheme.RED else ReportTheme.INK,
+            )
+            canvas.textC(
                 roundedPercentage(cell.percentage),
-                px + layout.scoreW + layout.pctW - 2f,
+                px + itemW / 2f,
                 base,
                 theme.sans,
                 pctFont,
                 ReportTheme.MUTED,
             )
-            val chipCenterX = px + layout.scoreW + layout.pctW + layout.levelW / 2f
+            val chipCenterX = px + itemW * 5f / 6f
             if (layout.compact) {
-                canvas.textR(
+                canvas.textC(
                     cell.level.ifBlank { "-" },
-                    px + layout.pairW - 1f,
+                    chipCenterX,
                     base,
                     theme.sansBold,
                     if (layout.extreme) 4.8f else 5.3f,
@@ -644,13 +792,14 @@ internal object TraditionalListPainter {
                     cell.level.ifBlank { "-" },
                     chipCenterX,
                     canvas.top(top + layout.rowH / 2f),
-                    minOf(20f, layout.levelW - 2f),
+                    minOf(20f, itemW / 3f - 2f),
                     minOf(11f, layout.rowH - 3f),
                 )
             }
+            px += itemW
         }
 
-        val totalX = subjectX + layout.subjectCount * layout.pairW
+        val totalX = subjectX + layout.cellCount * layout.pairW
         canvas.textR(
             ReportTheme.oneDecimal(row.total),
             totalX + layout.totalW - 3f,
@@ -681,7 +830,7 @@ internal object TraditionalListPainter {
         }
         val meanX = totalX + layout.totalW + layout.lvlW
         canvas.textR(
-            ReportTheme.oneDecimal(row.mean),
+            if (incomplete) "\u2013" else ReportTheme.oneDecimal(row.mean),
             meanX + layout.meanW - 3f,
             base,
             theme.sansBold,
@@ -704,67 +853,92 @@ internal object TraditionalListPainter {
     ) {
         val layout = model.layout
         val theme = canvas.theme
-        val x = MARGIN
-        val width = canvas.width - MARGIN * 2
+        val x = layout.tableLeft
+        val width = layout.tableWidth
+        val subjectX = x + layout.posW + layout.nameW
+        val totalTop = top
+        val meanTop = top + layout.rowH
         val blockHeight = layout.blockHeight
-        canvas.fillRound(x, canvas.top(top + blockHeight), width, blockHeight, 3f, ReportTheme.MINT_SOFT)
-        canvas.line(x, canvas.top(top + 1f), x + width, canvas.top(top + 1f), ReportTheme.GOLD2, 1.4f)
-        canvas.tracked(label.uppercase(Locale.US), x + 8f, canvas.top(top + 9f), theme.sansBold, 5.5f, 1.1f, ReportTheme.MUTED)
+        val totalBase = canvas.top(totalTop + layout.rowH / 2f + layout.body * 0.36f)
+        val meanBase = canvas.top(meanTop + layout.rowH / 2f + layout.body * 0.36f)
+        val valueFont = if (layout.compact) 5.2f else 5.8f
+
+        // The two footer rows are table rows 31 and 32: they sit directly under the
+        // learner rows, under the same subject columns, and are separated by a rule.
+        canvas.fillRect(x, canvas.top(totalTop + blockHeight), width, blockHeight, ReportTheme.MINT_SOFT)
+        canvas.line(x, canvas.top(totalTop), x + width, canvas.top(totalTop), ReportTheme.GOLD2, 1.4f)
+        canvas.line(x, canvas.top(meanTop), x + width, canvas.top(meanTop), ReportTheme.LINE2, 0.35f)
+        canvas.text(
+            canvas.ellipsis(label.uppercase(Locale.US), theme.sansBold, 4.3f, layout.nameW - 10f),
+            x + layout.posW + 5f,
+            canvas.top(totalTop + 6f),
+            theme.sansBold,
+            4.3f,
+            ReportTheme.MUTED,
+        )
         canvas.textR(
             "${model.incompleteCount} incomplete excluded",
             x + width - 8f,
-            canvas.top(top + 9f),
+            canvas.top(totalTop + 6f),
             theme.sans,
-            5.0f,
+            4.6f,
             ReportTheme.MUTED,
         )
-        val subjectX = x + layout.posW + layout.nameW
-        model.subjectMeans.forEachIndexed { index, mean ->
-            val centerX = subjectX + index * layout.pairW + layout.pairW / 2f
-            canvas.textC(
-                model.subjects[index].abbreviation,
-                centerX,
-                canvas.top(top + 20f),
-                theme.sansBold,
-                4.5f,
-                ReportTheme.MUTED,
-            )
-            canvas.textC(
-                ReportTheme.oneDecimal(mean),
-                centerX,
-                canvas.top(top + 30f),
-                theme.sansBold,
-                if (layout.compact) 5.6f else 6.2f,
-                ReportTheme.INK,
-            )
+
+        var px = subjectX
+        model.subjects.forEachIndexed { index, subject ->
+            val itemW = when (subject.kind) { TraditionalColumnKind.SINGLE -> layout.pairW * 3f; TraditionalColumnKind.COMBINED -> layout.pairW * 2f; else -> layout.pairW }
+            val center = px + itemW / 2f
+            if (subject.kind == TraditionalColumnKind.SINGLE) {
+                val rawX = px + itemW / 6f
+                val pctX = px + itemW / 2f
+                canvas.textC(whole(model.subjectRawTotals.getOrElse(index) { 0.0 }), rawX, totalBase, theme.sansBold, valueFont, ReportTheme.INK)
+                canvas.textC(whole(model.subjectPercentageTotals.getOrElse(index) { 0.0 }), pctX, totalBase, theme.sansBold, valueFont, ReportTheme.INK)
+                // Footer MEAN is always =AVERAGE(raw range)/max*100.
+                canvas.textC(ReportTheme.oneDecimal(model.subjectMeans.getOrElse(index) { 0.0 }), pctX, meanBase, theme.sansBold, valueFont, ReportTheme.NAVY)
+            } else if (subject.kind == TraditionalColumnKind.COMPONENT) {
+                canvas.textC(whole(model.subjectRawTotals.getOrElse(index) { 0.0 }), center, totalBase, theme.sansBold, valueFont, ReportTheme.INK)
+                canvas.textC(ReportTheme.oneDecimal(model.subjectMeans.getOrElse(index) { 0.0 }), center, meanBase, theme.sansBold, valueFont, ReportTheme.NAVY)
+            } else if (subject.kind == TraditionalColumnKind.COMBINED) {
+                val pctX = px + itemW * 0.25f
+                canvas.textC(whole(model.subjectPercentageTotals.getOrElse(index) { 0.0 }), pctX, totalBase, theme.sansBold, valueFont, ReportTheme.INK)
+                canvas.textC(ReportTheme.oneDecimal(model.subjectMeans.getOrElse(index) { 0.0 }), pctX, meanBase, theme.sansBold, valueFont, ReportTheme.NAVY)
+            }
+            px += itemW
         }
+        val totalX = subjectX + layout.cellCount * layout.pairW
+        val meanTotal = if (model.rankedCount == 0) 0.0 else model.learnerTotalSum / model.rankedCount
+        canvas.textR(ReportTheme.oneDecimal(model.learnerTotalSum), totalX + layout.totalW - 3f, totalBase, theme.sansBold, valueFont, ReportTheme.NAVY)
+        canvas.textC(model.overallGrade, totalX + layout.totalW + layout.lvlW / 2f, totalBase, theme.sansBold, valueFont, ReportTheme.gradeInk(model.overallGrade))
+        canvas.textR(ReportTheme.oneDecimal(model.overallMean), totalX + layout.totalW + layout.lvlW + layout.meanW - 3f, totalBase, theme.sansBold, valueFont, ReportTheme.TEAL_DARK)
+        canvas.textR(ReportTheme.oneDecimal(meanTotal), totalX + layout.totalW - 3f, meanBase, theme.sansBold, valueFont, ReportTheme.NAVY)
+        canvas.textR(ReportTheme.oneDecimal(model.overallMean), totalX + layout.totalW + layout.lvlW + layout.meanW - 3f, meanBase, theme.sansBold, valueFont, ReportTheme.TEAL_DARK)
+        canvas.tracked("TOTAL", x + 8f, totalBase, theme.sansBold, 5.0f, 0.6f, ReportTheme.MUTED)
+        canvas.tracked("MEAN", x + 8f, meanBase, theme.sansBold, 5.0f, 0.6f, ReportTheme.MUTED)
+        val overallTop = top + layout.rowH * 2f + 10f
         canvas.text(
-            "OVERALL   mean ${ReportTheme.pct(model.overallMean)}   \u00b7   grade ${model.overallGrade}" +
+            "OVERALL mean ${ReportTheme.pct(model.overallMean)}   \u00b7   grade ${model.overallGrade}" +
                 "   \u00b7   \u03a3 learner totals ${ReportTheme.oneDecimal(model.learnerTotalSum)}",
             x + 8f,
-            canvas.top(top + 42f),
+            canvas.top(overallTop + 7f),
             theme.sansBold,
-            if (layout.compact) 5.6f else 6.1f,
+            if (layout.compact) 5.3f else 5.8f,
             ReportTheme.NAVY,
         )
         canvas.text(
-            "subject % = raw \u00f7 subject max \u00d7 100   \u00b7   TOTAL = \u03a3 subject %" +
-                "   \u00b7   MEAN = TOTAL \u00f7 subjects offered (optional blanks excluded)" +
+            "TOTAL = \u03a3 score / % per column   \u00b7   MEAN = AVERAGE(raw score) \u00f7 subject max \u00d7 100" +
+                "   \u00b7   SUM = \u03a3 subject % (unweighted)   \u00b7   MEAN % = SUM \u00f7 subjects offered" +
                 "   \u00b7   incomplete marks excluded",
             x + 8f,
-            canvas.top(top + 51f),
+            canvas.top(overallTop + 16f),
             theme.sans,
-            4.7f,
+            4.3f,
             ReportTheme.MUTED,
         )
         if (lastDocumentPage) {
-            ReportFurniture.horizontalStamp(canvas, model.branding, x + width - 126f, canvas.top(top + 51f))
+            ReportFurniture.horizontalStamp(canvas, model.branding, x + width - 126f, canvas.top(overallTop + 16f))
         }
-        val legendY = if (top + blockHeight + 30f < canvas.height - 30f) {
-            canvas.top(top + blockHeight + 14f)
-        } else {
-            36f
-        }
+        val legendY = canvas.top(overallTop + 24f)
         ReportFurniture.legend(canvas, x, legendY, model.bands.map { GradingBand(it.label, it.minPercentage) })
     }
 
@@ -811,7 +985,13 @@ internal object TraditionalListPainter {
                 if (pageIndex == 0) {
                     val noteWidth = canvas.width - MARGIN * 2 - (if (lastDocumentPage) 130f else 0f)
                     val note = canvas.wrap(
-                        "At least one subject has no mark (0 or a blank). These learners are not " +
+                        "SUM is the unweighted total of subject percentages; MEAN is SUM \u00f7 subjects " +
+                            "offered. Incomplete learners are shown with a SUM only \u2014 no MEAN is calculated.",
+                        theme.sans,
+                        6.3f,
+                        noteWidth,
+                    ) + canvas.wrap(
+                        "At least one required subject or component has no mark (0 or a blank). These learners are not " +
                             "positioned and are excluded from the totals and means above.",
                         theme.sans,
                         6.3f,

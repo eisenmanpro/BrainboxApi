@@ -50,7 +50,7 @@ class ReportScaleMatrixTest {
         val expected = mapOf(
             5 to Triple(false, 41, 13),
             9 to Triple(true, 31, 17),
-            13 to Triple(true, 35, 15),
+            13 to Triple(true, 35, 16),
         )
         expected.forEach { (subjectCount, geometry) ->
             val (landscape, rowsPerPage, pageCount) = geometry
@@ -173,13 +173,13 @@ class ReportScaleMatrixTest {
     }
 
     @Test
-    fun analysisPositionsArePrintedAndTeacherBarsReconcileWithThePageOneMeans() {
+    fun analysisPositionsArePrintedAndClassPiesUseThePageOneMeans() {
         val analysis = ReportScaleFixtures.analysis13()
         val pages = pages(analysisRenderer.render(ReportScaleFixtures.analysisSpec()))
 
-        // 13 subjects: 3 table pages (6 columns each) + 3 chart pages (6 panels each).
-        assertEquals(6, pages.size)
-        assertEquals(3, pages.count { flat(it).contains("CLASSTEACHER") })
+        // 13 subjects: 2 table pages (8 columns each) + 3 chart pages (6 panels each).
+        assertEquals(5, pages.size)
+        assertEquals(2, pages.count { flat(it).contains("CLASSTEACHER") })
 
         val tablePage = flat(pages[0])
         // Rows are sorted by overall position: Cheetah (1) first, Lion (5) last.
@@ -228,14 +228,14 @@ class ReportScaleMatrixTest {
         assertEquals(1, analysis.subjectTeacherContributions.sumOf { c -> c.teachers.count { it.shared } })
         assertEquals(1, analysis.subjectTeacherContributions.sumOf { c -> c.teachers.count { it.former } })
 
-        // Chart pages carry the reconciled reference line and the L6 labels.
-        val charts = flat(pages.drop(3).joinToString(""))
+        // Chart pages are class pies: every class is named in the legend/sections,
+        // and the page-1 Mathematics mean is printed as the reference caption.
+        val charts = flat(pages.drop(2).joinToString(""))
         assertTrue(charts.contains("SUBJECTTEACHER"), charts.take(160))
         assertTrue(charts.contains("50.0%"), "chart caption must print the page-1 mean")
-        assertTrue(charts.contains("(shared)"))
-        assertTrue(charts.contains("Formerteacher"))
-        assertTrue(charts.contains("Unassigned"))
-        assertTrue(charts.contains("currentclass/subjectassignments"))
+        assertTrue(charts.contains("Grade5Cheetah"), charts)
+        assertTrue(charts.contains("Grade5Lion"), charts)
+        assertTrue(charts.contains("Piesectionsaretheclasssubjectmeans"), charts)
     }
 
     @Test
