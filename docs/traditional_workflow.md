@@ -54,9 +54,12 @@ No new exam status was introduced. "Submitted" is `confirmedByMe` on `Traditiona
   `pendingTeachers`; the coordinator status page renders the name and class, never a raw teacher id.
 - The coordinator's session remarks (`traditional_exams.session_remarks`) are printed on a closing page of
   the per-class tables, combined and grade-analysis PDFs. They are distinct from finalisation remarks.
-- A paper-exam card/tab is personal for non-coordinators: another teacher's submission never moves an
-  untouched register into Confirmed. A submitted register stays in Confirmed while the rest of the grade
-  finishes; a coordinator's own card follows the session lifecycle.
+- A paper-exam card/tab is personal for every actor, coordinators included: another teacher's (or the
+  coordinator's) submission never moves an untouched register into Confirmed. A submitted register stays
+  in Confirmed while the rest of the grade finishes. The coordinator's card shows their own Confirmed /
+  In Progress state plus a separate **Submitted X/Y** class-register badge; `submittedClassCount` counts a
+  class when its confirmation names the class and comes from its teacher of record, the teacher bound to
+  it for this capture session, or a coordinator/ICT admin.
 - **Android alignment (EXAM-21 tracker):** the Android paper-exam screens must adopt the same own-class
   capture refusal, `boundClassTag` submissions action, named pending teachers, personal Confirmed/In Progress
   tabs and report remarks. No Android code is changed by this contract update.

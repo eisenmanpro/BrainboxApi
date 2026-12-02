@@ -434,6 +434,70 @@ class TraditionalExamScopeWebTests(
     }
 
     @Test
+    fun `a class teacher confirmation increments the coordinator class submission count`() {
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm")
+                .param("grade", "Grade 5")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isNoContent)
+
+        val coordinatorView = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(coordinatorView.submittedClassCount == 1) {
+            "class teacher submission not counted: " + coordinatorView.submittedClassCount + "/" + coordinatorView.totalClassCount
+        }
+        check(coordinatorView.totalClassCount == 2) { "total classes=" + coordinatorView.totalClassCount }
+        // The count is aggregate progress; the coordinator has not submitted anything.
+        check(!coordinatorView.confirmedByMe) { "coordinator inherited the class teacher's submission" }
+
+        val teacherView = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(classTeacher)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(teacherView.confirmedByMe) { "class teacher's own submission was not recorded" }
+    }
+
+    @Test
+    fun `a peer capture confirmation submits the bound class register`() {
+        exam.status = TraditionalExamStatus.IN_PROGRESS
+        examRepository.save(exam)
+        val owner = teacher("Tiger Owner", "0755500040", null, "Grade 5")
+        val tiger = classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = owner.id; schoolId = school.id; name = "Tiger"; gradeLevel = "Grade 5"; subject = "Mathematics"; isActive = true
+        })
+        // A plain teacher (no coordinator role) captures a peer's class.
+        val peer = teacher("Peer Capturer", "0755500041", null, "Grade 5")
+        val peerToken = token(peer)
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/capture-class")
+                .header("Authorization", "Bearer " + peerToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"classId\":\"" + tiger.id + "\"}"),
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm")
+                .param("grade", "Tiger")
+                .header("Authorization", "Bearer " + peerToken),
+        ).andExpect(status().isNoContent)
+
+        val coordinatorView = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        // Tiger is submitted; Buffalo and Lion are still outstanding.
+        check(coordinatorView.submittedClassCount == 1) {
+            "bound-class submission not counted: " + coordinatorView.submittedClassCount + "/" + coordinatorView.totalClassCount
+        }
+        check(coordinatorView.totalClassCount == 3) { "total classes=" + coordinatorView.totalClassCount }
+        check(!coordinatorView.confirmedByMe) { "coordinator inherited the peer's submission" }
+    }
+
+    @Test
     fun `a non-owner confirmation does not submit the owner class`() {
         val outsider = teacher("Outsider", "0755500030", null, "Grade 5")
         confirmationRepository.save(TraditionalConfirmationEntity().apply {
@@ -478,6 +542,82 @@ class TraditionalExamScopeWebTests(
             get("/traditional/exams/" + exam.id + "/edit-permissions")
                 .header("Authorization", "Bearer " + token(classTeacher)),
         ).andExpect(status().isOk).andExpect(content().json("[]"))
+    }
+
+    @Test
+    fun `an edit request stays locked until the coordinator approves it`() {
+        exam.status = TraditionalExamStatus.CONFIRMED
+        examRepository.save(exam)
+        val requested = objectMapper.readValue(
+            mockMvc.perform(
+                post("/traditional/exams/" + exam.id + "/edit-requests/batch")
+                    .header("Authorization", "Bearer " + token(classTeacher))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(mapOf(
+                        "studentIds" to listOf(ownLearner.id.toString()),
+                        "reason" to "Correct the captured score",
+                    ))),
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<EditRequestDto>::class.java,
+        )
+        val teacherToken = token(classTeacher)
+        // Sending the request is only a queue entry: the register stays submitted,
+        // the exam does not freeze, and no correction permission exists yet.
+        val before = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + teacherToken))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(before.status == TraditionalExamStatus.CONFIRMED) { "request changed the exam stage: " + before.status }
+        check(before.frozenClassTags.isEmpty()) { "a pending request froze the class: " + before.frozenClassTags }
+        check(!before.frozen) { "a pending request set frozen=true" }
+        mockMvc.perform(
+            get("/traditional/exams/" + exam.id + "/edit-permissions")
+                .header("Authorization", "Bearer " + teacherToken),
+        ).andExpect(status().isOk).andExpect(content().json("[]"))
+        // The own-class capture refusal still applies before approval.
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/marks")
+                .header("Authorization", "Bearer " + teacherToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(listOf(MarkEntryDto(ownLearner.id.toString(), "MAT", 55)))),
+        ).andExpect(status().isForbidden)
+
+        // Approval is what unlocks the correction and freezes the class until resubmit.
+        mockMvc.perform(
+            post("/traditional/edit-requests/batches/" + requested[0].batchId + "/approve")
+                .header("Authorization", "Bearer " + token(coordinator)),
+        ).andExpect(status().isOk)
+        val after = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + teacherToken))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(after.status == TraditionalExamStatus.IN_PROGRESS) { "approval did not reopen the exam: " + after.status }
+        check(after.frozenClassTags.contains("Buffalo")) { "approved class is not frozen: " + after.frozenClassTags }
+        mockMvc.perform(
+            get("/traditional/exams/" + exam.id + "/edit-permissions")
+                .header("Authorization", "Bearer " + teacherToken),
+        ).andExpect(status().isOk).andExpect(content().json("[\"" + ownLearner.id + "\"]"))
+
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/marks")
+                .header("Authorization", "Bearer " + teacherToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(listOf(MarkEntryDto(ownLearner.id.toString(), "MAT", 55)))),
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm")
+                .param("grade", "Buffalo")
+                .header("Authorization", "Bearer " + teacherToken),
+        ).andExpect(status().isNoContent)
+        val resubmitted = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + teacherToken))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(resubmitted.frozenClassTags.isEmpty()) { "resubmission left the class frozen: " + resubmitted.frozenClassTags }
+        check(resubmitted.status == TraditionalExamStatus.CONFIRMED) { "corrected resubmission did not confirm: " + resubmitted.status }
     }
 
     @Test

@@ -61,6 +61,11 @@ data class TraditionalExamDto(
     /** The caller's own class and whether that register is submitted (not merely their row). */
     val myClassTag: String? = null,
     val myClassSubmitted: Boolean = false,
+    /**
+     * The class this caller is bound to for this capture session, if any. This is the
+     * register their own confirmation covers; it is not the class they teach.
+     */
+    val boundClassTag: String? = null,
     /** Approved corrections exist and every affected class has re-submitted. */
     val correctionsCompleted: Boolean = false,
     /** Latest approval or corrected resubmission time for this exam, if any. */

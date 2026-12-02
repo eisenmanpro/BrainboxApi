@@ -493,7 +493,7 @@ class TraditionalExamService(
             return ValidateAccessResponse(
                 allowed = false,
                 unverified = false,
-                reason = "A class teacher cannot capture marks for their own class",
+                reason = "A teacher cannot capture marks for their own class",
             )
         }
         return ValidateAccessResponse(allowed = true)
@@ -520,7 +520,8 @@ class TraditionalExamService(
             throw conflict("Exam is frozen until " + frozenTags.joinToString(", ") + " resubmits")
         }
         val rows = confirmationRepository.findAllByExamId(exam.id)
-        val (submittedClasses, totalClasses) = classSubmissionCounts(exam)
+        val boundTeachers = boundTeachersByClass(exam)
+        val (submittedClasses, totalClasses) = classSubmissionCounts(exam, boundTeachers, rows)
         val allSubmitted = totalClasses == 0 || (submittedClasses >= totalClasses && rows.isNotEmpty() && rows.none { it.confirmedAt == null })
         if (!allSubmitted) {
             if (!override) {
@@ -528,8 +529,11 @@ class TraditionalExamService(
             }
             val overrideReason = reason?.trim().orEmpty()
             if (overrideReason.length < 10) throw invalidArgument("An override reason of at least 10 characters is required")
-            val outstanding = teacherClassesForExam(exam)
-                .filter { cls -> classSubmissionAt(exam, confirmationRepository.findAllByExamId(exam.id), cls, teacherClassesForExam(exam).size) == null }
+            val classes = teacherClassesForExam(exam)
+            val outstanding = classes
+                .filter { cls ->
+                    classSubmissionAt(exam, rows, cls, classes.size, boundTeachers[cls.id].orEmpty()) == null
+                }
                 .map { it.name }
             exam.overrideBy = current.userId
             exam.overrideReason = overrideReason
@@ -554,6 +558,9 @@ class TraditionalExamService(
         val classes = teacherClassesForExam(exam)
         if (classes.isEmpty()) return emptyList()
         val locks = captureLockRepository.findAllByExamId(exam.id).associateBy { it.classId }
+        val boundTeachers = locks.values.filter { !it.archived }
+            .groupBy({ it.classId }, { it.teacherId })
+            .mapValues { it.value.toSet() }
         val marksByStudent = markRepository.findAllByExamId(exam.id).groupBy { it.studentId }
         val confirmations = confirmationRepository.findAllByExamId(exam.id)
         val teachers = userRepository.findAllById(classes.mapNotNull { it.teacherUserId }.distinct()).associateBy { it.id }
@@ -566,11 +573,17 @@ class TraditionalExamService(
             val scored = students.count { student ->
                 classTagOf(student, exam).equals(cls.name, ignoreCase = true) && marksByStudent[student.id]?.isNotEmpty() == true
             }
-            // A class register may be submitted by its own teacher, a coordinator or an
-            // ICT admin; confirmations therefore carry the class tag, not only the
-            // class teacher's id. The teacher-id fallback is legacy-only and safe only
-            // when the exam has one class.
-            val submittedAt = classSubmissionAt(exam, confirmations, cls, classes.size)
+            // A class register may be submitted by its own teacher, the teacher bound to
+            // it for this session, a coordinator or an ICT admin; confirmations therefore
+            // carry the class tag, not only the class teacher's id. The teacher-id
+            // fallback is legacy-only and safe only when the exam has one class.
+            val submittedAt = classSubmissionAt(
+                exam,
+                confirmations,
+                cls,
+                classes.size,
+                boundTeachers[cls.id].orEmpty(),
+            )
             ClassSubmissionDto(
                 classTag = cls.name,
                 teacherId = cls.teacherUserId?.toString(),
@@ -750,7 +763,7 @@ class TraditionalExamService(
         val exam = exam(current, examIdRaw)
         val target = grade?.takeIf { it.isNotBlank() } ?: exam.gradeLevel
         if (!readOnly && isOwnClass(current, target, exam.gradeLevel) && !canCaptureOwnClass(current) && !hasAnyEditPermission(exam.id, current.userId)) {
-            throw ApiException(ApiErrorCode.FORBIDDEN, "A class teacher cannot capture marks for their own class")
+            throw ApiException(ApiErrorCode.FORBIDDEN, "A teacher cannot capture marks for their own class")
         }
         return studentsInScope(exam, target).map(::studentDto)
     }
@@ -2666,7 +2679,9 @@ class TraditionalExamService(
         // long exam list never issues a grading-config query per legacy exam.
         grading: GradingConfigDto? = gradingConfigService.parseSnapshot(exam.gradingSnapshot),
     ): TraditionalExamDto {
-        val submissionCounts = classSubmissionCounts(exam)
+        val confirmations = confirmationRepository.findAllByExamId(exam.id)
+        val boundTeachers = boundTeachersByClass(exam)
+        val submissionCounts = classSubmissionCounts(exam, boundTeachers, confirmations)
         val frozenTags = frozenClassTags(exam)
         val approvedEdits = editRequestRepository.findAllByExamIdOrderByCreatedAtDesc(exam.id)
             .filter { it.status == TraditionalEditStatus.APPROVED }
@@ -2676,16 +2691,29 @@ class TraditionalExamService(
             .filter { it.id in correctionStudentIds }
             .map { classTagOf(it, exam) }
             .toSet()
-        val correctionConfirmations = confirmationRepository.findAllByExamId(exam.id)
+        val correctionConfirmations = confirmations
             .filter { it.confirmedAt != null && correctionTags.any { tag -> it.gradeLevel.equals(tag, ignoreCase = true) } }
         val lastCorrectionAt = (approvedEdits.mapNotNull { it.reviewedAt } + correctionConfirmations.mapNotNull { it.confirmedAt })
             .maxOrNull()?.toEpochMilli()
         val myClass = if (current != null) {
             val classes = teacherClassesForExam(exam)
-            val confirmations = confirmationRepository.findAllByExamId(exam.id)
             val row = classes.firstOrNull { it.teacherUserId == current.userId }
-            row?.let { it.name to (classSubmissionAt(exam, confirmations, it, classes.size) != null) }
+            row?.let {
+                it.name to (classSubmissionAt(
+                    exam,
+                    confirmations,
+                    it,
+                    classes.size,
+                    boundTeachers[it.id].orEmpty(),
+                ) != null)
+            }
         } else null
+        val boundClassTag = current?.let { caller ->
+            captureLockRepository.findByExamIdAndTeacherId(exam.id, caller.userId)
+                ?.takeIf { !it.archived }
+                ?.classTag
+                ?.takeIf { it.isNotBlank() }
+        }
         return TraditionalExamDto(
         examId = publicExamId(exam),
         title = exam.title,
@@ -2698,10 +2726,10 @@ class TraditionalExamService(
         autoGenerated = exam.autoGenerated,
         sessionRemarks = exam.sessionRemarks,
         omitPolicy = exam.omitPolicy,
-        confirmedByMe = current != null && confirmationRepository.findAllByExamId(exam.id)
+        confirmedByMe = current != null && confirmations
             .any { it.teacherId == current.userId && it.confirmedAt != null },
         submittedAt = current?.let { caller ->
-            confirmationRepository.findAllByExamId(exam.id)
+            confirmations
                 .firstOrNull { it.teacherId == caller.userId && it.confirmedAt != null }
                 ?.confirmedAt?.toEpochMilli()
         },
@@ -2709,6 +2737,7 @@ class TraditionalExamService(
         totalClassCount = submissionCounts.second,
         myClassTag = myClass?.first,
         myClassSubmitted = myClass?.second == true,
+        boundClassTag = boundClassTag,
         correctionsCompleted = correctionsCompleted,
         lastCorrectionAt = lastCorrectionAt,
         frozenClassTags = frozenTags,
@@ -2732,12 +2761,28 @@ class TraditionalExamService(
     }
 
     /** Submitted class tags vs the grade's active classes, for the coordinator's card. */
-    private fun classSubmissionCounts(exam: TraditionalExamEntity): Pair<Int, Int> {
+    private fun classSubmissionCounts(
+        exam: TraditionalExamEntity,
+        boundTeachers: Map<UUID, Set<UUID>> = boundTeachersByClass(exam),
+        confirmations: List<TraditionalConfirmationEntity> = confirmationRepository.findAllByExamId(exam.id),
+    ): Pair<Int, Int> {
         val classes = teacherClassesForExam(exam)
-        val confirmations = confirmationRepository.findAllByExamId(exam.id)
-        val submitted = classes.count { cls -> classSubmissionAt(exam, confirmations, cls, classes.size) != null }
+        val submitted = classes.count { cls ->
+            classSubmissionAt(exam, confirmations, cls, classes.size, boundTeachers[cls.id].orEmpty()) != null
+        }
         return submitted to classes.size
     }
+
+    /**
+     * Teachers holding the capture lock for each class. A class is normally captured by
+     * another teacher (never its own teacher), so the class owner's id alone cannot
+     * decide whether a confirmation submits the register.
+     */
+    private fun boundTeachersByClass(exam: TraditionalExamEntity): Map<UUID, Set<UUID>> =
+        captureLockRepository.findAllByExamId(exam.id)
+            .filter { !it.archived }
+            .groupBy({ it.classId }, { it.teacherId })
+            .mapValues { it.value.toSet() }
 
     private fun allClassesSubmitted(exam: TraditionalExamEntity): Boolean {
         val (submitted, total) = classSubmissionCounts(exam)
@@ -2759,16 +2804,19 @@ class TraditionalExamService(
     }
 
     /**
-     * A confirmation belongs to a class when it names that class. The teacher-id fallback
-     * is only safe on a single-class exam, where a legacy "Grade N" row is unambiguous.
-     * In a multi-class exam, a generic grade confirmation must not mark every class or the
-     * coordinator's own class as submitted.
+     * A confirmation belongs to a class when it names that class and the confirmer is
+     * allowed to submit it: the class's own teacher, the teacher bound to it for this
+     * capture session, or a coordinator/admin. The teacher-id fallback is only safe on a
+     * single-class exam, where a legacy "Grade N" row is unambiguous. In a multi-class
+     * exam, a generic grade confirmation must not mark every class or the coordinator's
+     * own class as submitted.
      */
     private fun classSubmissionAt(
         exam: TraditionalExamEntity,
         confirmations: List<TraditionalConfirmationEntity>,
         cls: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity,
         classCount: Int,
+        boundTeachers: Set<UUID> = emptySet(),
     ): java.time.Instant? {
         // A teacher with an approved correction for this class may submit the
         // corrected register even when they are not the class teacher of record.
@@ -2778,7 +2826,7 @@ class TraditionalExamService(
             .filter { it.confirmedAt != null }
             .filter { row ->
                 val namesClass = row.gradeLevel.equals(cls.name, ignoreCase = true)
-                val accepted = maySubmitClass(row.teacherId, cls) || row.teacherId in approvedRequesters
+                val accepted = maySubmitClass(row.teacherId, cls, boundTeachers) || row.teacherId in approvedRequesters
                 (namesClass && accepted) ||
                     (classCount == 1 && cls.teacherUserId != null && row.teacherId == cls.teacherUserId)
             }
@@ -2802,8 +2850,15 @@ class TraditionalExamService(
             .toSet()
     }
 
-    private fun maySubmitClass(teacherId: java.util.UUID, cls: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity): Boolean {
+    private fun maySubmitClass(
+        teacherId: java.util.UUID,
+        cls: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity,
+        boundTeachers: Set<java.util.UUID>,
+    ): Boolean {
         if (cls.teacherUserId != null && teacherId == cls.teacherUserId) return true
+        // Peer capture: the teacher holding this class's lock submits the register even
+        // though the class teacher of record is someone else.
+        if (teacherId in boundTeachers) return true
         val user = userRepository.findById(teacherId).orElse(null) ?: return false
         return user.role == Role.ADMIN || user.subRole == SubRole.GRADE_COORDINATOR || user.subRole == SubRole.ICT_ADMIN
     }
@@ -2821,6 +2876,7 @@ class TraditionalExamService(
         val classByName = classes.associateBy { it.name.lowercase() }
         val tagsByStudent = studentsForExam(exam).associate { it.id to classTagOf(it, exam) }
         val confirmations = confirmationRepository.findAllByExamId(exam.id)
+        val boundTeachers = boundTeachersByClass(exam)
         val frozen = linkedSetOf<String>()
         requests.groupBy { it.batchId ?: it.id }.forEach { (_, rows) ->
             val reviewedAt = rows.mapNotNull { it.reviewedAt }.maxOrNull() ?: return@forEach
@@ -2831,8 +2887,13 @@ class TraditionalExamService(
                 ?.key
                 ?: return@forEach
             val cls = classByName[tag.lowercase()] ?: return@forEach
-            val resubmitted = classSubmissionAt(exam, confirmations, cls, classes.size)
-                ?.isAfter(reviewedAt) == true
+            val resubmitted = classSubmissionAt(
+                exam,
+                confirmations,
+                cls,
+                classes.size,
+                boundTeachers[cls.id].orEmpty(),
+            )?.isAfter(reviewedAt) == true
             if (!resubmitted) frozen.add(tag)
         }
         return frozen.sorted()
