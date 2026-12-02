@@ -183,6 +183,12 @@ data class CaptureSummaryDto(
      * working, and coordinators/admins always see the full grade (false).
      */
     val ownClassOnly: Boolean = false,
+    /**
+     * The class this caller is actually bound to for this capture session, if any.
+     * A coordinator's own teaching class is not his capture class: the submissions
+     * page must offer Capture scores on this class, not on [TraditionalExamDto.myClassTag].
+     */
+    val boundClassTag: String? = null,
     val classes: List<ClassCaptureSummaryDto>,
 )
 
@@ -514,6 +520,8 @@ data class TraditionalGradeAnalysisDto(
     val subjectTeacherContributions: List<SubjectTeacherContributionDto> = emptyList(),
     /** The session's resolved bands (D18) so the document legend/levels match the lists. */
     val grading: GradingConfigDto? = null,
+    /** Coordinator's capture-session remarks, printed on the analysis PDF. */
+    val sessionRemarks: String? = null,
 )
 
 /**

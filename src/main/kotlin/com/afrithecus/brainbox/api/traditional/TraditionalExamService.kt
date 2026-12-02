@@ -359,7 +359,7 @@ class TraditionalExamService(
             totalTeachers = tally.total,
             confirmedCount = tally.confirmed,
             pendingTeachers = tally.pending,
-            pendingTeacherNames = tally.pending.map { names[it] ?: it },
+            pendingTeacherNames = tally.pending.map { names[it] ?: "Teacher" },
         )
     }
 
@@ -475,6 +475,7 @@ class TraditionalExamService(
             sessionStudentsWithEmptyFields = sessionPartial,
             sessionStudentsWithNoScores = sessionMissing,
             ownClassOnly = ownClassOnly,
+            boundClassTag = captureTag,
             classes = visibleClasses,
         )
     }
@@ -804,9 +805,8 @@ class TraditionalExamService(
             val teacher = lockTeachers[row.teacherId]?.name
             if (name != null && teacher != null) name to teacher else null
         }
-        // The caller's own class is a normal capture target for a coordinator (they must
-        // capture and submit their own register too); an ordinary class teacher gets it
-        // only through an approved learner-scoped correction.
+        // No teacher captures their own class, coordinators included. The own class only
+        // appears for an approved learner-scoped correction or for school-wide staff.
         val ownEdit = hasAnyEditPermission(exam.id, current.userId)
         val ownAllowed = canCaptureOwnClass(current)
         val candidates = allClasses.filter { !isOwnClass(current, it.name, exam.gradeLevel) || ownEdit || ownAllowed }
@@ -869,7 +869,9 @@ class TraditionalExamService(
         if (!clazz.gradeLevel.equals(exam.gradeLevel, ignoreCase = true)) {
             throw invalidArgument("That class is not in the exam's grade")
         }
-        if (isOwnClass(current, clazz.name, exam.gradeLevel) && !canCaptureOwnClass(current)) {
+        if (isOwnClass(current, clazz.name, exam.gradeLevel) && !canCaptureOwnClass(current) &&
+            !hasAnyEditPermission(exam.id, current.userId)
+        ) {
             throw ApiException(ApiErrorCode.FORBIDDEN, "You cannot capture scores for your own class")
         }
         val existing = captureLockRepository.findByExamIdAndTeacherId(exam.id, current.userId)
@@ -1016,9 +1018,14 @@ class TraditionalExamService(
                     throw invalidArgument("The learner is not a member of that class")
                 }
             }
-            if (ownClasses.isNotEmpty() && !coordinatorOperator) {
+            if (ownClasses.isNotEmpty() && !coordinatorCanReview) {
                 val student = userRepository.findById(studentId).orElse(null)
-                if (student != null && ownClasses.any { it.equals(classTagOf(student, exam), ignoreCase = true) }) {
+                // An approved learner-scoped correction is the one exception: it is an
+                // edit to an already-recorded register, not a normal first capture.
+                val corrected = hasEditPermission(exam.id, studentId, operator.id)
+                if (student != null && !corrected &&
+                    ownClasses.any { it.equals(classTagOf(student, exam), ignoreCase = true) }
+                ) {
                     throw ApiException(ApiErrorCode.FORBIDDEN, "You cannot capture marks for your own class")
                 }
             }
@@ -1485,6 +1492,7 @@ class TraditionalExamService(
                 gradeSubjectMeans = gradeSubjectMeans,
             ),
             grading = sessionGrading(exam),
+            sessionRemarks = exam.sessionRemarks,
         )
     }
 
@@ -2963,17 +2971,19 @@ class TraditionalExamService(
 
     // ---------------------------------------------------------------- auth helpers
 
-    /** True when [target] is the caller's own class. Coordinators may still capture it. */
+    /** True when [target] is the caller's own class. */
     private fun isOwnClass(current: CurrentUser, target: String?, examGrade: String? = null): Boolean {
         if (current.role != Role.TEACHER || target.isNullOrBlank()) return false
         return ownClassTags(current.userId).any { it.equals(target, ignoreCase = true) }
     }
 
-    /** Coordinators (and school-wide admins) capture their own class as part of their load. */
+    /**
+     * School-wide staff may capture a class they happen to teach; a grade coordinator is
+     * still a teacher and must capture someone else's register, exactly like a CTeacher.
+     */
     private fun canCaptureOwnClass(current: CurrentUser): Boolean {
         if (current.role != Role.TEACHER) return true
-        val operator = user(current)
-        return gradeAuthority.isCoordinator(operator) || gradeAuthority.isSchoolWide(operator)
+        return gradeAuthority.isSchoolWide(user(current))
     }
 
     private fun ownClassTags(teacherId: UUID): Set<String> =

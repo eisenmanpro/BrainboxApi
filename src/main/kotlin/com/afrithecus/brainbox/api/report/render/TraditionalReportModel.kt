@@ -110,6 +110,8 @@ data class TraditionalListModel(
     val classTeacher: String? = null,
     val classMean: Double? = null,
     val classCount: Int = 0,
+    /** Coordinator's capture-session instructions, printed on a closing remarks page. */
+    val sessionRemarks: String? = null,
 ) {
     val rankedCount: Int get() = ranked.size
     val incompleteCount: Int get() = incomplete.size
@@ -447,6 +449,7 @@ object TraditionalReportModel {
                     .distinctBy { it.lowercase(Locale.US) }
                     .size
             } else 0,
+            sessionRemarks = spec.exam.sessionRemarks?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -1035,6 +1038,43 @@ internal object TraditionalListPainter {
             }
             index += count
             pageIndex++
+        }
+    }
+
+    /**
+     * Closing page carrying the coordinator's capture-session remarks. Keeping this on
+     * its own page means a long instruction can wrap without displacing learner rows or
+     * the totals block (the tables themselves stay dense and unchanged).
+     */
+    fun remarksPage(
+        document: PDDocument,
+        theme: ReportTheme,
+        branding: ReportBranding,
+        model: TraditionalListModel,
+        logo: PDImageXObject?,
+        page: Int,
+        pages: Int,
+    ) {
+        val remarks = model.sessionRemarks ?: return
+        beginPage(document, theme, branding, model, logo).use { canvas ->
+            strip(canvas, model, "SESSION REMARKS", model.examTitle)
+            val x = MARGIN
+            val width = canvas.width - MARGIN * 2
+            var y = model.layout.tableTop() + 42f
+            canvas.text(
+                "Coordinator's session remarks",
+                x,
+                canvas.top(y),
+                theme.sansBold,
+                12f,
+                ReportTheme.NAVY,
+            )
+            y += 22f
+            canvas.wrap(remarks, theme.sans, 9.4f, width).forEach { line ->
+                canvas.text(line, x, canvas.top(y), theme.sans, 9.4f, ReportTheme.INK)
+                y += 14f
+            }
+            footer(canvas, model, page, pages)
         }
     }
 

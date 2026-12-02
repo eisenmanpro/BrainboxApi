@@ -62,7 +62,8 @@ class TraditionalCombinedRenderer(
         val layout = model.layout
         val plans = layout.plan(model.rankedCount)
         val incompletePages = layout.incompletePages(model.incompleteCount)
-        val pageTotal = plans.size + incompletePages
+        val remarksPages = if (model.sessionRemarks != null) 1 else 0
+        val pageTotal = plans.size + incompletePages + remarksPages
         var pageNo = 0
         var start = 0
         plans.forEachIndexed { planIndex, plan ->
@@ -109,6 +110,17 @@ class TraditionalCombinedRenderer(
                 pageTotal,
                 scopeLabel = null,
                 showClassTag = false,
+            )
+        }
+        if (remarksPages > 0) {
+            TraditionalListPainter.remarksPage(
+                document,
+                theme,
+                branding,
+                model,
+                logo,
+                plans.size + incompletePages + 1,
+                pageTotal,
             )
         }
     }

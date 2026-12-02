@@ -42,7 +42,8 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
         val tablePages = tablePages(classes, subjects)
         val panels = buildPanels(analysis, subjects)
         val chartPages = if (panels.isEmpty()) emptyList() else panels.chunked(PANELS_PER_CHART_PAGE)
-        val totalPages = tablePages.size + chartPages.size
+        val remarksPage = !analysis.sessionRemarks.isNullOrBlank()
+        val totalPages = tablePages.size + chartPages.size + if (remarksPage) 1 else 0
 
         PDDocument().use { document ->
             val theme = ReportTheme(document)
@@ -79,6 +80,10 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
                     totalPages = totalPages,
                     stamp = index == chartPages.lastIndex,
                 )
+            }
+            if (remarksPage) {
+                pageNo++
+                renderRemarksPage(document, theme, spec, logo, pageNo, totalPages)
             }
             val out = ByteArrayOutputStream()
             document.save(out)
@@ -393,6 +398,55 @@ class GradeAnalysisRenderer(private val properties: ReportProperties) {
             }
             canvas.text(FOOTNOTE, MARGIN, 38f, theme.sansItalic, 6f, ReportTheme.MUTED)
             if (stamp) ReportFurniture.horizontalStamp(canvas, spec.branding, PAGE_WIDTH - MARGIN - 118f, STAMP_Y)
+            ReportFurniture.footer(canvas, footerLeft(spec), pageNo, totalPages)
+        }
+    }
+
+    private fun renderRemarksPage(
+        document: PDDocument,
+        theme: ReportTheme,
+        spec: GradeAnalysisSpec,
+        logo: PDImageXObject?,
+        pageNo: Int,
+        totalPages: Int,
+    ) {
+        val analysis = spec.analysis
+        val remarks = analysis.sessionRemarks?.trim().orEmpty()
+        ReportCanvas(document, theme, PAGE_WIDTH, PAGE_HEIGHT).use { canvas ->
+            ReportFurniture.watermark(canvas, spec.branding)
+            ReportFurniture.band(
+                canvas,
+                spec.branding,
+                analysis.gradeLevel + " \u00b7 grade analysis",
+                spec.title,
+                termLine(analysis),
+                BAND_H,
+                logo,
+            )
+            ReportFurniture.strip(
+                canvas,
+                "SESSION REMARKS - " + analysis.gradeLevel.uppercase(Locale.US)
+                    + " - " + analysis.term.uppercase(Locale.US) + " " + analysis.year,
+                "Coordinator's capture-session instructions",
+                BAND_H,
+                STRIP_H,
+            )
+            val x = MARGIN
+            val width = PAGE_WIDTH - MARGIN * 2
+            var y = BAND_H + STRIP_H + 34f
+            canvas.text(
+                "Coordinator's session remarks",
+                x,
+                canvas.top(y),
+                theme.sansBold,
+                12f,
+                ReportTheme.NAVY,
+            )
+            y += 22f
+            canvas.wrap(remarks, theme.sans, 9.4f, width).forEach { line ->
+                canvas.text(line, x, canvas.top(y), theme.sans, 9.4f, ReportTheme.INK)
+                y += 14f
+            }
             ReportFurniture.footer(canvas, footerLeft(spec), pageNo, totalPages)
         }
     }

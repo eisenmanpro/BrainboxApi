@@ -299,20 +299,29 @@ class TraditionalExamScopeWebTests(
         ).andExpect(status().isConflict).andReturn().response.contentAsString
         check(refused.contains("locked")) { "message=" + refused }
 
-        // A coordinator also captures their own class (Lion is theirs); like every
-        // teacher they are then locked to that class for the session and cannot switch.
+        // A coordinator may not capture their own class: Lion belongs to the coordinator.
         val coordinatorToken = token(coordinator)
-        mockMvc.perform(
+        val ownRefused = mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/marks")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(listOf(lion))),
-        ).andExpect(status().isOk)
+        ).andExpect(status().isForbidden).andReturn().response.contentAsString
+        check(ownRefused.contains("own class")) { "message=" + ownRefused }
+
+        // They capture another class instead and are locked to it like every teacher.
         mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/marks")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(listOf(switched))),
+        ).andExpect(status().isOk)
+        val buffalo = MarkEntryDto(ownLearner.id.toString(), "MAT", 50, classId = ownClass.id.toString())
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/marks")
+                .header("Authorization", "Bearer " + coordinatorToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(listOf(buffalo))),
         ).andExpect(status().isConflict)
     }
 
@@ -332,7 +341,22 @@ class TraditionalExamScopeWebTests(
     }
 
     @Test
-    fun `class binding lets a coordinator capture their own class and blocks a second class`() {
+    fun `the class selector also hides a coordinator's own class`() {
+        val body = mockMvc.perform(
+            get("/traditional/exams/" + exam.id + "/capture-classes")
+                .header("Authorization", "Bearer " + token(coordinator)),
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val rows = objectMapper.readTree(body)
+        check(rows.none { it.get("name")?.asString() == "Lion" }) {
+            "a coordinator must not capture their own class: " + body
+        }
+        check(rows.any { it.get("name")?.asString() == "Buffalo" && it.get("allowed")?.asBoolean() == true }) {
+            "another class in the same grade must stay selectable: " + body
+        }
+    }
+
+    @Test
+    fun `class binding refuses the coordinator's own class and blocks a second class`() {
         val otherOwner = teacher("Bind Owner", "0755500014", null, "Grade 5")
         exam.status = TraditionalExamStatus.IN_PROGRESS
         examRepository.save(exam)
@@ -340,20 +364,33 @@ class TraditionalExamScopeWebTests(
             teacherUserId = otherOwner.id; schoolId = school.id; name = "Tiger"; gradeLevel = "Grade 5"; subject = "Mathematics"; isActive = true
         })
         val coordinatorToken = token(coordinator)
-        // A coordinator must be able to capture and submit their own class.
+        // Lion is the coordinator's own class: it cannot be bound or captured.
         mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/capture-class")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"classId\":\"" + otherClass.id + "\"}"),
+        ).andExpect(status().isForbidden)
+
+        // A coordinator captures another teacher's register instead.
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/capture-class")
+                .header("Authorization", "Bearer " + coordinatorToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"classId\":\"" + tiger.id + "\"}"),
         ).andExpect(status().isOk)
+
+        // The bound class is surfaced so the submissions page offers Capture on it.
+        check(summary(coordinatorToken).boundClassTag == "Tiger") {
+            "bound class not exposed: " + summary(coordinatorToken).boundClassTag
+        }
 
         // The same coordinator cannot switch to a second class in one session.
         mockMvc.perform(
             post("/traditional/exams/" + exam.id + "/capture-class")
                 .header("Authorization", "Bearer " + coordinatorToken)
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"classId\":\"" + tiger.id + "\"}"),
+                .content("{\"classId\":\"" + ownClass.id + "\"}"),
         ).andExpect(status().isConflict)
 
         // Another teacher sees the named conflict for the class the coordinator now holds.
@@ -361,7 +398,7 @@ class TraditionalExamScopeWebTests(
             post("/traditional/exams/" + exam.id + "/capture-class")
                 .header("Authorization", "Bearer " + token(classTeacher))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"classId\":\"" + otherClass.id + "\"}"),
+                .content("{\"classId\":\"" + tiger.id + "\"}"),
         ).andExpect(status().isConflict).andReturn().response.contentAsString
         check(conflict.contains("Grade 5 Coordinator")) { "conflict must name the holder: " + conflict }
 
@@ -372,7 +409,7 @@ class TraditionalExamScopeWebTests(
                     .header("Authorization", "Bearer " + token(classTeacher)),
             ).andExpect(status().isOk).andReturn().response.contentAsString,
         )
-        check(classes.none { it.get("name")?.asString() == "Lion" && it.get("allowed")?.asBoolean() == true }) { "taken class still selectable: " + classes }
+        check(classes.none { it.get("name")?.asString() == "Tiger" && it.get("allowed")?.asBoolean() == true }) { "taken class still selectable: " + classes }
     }
 
 

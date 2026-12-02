@@ -292,6 +292,20 @@ class GradeAnalysisRendererTest {
         assertTrue(chartPage.contains("50.0%"), "the panel caption prints the same grade mean: " + chartPage)
     }
 
+    @Test
+    fun `session remarks print on a closing page of the analysis report`() {
+        val remarks = "Capture every learner before Friday. Keep the raw score sheet for audit."
+        val analysis = fixtureA().copy(sessionRemarks = remarks)
+        val pages = textByPage(renderer.render(spec(analysis)))
+
+        val last = flatten(pages.last())
+        assertTrue(last.contains("SESSIONREMARKS"), last)
+        assertTrue(last.contains(flatten(remarks)), last)
+        pages.dropLast(1).forEach { page ->
+            assertFalse(flatten(page).contains(flatten(remarks)), "remarks must have their own page")
+        }
+    }
+
     // --------------------------------------------------------------- fixture C
 
     @Test

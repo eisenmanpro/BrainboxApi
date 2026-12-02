@@ -41,6 +41,26 @@ No new exam status was introduced. "Submitted" is `confirmedByMe` on `Traditiona
   ICT admins. Teachers and coordinators remain blocked with 409.
 - Ignored classes are excluded from fan-out and from `GET /traditional/exams/{examId}/results/me`.
 
+## Capture ownership, coordinator binding and report remarks
+
+- No teacher captures their own class, coordinators included. `GET /traditional/exams/{examId}/capture-classes`
+  omits the caller's own class (school-wide admins keep it only through the explicit admin rule), and
+  `POST /traditional/exams/{examId}/capture-class` refuses it. A grade coordinator therefore binds to another
+  class in the grade; their own class is not their capture register.
+- `GET /traditional/exams/{examId}/capture-summary` exposes `boundClassTag`, the class the caller is actually
+  bound to. The coordinator submissions page uses it to show **Capture scores** on that class; every other
+  class is a read-only **View list**.
+- `GET /traditional/exams/{examId}/confirmation-status` returns `pendingTeacherNames` parallel to
+  `pendingTeachers`; the coordinator status page renders the name and class, never a raw teacher id.
+- The coordinator's session remarks (`traditional_exams.session_remarks`) are printed on a closing page of
+  the per-class tables, combined and grade-analysis PDFs. They are distinct from finalisation remarks.
+- A paper-exam card/tab is personal for non-coordinators: another teacher's submission never moves an
+  untouched register into Confirmed. A submitted register stays in Confirmed while the rest of the grade
+  finishes; a coordinator's own card follows the session lifecycle.
+- **Android alignment (EXAM-21 tracker):** the Android paper-exam screens must adopt the same own-class
+  capture refusal, `boundClassTag` submissions action, named pending teachers, personal Confirmed/In Progress
+  tabs and report remarks. No Android code is changed by this contract update.
+
 ## Migration
 
 `V41__traditional_submission_audit_window.sql` adds `audit_window_minutes`, `audit_deadline_at` and

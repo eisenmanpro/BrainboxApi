@@ -86,7 +86,9 @@ class TraditionalPerClassRenderer(
         }
         val plans = models.mapIndexed { index, model -> layouts[index].plan(model.rankedCount) }
         val mainPages = plans.sumOf { it.size }
-        val pageTotal = mainPages + layouts[0].incompletePages(incomplete.size)
+        val incompletePages = layouts[0].incompletePages(incomplete.size)
+        val remarksPages = if (models.any { it.sessionRemarks != null }) 1 else 0
+        val pageTotal = mainPages + incompletePages + remarksPages
         var pageNo = 0
         models.forEachIndexed { modelIndex, model ->
             val layout = layouts[modelIndex]
@@ -136,6 +138,17 @@ class TraditionalPerClassRenderer(
                 pageTotal = pageTotal,
                 scopeLabel = if (singleClass) models[0].classTag else "ALL CLASSES",
                 showClassTag = !singleClass,
+            )
+        }
+        if (remarksPages > 0) {
+            TraditionalListPainter.remarksPage(
+                document,
+                theme,
+                branding,
+                models[0],
+                logo,
+                mainPages + incompletePages + 1,
+                pageTotal,
             )
         }
     }

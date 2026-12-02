@@ -559,6 +559,23 @@ class TraditionalListRendererTest {
     }
 
     @Test
+    fun sessionRemarksCarryOnAClosingPageOfTheCombinedAndPerClassReports() {
+        val remarks = "Capture every learner before Friday. Check admission numbers twice."
+        val spec = spec(5).copy(exam = spec(5).exam.copy(sessionRemarks = remarks))
+
+        listOf(
+            combinedRenderer.render(spec),
+            perClassRenderer.render(spec, "Grade 5 Lion"),
+        ).forEach { bytes ->
+            Loader.loadPDF(bytes).use { document ->
+                val last = document.pageText(document.numberOfPages - 1)
+                assertTrue(last.contains("SESSION REMARKS"), last)
+                assertTrue(last.contains(remarks), last)
+            }
+        }
+    }
+
+    @Test
     fun totalsBlockCarriesTheExamOfficeStampAndTheFormulaNote() {
         val spec = spec(5)
         val completeOnly = spec.copy(rows = completeRows(5))
