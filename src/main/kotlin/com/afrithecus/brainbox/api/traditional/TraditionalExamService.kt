@@ -1178,7 +1178,23 @@ class TraditionalExamService(
         val allSubmitted = allClassesSubmitted(exam)
         val correctedClass = studentIds.isNotEmpty() && editRequestRepository.findAllByExamIdOrderByCreatedAtDesc(exam.id)
             .any { it.status == TraditionalEditStatus.APPROVED && it.studentId in studentIds }
-        if (exam.status == TraditionalExamStatus.IN_PROGRESS && (allSubmitted || correctedClass)) {
+        val completedCapture = allSubmitted || correctedClass
+        // A session that was already finalised must not re-enter the capture loop.
+        // Once its audit window has closed and every approved correction has been
+        // resubmitted, restore FINALIZED so the coordinator can publish. The expired
+        // deadline stays on the session, and lastCorrectionAt still flags the change.
+        // CONFIRMED is included so the last class of a multi-class correction also
+        // completes the cycle, not just the first.
+        val auditClosed = exam.auditDeadlineAt?.let { !now.isBefore(it) } == true
+        val finalizedBefore = exam.finalizedAt != null
+        val correctionCycleDone = finalizedBefore && auditClosed && frozenClassTags(exam).isEmpty()
+        if (completedCapture && correctionCycleDone &&
+            (exam.status == TraditionalExamStatus.IN_PROGRESS || exam.status == TraditionalExamStatus.CONFIRMED)
+        ) {
+            exam.status = TraditionalExamStatus.FINALIZED
+            snapshotAnalytics(exam)
+            examRepository.save(exam)
+        } else if (exam.status == TraditionalExamStatus.IN_PROGRESS && completedCapture) {
             exam.status = TraditionalExamStatus.CONFIRMED
             examRepository.save(exam)
         }

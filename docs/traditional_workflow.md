@@ -30,6 +30,17 @@ No new exam status was introduced. "Submitted" is `confirmedByMe` on `Traditiona
 - `auditWindowMinutes` defaults to 30, with 10 as the flexible lower bound and one week as the hard ceiling;
   values below 10 are accepted but the web asks for an extra confirmation.
 
+## Approved corrections after finalisation
+
+- An approved edit batch on a `FINALIZED` exam reopens capture (`IN_PROGRESS`), clears the
+  affected classes' confirmations and freezes those classes until they resubmit.
+- When the audit window has already closed and the last frozen class resubmits, the session
+  returns directly to `FINALIZED` (analytics re-snapshotted). The coordinator publishes
+  without another advance/finalize cycle; the expired `auditDeadlineAt` is kept, so publish
+  is immediately available, and `lastCorrectionAt` still drives the card's "Recent changes".
+- While the window is still open, the corrected resubmission moves the session to `CONFIRMED`;
+  the coordinator advances to `PRE_FINAL` and finalizes again (which opens a fresh window).
+
 ## Publication and post-publication edits
 
 - Publication refuses before `auditDeadlineAt`; at expiry the web prompts the coordinator to publish or

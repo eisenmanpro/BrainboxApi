@@ -664,6 +664,114 @@ class TraditionalExamScopeWebTests(
     }
 
     @Test
+    fun `a corrected resubmission after the audit window auto-finalises the exam`() {
+        exam.status = TraditionalExamStatus.IN_PROGRESS
+        exam.finalizedAt = Instant.now().minusSeconds(3600)
+        exam.finalizedBy = coordinator.id
+        exam.auditDeadlineAt = Instant.now().minusSeconds(60)
+        examRepository.save(exam)
+        editRequestRepository.save(TraditionalEditRequestEntity().apply {
+            this.examId = exam.id
+            requesterId = classTeacher.id
+            studentId = ownLearner.id
+            subjectId = "*"
+            reason = "Correct the captured score"
+            status = TraditionalEditStatus.APPROVED
+            batchId = UUID.randomUUID()
+            this.reviewedAt = Instant.now().minusSeconds(120)
+        })
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm").param("grade", "Buffalo")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isNoContent)
+        val dto = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(dto.status == TraditionalExamStatus.FINALIZED) { "audit-closed correction did not restore finalised: " + dto.status }
+        check(!dto.frozen && dto.correctionsCompleted) { "freeze did not clear: " + dto.frozenClassTags }
+        check(dto.lastCorrectionAt != null) { "recent-change marker missing" }
+        val deadline = dto.auditDeadlineAt
+        check(deadline != null && deadline < System.currentTimeMillis()) {
+            "the expired audit deadline was rewritten: " + deadline
+        }
+        // Publishing is the only step left; the closed window must not block it.
+        val published = objectMapper.readValue(
+            mockMvc.perform(post("/traditional/exams/" + exam.id + "/publish").header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(published.status == TraditionalExamStatus.PUBLISHED) { "publish failed after auto-finalise: " + published.status }
+    }
+
+    @Test
+    fun `a corrected resubmission during the audit window stays confirmed`() {
+        exam.status = TraditionalExamStatus.IN_PROGRESS
+        exam.finalizedAt = Instant.now().minusSeconds(3600)
+        exam.finalizedBy = coordinator.id
+        exam.auditDeadlineAt = Instant.now().plusSeconds(600)
+        examRepository.save(exam)
+        editRequestRepository.save(TraditionalEditRequestEntity().apply {
+            this.examId = exam.id
+            requesterId = classTeacher.id
+            studentId = ownLearner.id
+            subjectId = "*"
+            reason = "Correct the captured score"
+            status = TraditionalEditStatus.APPROVED
+            batchId = UUID.randomUUID()
+            this.reviewedAt = Instant.now().minusSeconds(120)
+        })
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm").param("grade", "Buffalo")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isNoContent)
+        val dto = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.id).header("Authorization", "Bearer " + token(coordinator)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalExamDto::class.java,
+        )
+        check(dto.status == TraditionalExamStatus.CONFIRMED) { "open-window correction skipped review: " + dto.status }
+        check(!dto.frozen) { "freeze did not clear: " + dto.frozenClassTags }
+    }
+
+    @Test
+    fun `the last class of a multi-class correction auto-finalises the exam`() {
+        exam.status = TraditionalExamStatus.IN_PROGRESS
+        exam.finalizedAt = Instant.now().minusSeconds(3600)
+        exam.finalizedBy = coordinator.id
+        exam.auditDeadlineAt = Instant.now().minusSeconds(60)
+        examRepository.save(exam)
+        val reviewedAt = Instant.now().minusSeconds(120)
+        listOf(ownLearner to classTeacher, otherLearner to coordinator).forEach { (learner, requester) ->
+            editRequestRepository.save(TraditionalEditRequestEntity().apply {
+                this.examId = exam.id
+                requesterId = requester.id
+                studentId = learner.id
+                subjectId = "*"
+                reason = "Correct the captured score"
+                status = TraditionalEditStatus.APPROVED
+                batchId = UUID.randomUUID()
+                this.reviewedAt = reviewedAt
+            })
+        }
+        // The first class resubmits while the second is still frozen: stay in review.
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm").param("grade", "Buffalo")
+                .header("Authorization", "Bearer " + token(classTeacher)),
+        ).andExpect(status().isNoContent)
+        val mid = examRepository.findById(exam.id).orElseThrow()
+        check(mid.status == TraditionalExamStatus.CONFIRMED) { "first corrected class should wait for the other: " + mid.status }
+        // The last corrected class completes the cycle and restores FINALIZED.
+        mockMvc.perform(
+            post("/traditional/exams/" + exam.id + "/confirm").param("grade", "Lion")
+                .header("Authorization", "Bearer " + token(coordinator)),
+        ).andExpect(status().isNoContent)
+        val done = examRepository.findById(exam.id).orElseThrow()
+        check(done.status == TraditionalExamStatus.FINALIZED) { "last corrected class did not auto-finalise: " + done.status }
+    }
+
+    @Test
     fun `an approved edit batch freezes the exam until the class resubmits`() {
         exam.status = TraditionalExamStatus.CONFIRMED
         examRepository.save(exam)
