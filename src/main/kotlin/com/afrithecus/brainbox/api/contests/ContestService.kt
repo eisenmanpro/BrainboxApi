@@ -13,6 +13,7 @@ import com.afrithecus.brainbox.api.contests.model.ContestScope
 import com.afrithecus.brainbox.api.contests.model.ContestStatus
 import com.afrithecus.brainbox.api.contests.repository.ContestRegistrationRepository
 import com.afrithecus.brainbox.api.contests.repository.ContestRepository
+import com.afrithecus.brainbox.api.contests.repository.ContestSessionRepository
 import com.afrithecus.brainbox.api.contests.repository.ContestSubmissionRepository
 import com.afrithecus.brainbox.api.contests.web.ContestPayload
 import com.afrithecus.brainbox.api.contests.web.RegistrationResponse
@@ -35,6 +36,7 @@ class ContestService(
     private val contestRepository: ContestRepository,
     private val registrationRepository: ContestRegistrationRepository,
     private val submissionRepository: ContestSubmissionRepository,
+    private val sessionRepository: ContestSessionRepository,
     private val authoring: ContestAuthoringService,
     private val userRepository: UserRepository,
     private val subscriptionService: SubscriptionService,
@@ -94,6 +96,9 @@ class ContestService(
                 mapOf("reason" to "GRADE_MISMATCH"),
             )
         }
+        if (contest.entryFee > 0) {
+            throw conflict("Paid contests are not available yet")
+        }
         val subscription = subscriptionService.view(userId)
         val tier = SubscriptionTier.valueOf(subscription.tier)
         val status = SubscriptionStatus.valueOf(subscription.status)
@@ -142,14 +147,24 @@ class ContestService(
     @Transactional(readOnly = true)
     fun result(userId: UUID, contestIdRaw: String): com.afrithecus.brainbox.api.contests.web.ContestResultPayload {
         val contest = findPublished(contestIdRaw)
+        if (contest.resultsPublishedAt == null) {
+            throw conflict("Results are not published yet")
+        }
         val submission = submissionRepository.findByUserIdAndContestId(userId, contest.id)
             ?: throw notFound("No result for this contest")
-        return submission.toResultPayload()
+        val session = sessionRepository.findByUserIdAndContestId(userId, contest.id)
+        val elapsed = session?.completedAt?.let {
+            java.time.Duration.between(session.startedAt, it).seconds.toInt().coerceAtLeast(0)
+        } ?: 0
+        return submission.toResultPayload(elapsed)
     }
 
     @Transactional(readOnly = true)
     fun leaderboard(userId: UUID, contestIdRaw: String): com.afrithecus.brainbox.api.contests.web.LeaderboardPayload {
         val contest = findPublished(contestIdRaw)
+        if (contest.resultsPublishedAt == null) {
+            throw conflict("Results are not published yet")
+        }
         val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
         if (!visibleTo(user, contest)) throw notFound("Contest not found")
         val ranked = submissionRepository.findAllByContestId(contest.id)
@@ -158,12 +173,18 @@ class ContestService(
                     .thenBy { it.submittedAt }
             )
         var userEntry: com.afrithecus.brainbox.api.contests.web.LeaderboardEntry? = null
+        var previousScore: Int? = null
+        var currentRank = 0
         val entries = ranked.mapIndexed { index, submission ->
+            if (previousScore != submission.score) {
+                currentRank = index + 1
+                previousScore = submission.score
+            }
             val user = userRepository.findById(submission.userId).orElse(null)
             val name = user?.name ?: "Student"
             val schoolName = user?.schoolId?.let { schoolRepository.findById(it).orElse(null)?.name }
             val entry = com.afrithecus.brainbox.api.contests.web.LeaderboardEntry(
-                rank = index + 1,
+                rank = currentRank,
                 studentName = name,
                 score = submission.score,
                 schoolName = schoolName,
@@ -205,8 +226,9 @@ class ContestService(
         return digits ?: raw.trim().lowercase()
     }
 
-    private fun com.afrithecus.brainbox.api.contests.entity.ContestSubmissionEntity.toResultPayload():
-        com.afrithecus.brainbox.api.contests.web.ContestResultPayload {
+    private fun com.afrithecus.brainbox.api.contests.entity.ContestSubmissionEntity.toResultPayload(
+        elapsedSeconds: Int,
+    ): com.afrithecus.brainbox.api.contests.web.ContestResultPayload {
         val answers = answers?.let { runCatching { mapper.readTree(it) }.getOrNull() }
         val questionResults = questionResults?.let {
             runCatching {
@@ -221,13 +243,14 @@ class ContestService(
             percentage = percentage,
             correctAnswers = correctCount,
             totalQuestions = questionCount,
-            timeTakenSeconds = 0,
+            timeTakenSeconds = elapsedSeconds,
             submittedAt = submittedAt.toEpochMilli(),
             integrityScore = integrityScore,
             integrityFlags = integrityFlags?.let {
                 runCatching { mapper.readValue(it, Array<String>::class.java).toList() }.getOrNull()
             }.orEmpty(),
             answers = answers,
+            resultsPublished = true,
             questionResults = questionResults,
         )
     }

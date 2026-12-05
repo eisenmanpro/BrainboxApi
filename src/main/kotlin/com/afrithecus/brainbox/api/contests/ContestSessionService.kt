@@ -58,6 +58,9 @@ class ContestSessionService(
                 startedAt = now
                 updatedAt = now
             }.also { sessionRepository.save(it) }
+        if (session.status == SessionStatus.COMPLETED) {
+            throw conflict("Contest already submitted. Results appear when your teacher publishes them.")
+        }
         val remaining = if (session.status == SessionStatus.IN_PROGRESS) {
             java.time.Duration.between(now, contest.endTime).seconds.coerceAtLeast(0).toInt()
         } else {
@@ -113,6 +116,7 @@ class ContestSessionService(
             if (outcome.isCorrect) correctCount++
             QuestionResultPayload(
                 questionId = question.id.toString(),
+                questionText = question.text,
                 isCorrect = outcome.isCorrect,
                 userAnswer = userValue?.let(::answerText),
                 correctAnswer = question.correctAnswer,
@@ -174,7 +178,8 @@ class ContestSessionService(
             integrityScore = integrityScore,
             integrityFlags = flags,
             answers = answerNode,
-            questionResults = results,
+            resultsPublished = contest.resultsPublishedAt != null,
+            questionResults = if (contest.resultsPublishedAt != null) results else emptyList(),
         )
     }
 

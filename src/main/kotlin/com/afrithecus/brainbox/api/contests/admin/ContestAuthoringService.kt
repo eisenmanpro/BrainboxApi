@@ -17,10 +17,13 @@ import com.afrithecus.brainbox.api.contests.web.ContestParticipantPayload
 import com.afrithecus.brainbox.api.contests.web.ContestPayload
 import com.afrithecus.brainbox.api.contests.web.CreateContestQuestionRequest
 import com.afrithecus.brainbox.api.contests.web.CreateContestRequest
+import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.exams.QuestionCodec
 import com.afrithecus.brainbox.api.exams.model.QuestionType
 import com.afrithecus.brainbox.api.exams.web.QuestionPayload
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.notification.NotificationService
 import com.afrithecus.brainbox.api.notification.model.NotificationType
@@ -49,6 +52,9 @@ class ContestAuthoringService(
     private val registrationRepository: ContestRegistrationRepository,
     private val submissionRepository: ContestSubmissionRepository,
     private val userRepository: UserRepository,
+    private val schoolRepository: SchoolRepository,
+    private val classMembershipRepository: ClassMembershipRepository,
+    private val teacherClassRepository: TeacherClassRepository,
     private val codec: QuestionCodec,
     private val notifications: NotificationService,
     private val mapper: tools.jackson.databind.ObjectMapper,
@@ -130,10 +136,10 @@ class ContestAuthoringService(
                 ?.let { return toPayload(it, true, true) }
         }
         val contest = newContest(request, author.id)
-        contest.scope = ContestScope.SCHOOL_GRADE
+        contest.scope = parseTeacherScope(request.scope)
         contest.clientId = clientId
         contest.schoolId = author.schoolId
-            ?: throw ApiException(ApiErrorCode.FORBIDDEN, "Your account has no school; a school contest needs one")
+            ?: throw ApiException(ApiErrorCode.FORBIDDEN, "Your account has no school; a contest needs one")
         contest.grade = request.grade.trim()
         contest.rules = request.rules?.trim()?.takeIf { it.isNotBlank() }
         contest.lifecycle = ContestLifecycle.DRAFT
@@ -153,11 +159,13 @@ class ContestAuthoringService(
         }
         contest.title = request.title.trim()
         contest.subject = request.subject.trim()
+        contest.scope = parseTeacherScope(request.scope ?: contest.scope.name)
         contest.grade = request.grade.trim()
         contest.startTime = Instant.ofEpochMilli(request.startTime)
         contest.endTime = Instant.ofEpochMilli(request.endTime)
         if (!contest.endTime.isAfter(contest.startTime)) throw invalidArgument("endTime must be after startTime")
-        contest.entryFee = request.entryFee
+        if (request.entryFee != 0) throw invalidArgument("Paid contests are not available yet")
+        contest.entryFee = 0
         contest.prize = request.prize?.trim()?.takeIf { it.isNotEmpty() }
         contest.maxParticipants = request.maxParticipants
         contest.difficulty = request.difficulty
@@ -175,7 +183,9 @@ class ContestAuthoringService(
         val questions = questionsOf(contest.id)
         if (questions.isEmpty()) throw conflict("Add at least one question before publishing")
         validateContestQuestions(questions)
-        if (!contest.endTime.isAfter(clock.instant())) throw conflict("endTime must be in the future to publish")
+        val now = clock.instant()
+        if (!contest.endTime.isAfter(now)) throw conflict("endTime must be in the future to publish")
+        if (!contest.startTime.isAfter(now)) throw conflict("startTime must be in the future to publish")
         contest.lifecycle = ContestLifecycle.PUBLISHED
         contestRepository.save(contest)
         return toPayload(contest, true, true)
@@ -198,6 +208,7 @@ class ContestAuthoringService(
     fun cancelTeacher(contestIdRaw: String, authorUserId: UUID) {
         val contest = requireOwned(contestIdRaw, authorUserId)
         if (contest.resultsPublishedAt != null) throw conflict("Results are already published")
+        if (contest.finalisedAt != null) throw conflict("Finalised contests cannot be cancelled")
         contest.lifecycle = ContestLifecycle.CANCELLED
         contestRepository.save(contest)
     }
@@ -214,16 +225,32 @@ class ContestAuthoringService(
         toPayload(requireOwned(contestIdRaw, authorUserId), includeQuestions = true, includeKeys = true)
 
     @Transactional(readOnly = true)
-    fun participantsTeacher(contestIdRaw: String, authorUserId: UUID): List<ContestParticipantPayload> {
+    fun participantsTeacher(contestIdRaw: String, authorUserId: UUID, schoolIdFilter: String? = null): List<ContestParticipantPayload> {
         val contest = requireOwned(contestIdRaw, authorUserId)
+        val wantedSchool = schoolIdFilter?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            runCatching { UUID.fromString(it) }.getOrNull() ?: throw invalidArgument("schoolId is not a valid identifier")
+        }
+        val schoolNames = mutableMapOf<UUID, String?>()
         val submissions = submissionRepository.findAllByContestId(contest.id).associateBy { it.userId }
-        return registrationRepository.findAllByContestId(contest.id).map { registration ->
+        return registrationRepository.findAllByContestId(contest.id).mapNotNull { registration ->
             val user = userRepository.findById(registration.studentId).orElse(null)
+            if (wantedSchool != null && user?.schoolId != wantedSchool) return@mapNotNull null
             val submission = submissions[registration.studentId]
+            val schoolName = user?.schoolId?.let { id ->
+                schoolNames.getOrPut(id) { schoolRepository.findById(id).orElse(null)?.name }
+            }
+            val className = runCatching {
+                classMembershipRepository.findAllByStudentId(registration.studentId)
+                    .mapNotNull { teacherClassRepository.findById(it.classId).orElse(null)?.name }
+                    .firstOrNull()
+            }.getOrNull()
             ContestParticipantPayload(
                 userId = registration.studentId.toString(),
                 name = user?.name ?: "Student",
                 grade = user?.gradeLevel,
+                className = className,
+                schoolId = user?.schoolId?.toString(),
+                schoolName = schoolName,
                 registeredAt = registration.registeredAt.toEpochMilli(),
                 submittedAt = submission?.submittedAt?.toEpochMilli(),
                 score = submission?.score,
@@ -235,6 +262,12 @@ class ContestAuthoringService(
                     } else {
                         emptyList()
                     }
+                }.orEmpty(),
+                answers = submission?.answers?.let { runCatching { mapper.readTree(it) }.getOrNull() },
+                questionResults = submission?.questionResults?.let { raw ->
+                    runCatching {
+                        mapper.readValue(raw, Array<com.afrithecus.brainbox.api.exams.web.QuestionResultPayload>::class.java).toList()
+                    }.getOrNull()
                 }.orEmpty(),
             )
         }
@@ -276,6 +309,7 @@ class ContestAuthoringService(
         val start = Instant.ofEpochMilli(request.startTime)
         val end = Instant.ofEpochMilli(request.endTime)
         if (!end.isAfter(start)) throw invalidArgument("endTime must be after startTime")
+        if (request.entryFee != 0) throw invalidArgument("Paid contests are not available yet")
         val author = userRepository.findById(authorUserId).orElse(null)
             ?: throw ApiException(ApiErrorCode.NOT_FOUND, "Author not found")
         return ContestEntity().apply {
@@ -284,7 +318,7 @@ class ContestAuthoringService(
             grade = request.grade.trim()
             startTime = start
             endTime = end
-            entryFee = request.entryFee
+            entryFee = 0
             prize = request.prize?.trim()?.takeIf { it.isNotEmpty() }
             maxParticipants = request.maxParticipants
             difficulty = request.difficulty
@@ -430,9 +464,18 @@ class ContestAuthoringService(
             when (question.qType) {
                 QuestionType.MCQ, QuestionType.MULTI_SELECT -> {
                     if (options.size < 2) throw invalidArgument(label + " needs at least two options")
+                    if (options.map { it.lowercase() }.toSet().size != options.size) {
+                        throw invalidArgument(label + " has duplicate options")
+                    }
                     if (answer.isEmpty()) throw invalidArgument(label + " needs a correct answer")
-                    if (question.qType == QuestionType.MCQ && options.none { it.equals(answer, ignoreCase = true) }) {
-                        throw invalidArgument(label + ": the correct answer must match one of its options")
+                    val answers = if (question.qType == QuestionType.MULTI_SELECT) {
+                        answer.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    } else {
+                        listOf(answer)
+                    }
+                    if (answers.isEmpty()) throw invalidArgument(label + " needs a correct answer")
+                    if (answers.any { picked -> options.none { it.equals(picked, ignoreCase = true) } }) {
+                        throw invalidArgument(label + ": every correct answer must match one of its options")
                     }
                 }
                 QuestionType.TRUE_FALSE -> {
@@ -458,4 +501,14 @@ class ContestAuthoringService(
             runCatching { ContestScope.valueOf(it.uppercase()) }.getOrNull()
                 ?: throw invalidArgument("scope has an invalid value")
         } ?: null
+
+    /**
+     * A teacher may publish inside their school (default) or across every school at the
+     * chosen grade. SCHOOL is not offered because a teacher contest is always grade-bound.
+     */
+    private fun parseTeacherScope(raw: String?): ContestScope = when (parseScope(raw)) {
+        ContestScope.GLOBAL -> ContestScope.GLOBAL
+        ContestScope.SCHOOL_GRADE, null -> ContestScope.SCHOOL_GRADE
+        ContestScope.SCHOOL -> throw invalidArgument("Teacher contests are grade-bound: choose My school or All schools")
+    }
 }

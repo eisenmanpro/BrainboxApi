@@ -41,6 +41,10 @@ class TraditionalExamSubjectEntity {
     @Column(columnDefinition = "text")
     var components: String? = null
 
+    /** JSON array of CBC strand names this subject contributes to. */
+    @Column(name = "cbc_strands", columnDefinition = "text")
+    var cbcStrands: String? = null
+
     @Column(name = "order_index", nullable = false)
     var orderIndex: Int = 0
 }

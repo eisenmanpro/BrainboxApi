@@ -3,6 +3,8 @@ package com.afrithecus.brainbox.api.contests
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
 import com.afrithecus.brainbox.api.contests.entity.ContestRegistrationEntity
 import com.afrithecus.brainbox.api.contests.repository.ContestRegistrationRepository
+import com.afrithecus.brainbox.api.contests.repository.ContestRepository
+import com.afrithecus.brainbox.api.contests.repository.ContestSessionRepository
 import com.afrithecus.brainbox.api.contests.web.ContestPayload
 import com.afrithecus.brainbox.api.contests.web.ContestResultPayload
 import com.afrithecus.brainbox.api.contests.web.ContestSessionResponse
@@ -18,6 +20,7 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.MediaType
 import org.springframework.security.crypto.password.PasswordEncoder
+import jakarta.persistence.EntityManager
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
@@ -44,6 +47,9 @@ class ContestsSessionWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
     @Autowired private val registrationRepository: ContestRegistrationRepository,
+    @Autowired private val contestRepository: ContestRepository,
+    @Autowired private val sessionRepository: ContestSessionRepository,
+    @Autowired private val entityManager: EntityManager,
 ) {
 
     private fun signup(phone: String): AuthResponse {
@@ -118,6 +124,12 @@ class ContestsSessionWebTests(
         return objectMapper.readValue(response, ContestPayload::class.java).id
     }
 
+    private fun publishResults(contestId: String) {
+        val contest = contestRepository.findById(UUID.fromString(contestId)).orElseThrow()
+        contest.resultsPublishedAt = Instant.now()
+        contestRepository.save(contest)
+    }
+
     private fun registerAndStart(student: AuthResponse, contestId: String): ContestSessionResponse {
         val contestIdUuid = UUID.fromString(contestId)
         if (registrationRepository.findByStudentIdAndContestId(UUID.fromString(student.user.id), contestIdUuid) == null) {
@@ -173,6 +185,11 @@ class ContestsSessionWebTests(
         val student = entitled("0781000003")
         val session = registerAndStart(student, contestId)
         val qids = session.questions.map { it.id }
+        val stored = sessionRepository.findByUserIdAndContestId(UUID.fromString(student.user.id), UUID.fromString(contestId))
+            ?: error("session fixture missing")
+        stored.startedAt = Instant.now().minusSeconds(45)
+        sessionRepository.saveAndFlush(stored)
+        entityManager.clear()
         val submitBody = objectMapper.writeValueAsString(
             mapOf(qids[0] to "3", qids[1] to "6", qids[2] to "2")
         )
@@ -187,6 +204,24 @@ class ContestsSessionWebTests(
         check(result.correctAnswers == 2)
         check(result.integrityScore in 0..100)
         check(result.integrityFlags is List<String>)
+        check(!result.resultsPublished)
+        check(result.questionResults.isEmpty())
+        check(!resultBody.contains("\"correctAnswer\""))
+        check(result.timeTakenSeconds >= 40) { "expected elapsed time, got " + result.timeTakenSeconds }
+
+        mockMvc.perform(
+            get("/contests/${contestId}/result").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isConflict)
+
+        publishResults(contestId)
+
+        mockMvc.perform(
+            get("/contests/${contestId}/result").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isOk)
+
+        mockMvc.perform(
+            get("/contests/${contestId}/session").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isConflict)
 
         mockMvc.perform(
             post("/contests/${contestId}/submit").header("Authorization", auth(student.sessionToken!!))
@@ -220,6 +255,12 @@ class ContestsSessionWebTests(
                 .contentType(MediaType.APPLICATION_JSON).content(loserSubmit)
         ).andExpect(status().isOk)
 
+        mockMvc.perform(
+            get("/contests/${contestId}/leaderboard").header("Authorization", auth(loser.sessionToken!!))
+        ).andExpect(status().isConflict)
+
+        publishResults(contestId)
+
         val board = mockMvc.perform(
             get("/contests/${contestId}/leaderboard").header("Authorization", auth(loser.sessionToken!!))
         ).andExpect(status().isOk).andReturn().response.contentAsString
@@ -230,6 +271,34 @@ class ContestsSessionWebTests(
         check(payload.entries[1].rank == 2)
         check(payload.userEntry?.rank == 2)
         check(payload.userEntry?.score == 0)
+    }
+
+    @Test
+    fun tiedScoresShareTheSameRankOnTheLeaderboard() {
+        val first = entitled("0781000011")
+        val second = entitled("0781000012")
+        val contestId = seedOngoing("Tie Cup")
+        val a = registerAndStart(first, contestId)
+        val b = registerAndStart(second, contestId)
+        val answersA = a.questions.associate { it.id to when (it.text) { "2+2?" -> "4"; "3+3?" -> "6"; else -> "2" } }
+        val answersB = b.questions.associate { it.id to when (it.text) { "2+2?" -> "4"; "3+3?" -> "6"; else -> "2" } }
+        mockMvc.perform(
+            post("/contests/" + contestId + "/submit").header("Authorization", auth(first.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(mapOf("answers" to answersA)))
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            post("/contests/" + contestId + "/submit").header("Authorization", auth(second.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(mapOf("answers" to answersB)))
+        ).andExpect(status().isOk)
+
+        publishResults(contestId)
+        val board = mockMvc.perform(
+            get("/contests/" + contestId + "/leaderboard").header("Authorization", auth(first.sessionToken!!))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val payload = objectMapper.readValue(board, LeaderboardPayload::class.java)
+        check(payload.entries.size == 2)
+        check(payload.entries.all { it.rank == 1 }) { "tied scores must share rank 1: " + payload.entries.map { it.rank } }
+        check(payload.userEntry?.rank == 1)
     }
 
     @Test
@@ -295,6 +364,12 @@ class ContestsSessionWebTests(
         check(result.integrityFlags.contains("TAB_OUT"))
         check(result.integrityFlags.contains("ABNORMAL_VELOCITY"))
         check(result.integrityScore == (100 - result.integrityFlags.size * 25).coerceAtLeast(0))
+
+        mockMvc.perform(
+            get("/contests/" + contestId + "/result").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isConflict)
+
+        publishResults(contestId)
 
         val durable = mockMvc.perform(
             get("/contests/" + contestId + "/result").header("Authorization", auth(student.sessionToken!!))

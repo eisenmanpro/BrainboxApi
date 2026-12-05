@@ -42,6 +42,7 @@ import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.live.web.LivePollPayload
 import com.afrithecus.brainbox.api.media.MediaService
+import com.afrithecus.brainbox.api.messaging.PlatformSender
 import com.afrithecus.brainbox.api.notification.entity.NotificationEntity
 import com.afrithecus.brainbox.api.notification.model.NotificationPriority
 import com.afrithecus.brainbox.api.notification.model.NotificationType
@@ -100,15 +101,19 @@ class ClassChatService(
      * creator explicitly opened to staff). The legacy client shape is preserved: a teacher
      * with no school on record still gets only the groups they created.
      */
-    @Transactional(readOnly = true)
+    @Transactional
     fun groups(current: CurrentUser, teacherIdRaw: String): List<ClassGroupPayload> {
         requireSelf(current, teacherIdRaw)
         val viewer = user(current.userId)
+        val brainbox = ensureBrainboxGroup()
         val schoolId = viewer.schoolId
-            ?: return groupRepository.findAllByTeacherIdOrderByUpdatedAtDesc(current.userId)
-                .map { groupPayload(it, viewer) }
+        if (schoolId == null) {
+            val own = groupRepository.findAllByTeacherIdOrderByUpdatedAtDesc(current.userId)
+            return (listOfNotNull(brainbox) + own).distinctBy { it.id }.map { groupPayload(it, viewer) }
+        }
         ensureSchoolGroups(schoolId)
-        return groupRepository.findAllBySchoolIdOrderByUpdatedAtDesc(schoolId)
+        val schoolGroups = groupRepository.findAllBySchoolIdOrderByUpdatedAtDesc(schoolId)
+        return (listOfNotNull(brainbox) + schoolGroups)
             .filter { teacherCanSee(viewer, it) }
             .map { groupPayload(it, viewer) }
     }
@@ -140,6 +145,7 @@ class ClassChatService(
         gradeLevelRaw: String?,
         audienceRaw: String?,
         memberIds: List<String>,
+        descriptionRaw: String? = null,
     ): ClassGroupPayload {
         requireSelf(current, teacherIdRaw)
         val teacher = user(current.userId)
@@ -169,7 +175,9 @@ class ClassChatService(
             group.schoolId = schoolId
             group.gradeLevel = canonicalSchoolGrade(schoolId, gradeLevelRaw)
         }
+        group.description = descriptionRaw?.trim()?.takeIf { it.isNotEmpty() } ?: generatedDescription(group)
         val saved = groupRepository.save(group)
+        seedDescriptionMessage(saved, teacher, isSystem = false)
         replaceMembers(saved, memberIds)
         return groupPayload(saved, teacher)
     }
@@ -224,7 +232,9 @@ class ClassChatService(
     fun join(current: CurrentUser, groupIdRaw: String): ClassGroupPayload {
         val viewer = user(current.userId)
         val group = groupById(groupIdRaw)
-        if (group.teacherId == viewer.id) return groupPayload(group, viewer)
+        if (group.teacherId == viewer.id || implicitSystemMember(viewer, group)) {
+            return groupPayload(group, viewer)
+        }
         requireWritable(group)
         when (viewer.role) {
             Role.ADMIN -> Unit // moderation: may join any school's group
@@ -256,6 +266,9 @@ class ClassChatService(
         val group = groupById(groupIdRaw)
         if (group.teacherId == viewer.id) {
             throw ApiException(ApiErrorCode.FORBIDDEN, "The creator cannot leave their own group")
+        }
+        if (implicitSystemMember(viewer, group)) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "You are automatically a member of this Brainbox group")
         }
         memberRepository.deleteByGroupIdAndMemberId(group.id, viewer.id)
     }
@@ -469,7 +482,7 @@ class ClassChatService(
     // ------------------------------------------------------ admin moderation
 
     /** Every group of the school, for the ICT admin's moderation screen. */
-    @Transactional(readOnly = true)
+    @Transactional
     fun adminGroups(current: CurrentUser, schoolIdRaw: String): List<ClassGroupPayload> {
         val schoolId = requireSchoolId(schoolIdRaw)
         val actor = adminAccess.require(current, schoolId)
@@ -527,6 +540,81 @@ class ClassChatService(
                 (if (isArchived && termLabel != null) " for " + termLabel else ""),
         )
         return groupPayload(group, actor)
+    }
+
+    // ------------------------------------------------------ platform console
+
+    /** Platform-admin list across every school plus the global teachers community. */
+    @Transactional
+    fun consoleGroups(current: CurrentUser, schoolIdRaw: String?, scopeRaw: String?, queryRaw: String?): List<ClassGroupPayload> {
+        val actor = requirePlatformAdmin(current)
+        ensureBrainboxGroup()
+        val schoolId = schoolIdRaw?.trim()?.takeIf { it.isNotEmpty() }?.let { requireSchoolId(it) }
+        if (schoolId != null) ensureSchoolGroups(schoolId)
+        val scope = scopeRaw?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        val query = queryRaw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val rows = if (schoolId != null) {
+            groupRepository.findAllBySchoolIdOrderByUpdatedAtDesc(schoolId) + listOfNotNull(ensureBrainboxGroup())
+        } else {
+            groupRepository.findAllByOrderByUpdatedAtDesc()
+        }
+        return rows
+            .filter { scope == null || it.scope == scope }
+            .filter { query == null || it.name.lowercase().contains(query) || it.teacherName.lowercase().contains(query) }
+            .distinctBy { it.id }
+            .map { groupPayload(it, actor) }
+    }
+
+    @Transactional
+    fun consoleFreeze(current: CurrentUser, groupIdRaw: String, isFrozen: Boolean, reasonRaw: String?): ClassGroupPayload {
+        val actor = requirePlatformAdmin(current)
+        val group = groupById(groupIdRaw)
+        val reason = reasonRaw?.trim()?.takeIf { it.isNotEmpty() }
+        if (isFrozen && reason == null) throw invalidArgument("A freeze reason is required")
+        group.isFrozen = isFrozen
+        group.frozenReason = if (isFrozen) reason else null
+        group.frozenBy = if (isFrozen) actor.id else null
+        group.frozenAt = if (isFrozen) clock.instant() else null
+        groupRepository.save(group)
+        auditLogService.recordPlatform(
+            actor,
+            (if (isFrozen) "Froze group \"" else "Unfroze group \"") + group.name + "\"" +
+                (if (isFrozen) ": " + reason else ""),
+            target = group.id.toString(),
+        )
+        return groupPayload(group, actor)
+    }
+
+    @Transactional
+    fun consoleArchive(
+        current: CurrentUser,
+        groupIdRaw: String,
+        isArchived: Boolean,
+        termLabelRaw: String?,
+        reasonRaw: String?,
+    ): ClassGroupPayload {
+        val actor = requirePlatformAdmin(current)
+        val group = groupById(groupIdRaw)
+        val termLabel = termLabelRaw?.trim()?.takeIf { it.isNotEmpty() }
+        if (isArchived && termLabel == null) throw invalidArgument("A term label is required to archive a group")
+        group.isArchived = isArchived
+        group.archivedAt = if (isArchived) clock.instant() else null
+        group.archiveTermLabel = if (isArchived) termLabel else null
+        group.archiveReason = if (isArchived) reasonRaw?.trim()?.takeIf { it.isNotEmpty() } else null
+        groupRepository.save(group)
+        auditLogService.recordPlatform(
+            actor,
+            (if (isArchived) "Archived group \"" else "Unarchived group \"") + group.name + "\"" +
+                (if (isArchived && termLabel != null) " for " + termLabel else ""),
+            target = group.id.toString(),
+        )
+        return groupPayload(group, actor)
+    }
+
+    private fun requirePlatformAdmin(current: CurrentUser): UserEntity {
+        val actor = user(current.userId)
+        if (actor.role != Role.ADMIN) throw ApiException(ApiErrorCode.FORBIDDEN, "Platform admin only")
+        return actor
     }
 
     // ------------------------------------------------------ attachments
@@ -604,6 +692,18 @@ class ClassChatService(
         recipients += group.teacherId
         memberRepository.findAllByGroupIdOrderByMemberNameAsc(group.id).forEach { recipients += it.memberId }
         when (group.scope) {
+            SCOPE_BRAINBOX -> {
+                userRepository.findAllByRoleAndIsActiveTrue(Role.TEACHER).forEach { recipients += it.id }
+            }
+            SCOPE_SCHOOL -> {
+                group.schoolId?.let { schoolId ->
+                    val schoolUsers = userRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
+                    when (group.audience) {
+                        AUDIENCE_TEACHERS -> schoolUsers.filter { it.role == Role.TEACHER }.forEach { recipients += it.id }
+                        AUDIENCE_ALL -> schoolUsers.forEach { recipients += it.id }
+                    }
+                }
+            }
             SCOPE_CLASS -> group.classId?.let { classId ->
                 membershipRepository.findAllByClassId(classId).forEach { recipients += it.studentId }
             }
@@ -697,20 +797,17 @@ class ClassChatService(
         } else {
             memberRepository.findByGroupIdAndMemberId(group.id, viewer.id)?.mutedUntil?.isAfter(clock.instant()) == true
         }
-        val member = viewer.id != group.teacherId && memberRepository.findByGroupIdAndMemberId(group.id, viewer.id) != null
+        val explicitMember = viewer.id != group.teacherId &&
+            memberRepository.findByGroupIdAndMemberId(group.id, viewer.id) != null
+        val implicit = implicitSystemMember(viewer, group)
+        val member = explicitMember || implicit
         val moderator = isModerator(viewer, group)
         val canJoin = viewer.id != group.teacherId && !member && !moderator &&
             !group.isFrozen && !group.isArchived && canJoinAudience(viewer, group)
         return ClassGroupPayload(
             id = group.id.toString(),
             name = group.name,
-            memberCount = if (group.isSystem) {
-                userRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(group.schoolId!!).count {
-                    if (group.audience == AUDIENCE_TEACHERS) it.role == Role.TEACHER else it.role != Role.TEACHER
-                }
-            } else {
-                memberRepository.countByGroupId(group.id).toInt()
-            },
+            memberCount = systemMemberCount(group) ?: memberRepository.countByGroupId(group.id).toInt(),
             teacherName = group.teacherName,
             classId = group.classId?.toString() ?: "",
             description = group.description,
@@ -722,6 +819,7 @@ class ClassChatService(
             scope = group.scope,
             gradeLevel = group.gradeLevel,
             audience = group.audience,
+            iconUrl = if (group.isSystem && group.scope == SCOPE_SCHOOL) schoolLogoUrl(group.schoolId) else null,
             teacherId = group.teacherId.toString(),
             isFrozen = group.isFrozen,
             frozenReason = group.frozenReason,
@@ -879,7 +977,7 @@ class ClassChatService(
             else -> group.teacherId == viewer.id ||
                 isModerator(viewer, group) ||
                 memberRepository.findByGroupIdAndMemberId(group.id, viewer.id) != null ||
-                (group.scope == SCOPE_SCHOOL && teacherCanSee(viewer, group))
+                ((group.scope == SCOPE_SCHOOL || group.scope == SCOPE_BRAINBOX) && teacherCanSee(viewer, group))
         }
         if (!allowed) throw ApiException(ApiErrorCode.FORBIDDEN, "Not a member of this group")
         return group
@@ -900,6 +998,7 @@ class ClassChatService(
         if (memberRepository.findByGroupIdAndMemberId(group.id, viewer.id) != null) return true
         if (viewer.role != Role.TEACHER) return false
         if (group.isArchived) return false
+        if (group.scope == SCOPE_BRAINBOX) return true
         if (group.schoolId == null || viewer.schoolId != group.schoolId) return false
         if (group.scope == SCOPE_SCHOOL) {
             return group.audience == AUDIENCE_TEACHERS || group.audience == AUDIENCE_ALL
@@ -910,7 +1009,8 @@ class ClassChatService(
     /** Whether the caller may join right now (used by the payload's canJoin flag). */
     private fun canJoinAudience(viewer: UserEntity, group: ClassGroupEntity): Boolean = when (viewer.role) {
         Role.ADMIN -> true
-        Role.TEACHER -> isModerator(viewer, group) ||
+        Role.TEACHER -> group.scope == SCOPE_BRAINBOX ||
+            isModerator(viewer, group) ||
             (group.schoolId != null && viewer.schoolId == group.schoolId && staffAudienceAllows(viewer, group.audience))
         Role.STUDENT -> studentCanSee(viewer, group)
         else -> false
@@ -955,10 +1055,13 @@ class ClassChatService(
     }
 
     /**
-     * Brainbox keeps two school-wide groups per school: a community for learners
-     * and guardians, and a staff room for every teacher. They are created lazily
-     * the first time someone lists groups (school registration may have no staff
+     * Brainbox keeps two school-wide groups per school: a community for learners,
+     * guardians and teachers, and a school group for every teacher. They are created
+     * lazily the first time someone lists groups (school registration may have no staff
      * yet), and access is by school membership so transfers need no cleanup.
+     *
+     * The staff group is named exactly after the school. Older rows were named
+     * "<School> Staff Community" and are renamed on the next listing.
      */
     private fun ensureSchoolGroups(schoolId: UUID) {
         val school = schoolRepository.findById(schoolId).orElse(null) ?: return
@@ -967,22 +1070,124 @@ class ClassChatService(
             ?: staff.firstOrNull { it.role == Role.TEACHER }
             ?: return
         val specs = listOf(
-            Triple(AUDIENCE_ALL, school.name + " Community", "This is " + school.name + " community for all parents, guardians and learners. Please follow the school code of conduct."),
-            Triple(AUDIENCE_TEACHERS, school.name + " Staff Community", "This is " + school.name + " staff community for all teachers. Please follow the school code of conduct."),
+            Triple(AUDIENCE_ALL, school.name + " Community", communityDescription(school.name)),
+            Triple(AUDIENCE_TEACHERS, school.name, staffDescription(school.name)),
         )
         for ((audience, name, note) in specs) {
-            if (groupRepository.findFirstBySchoolIdAndScopeAndAudience(schoolId, SCOPE_SCHOOL, audience) != null) continue
-            groupRepository.save(ClassGroupEntity().apply {
+            val existing = groupRepository.findFirstBySchoolIdAndScopeAndAudience(schoolId, SCOPE_SCHOOL, audience)
+            val group = existing ?: ClassGroupEntity().apply {
                 this.scope = SCOPE_SCHOOL
                 this.audience = audience
                 this.schoolId = schoolId
                 this.teacherId = owner.id
                 teacherName = owner.name
-                this.name = name
-                description = note
                 isSystem = true
-            })
+            }
+            group.name = name
+            group.description = note
+            group.isSystem = true
+            val saved = groupRepository.save(group)
+            seedDescriptionMessage(saved, owner, isSystem = true)
         }
+    }
+
+    /** The one cross-school teachers community Brainbox maintains for every teacher. */
+    private fun ensureBrainboxGroup(): ClassGroupEntity? {
+        val existing = groupRepository.findFirstByScopeAndAudienceAndIsSystemTrue(SCOPE_BRAINBOX, AUDIENCE_TEACHERS)
+        if (existing != null) {
+            seedDescriptionMessage(existing, null, isSystem = true)
+            return existing
+        }
+        val owner = userRepository.findById(PlatformSender.USER_ID).orElse(null) ?: return null
+        val saved = groupRepository.save(ClassGroupEntity().apply {
+            this.scope = SCOPE_BRAINBOX
+            this.audience = AUDIENCE_TEACHERS
+            this.schoolId = null
+            this.teacherId = PlatformSender.USER_ID
+            teacherName = PlatformSender.NAME
+            this.name = GLOBAL_TEACHERS_GROUP_NAME
+            description = globalTeachersDescription()
+            isSystem = true
+        })
+        seedDescriptionMessage(saved, owner, isSystem = true)
+        return saved
+    }
+
+    private fun seedDescriptionMessage(group: ClassGroupEntity, actor: UserEntity?, isSystem: Boolean) {
+        if (messageRepository.findFirstByGroupIdOrderByCreatedAtDesc(group.id) != null) return
+        val text = group.description?.trim().takeUnless { it.isNullOrEmpty() } ?: generatedDescription(group)
+        group.description = text
+        groupRepository.save(group)
+        val senderId = if (isSystem) PlatformSender.USER_ID else actor?.id ?: group.teacherId
+        val displayName = if (isSystem) PlatformSender.NAME else actor?.name ?: group.teacherName
+        messageRepository.save(ClassGroupMessageEntity().apply {
+            this.groupId = group.id
+            this.senderId = senderId
+            this.senderName = displayName
+            senderRole = if (isSystem) "SYSTEM" else "TEACHER"
+            this.text = text
+            attachments = "[]"
+        })
+    }
+
+    private fun generatedDescription(group: ClassGroupEntity): String = when (group.scope) {
+        SCOPE_CLASS -> group.name + " is a class group. This is the group description."
+        SCOPE_GRADE -> group.name + " is a grade group for " + (group.gradeLevel ?: "this grade") + "."
+        else -> group.name
+    }
+
+    private fun communityDescription(schoolName: String): String =
+        "This is " + schoolName + " community for all parents, guardians, learners and teachers. Please follow the school code of conduct."
+
+    private fun staffDescription(schoolName: String): String =
+        "This is the " + schoolName + " staff group for every teacher, including the ICT admin and head of institution. Please follow the school code of conduct."
+
+    private fun globalTeachersDescription(): String =
+        "The Brainbox Teachers Community connects teachers across every Brainbox school. Share practice, ask questions and contribute freely. Please keep it professional and follow the community code of conduct."
+
+    /** Implicit membership for Brainbox-maintained groups; no membership row is needed. */
+    private fun implicitSystemMember(viewer: UserEntity, group: ClassGroupEntity): Boolean {
+        if (!group.isSystem) return false
+        return when (group.scope) {
+            SCOPE_BRAINBOX -> viewer.role == Role.TEACHER
+            SCOPE_SCHOOL -> {
+                if (group.schoolId == null || viewer.schoolId != group.schoolId) return false
+                when (group.audience) {
+                    AUDIENCE_TEACHERS -> viewer.role == Role.TEACHER
+                    AUDIENCE_ALL -> viewer.role == Role.TEACHER || viewer.role == Role.STUDENT || viewer.role == Role.PARENT
+                    else -> false
+                }
+            }
+            else -> false
+        }
+    }
+
+    private fun systemMemberCount(group: ClassGroupEntity): Int? {
+        if (!group.isSystem) return null
+        return when (group.scope) {
+            SCOPE_BRAINBOX -> userRepository.findAllByRoleAndIsActiveTrue(Role.TEACHER).size
+            SCOPE_SCHOOL -> {
+                val schoolId = group.schoolId ?: return 0
+                val users = userRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
+                when (group.audience) {
+                    AUDIENCE_TEACHERS -> users.count { it.role == Role.TEACHER }
+                    AUDIENCE_ALL -> users.size
+                    else -> users.size
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun schoolLogoUrl(schoolId: UUID?): String? {
+        val school = schoolId?.let { schoolRepository.findById(it).orElse(null) } ?: return null
+        val logos = school.logoUrls?.let { raw ->
+            runCatching {
+                val node = mapper.readTree(raw)
+                if (node.isArray) (0 until node.size()).mapNotNull { node.get(it).asString().takeIf { s -> s.isNotBlank() } } else emptyList()
+            }.getOrElse { emptyList() }
+        }.orEmpty()
+        return logos.firstOrNull() ?: school.logoUrl?.takeIf { it.isNotBlank() }
     }
 
     private fun groupById(groupIdRaw: String): ClassGroupEntity =
@@ -1126,6 +1331,8 @@ class ClassChatService(
         const val SCOPE_CLASS = "CLASS"
         const val SCOPE_GRADE = "GRADE"
         const val SCOPE_SCHOOL = "SCHOOL"
+        const val SCOPE_BRAINBOX = "BRAINBOX"
+        const val GLOBAL_TEACHERS_GROUP_NAME = "Brainbox Teachers Community"
         const val AUDIENCE_STUDENTS = "STUDENTS"
         const val AUDIENCE_TEACHERS = "TEACHERS"
         const val AUDIENCE_CLASS_TEACHERS = "CLASS_TEACHERS"

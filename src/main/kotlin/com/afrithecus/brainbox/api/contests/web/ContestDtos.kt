@@ -1,6 +1,7 @@
 package com.afrithecus.brainbox.api.contests.web
 
 import com.afrithecus.brainbox.api.exams.web.QuestionPayload
+import com.afrithecus.brainbox.api.exams.web.QuestionResultPayload
 import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
 import jakarta.validation.constraints.NotBlank
@@ -88,11 +89,16 @@ data class ContestParticipantPayload(
     val userId: String,
     val name: String,
     val grade: String? = null,
+    val className: String? = null,
+    val schoolId: String? = null,
+    val schoolName: String? = null,
     val registeredAt: Long,
     val submittedAt: Long? = null,
     val score: Int? = null,
     val percentage: Int? = null,
     val integrityFlags: List<String> = emptyList(),
+    val answers: tools.jackson.databind.JsonNode? = null,
+    val questionResults: List<QuestionResultPayload> = emptyList(),
 )
 
 data class RegistrationResponse(

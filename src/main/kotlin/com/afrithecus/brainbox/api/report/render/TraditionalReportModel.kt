@@ -25,9 +25,11 @@ import kotlin.math.roundToLong
  *    absent without making a learner incomplete;
  *  - incomplete learners (missing required subject or a zero required subject total) kept out of
  *    positions, totals and means, ordered class then name;
- *  - TOTAL/SUM = StudentGradeRowDto.totalPercentage (the sheet's G.TOTAL = sum of subject percentages),
- *    MEAN = SUM / subjects offered (required subjects always count; an offered optional subject
- *    counts, an absent optional does not), level = the band resolved from MEAN (D17/D18).
+ *  - TOTAL/SUM = one percentage per configured subject: a single subject contributes its own
+ *    percentage, a combined subject contributes its combined percentage once (never its component
+ *    percentages again). MEAN = SUM / subjects offered (required subjects always count; an offered
+ *    optional subject counts, an absent optional does not), level = the band resolved from MEAN
+ *    (D17/D18).
  *
  * Incomplete learners are placed in the separate table below; their SUM is printed but no MEAN is
  * calculated or printed.
@@ -338,13 +340,13 @@ object TraditionalReportModel {
         val incomplete = ArrayList<TraditionalListRow>()
         rows.forEach { dto ->
             val cells = subjects.map { subjectCell(it, dto, bands) }
-            // Combined subjects are calculated as their individual components.
-            // Sum those component percentages only; the aggregate combined % cell
-            // is a display value and must not be counted a second time.
+            // One percentage per configured subject: single subjects use their own
+            // percentage, combined subjects use the combined percentage cell. The
+            // component cells are marks behind that combined percentage and must not
+            // be added again, or a combined subject counts twice.
             val countedColumns = subjects.indices.filter { index ->
                 val column = subjects[index]
-                column.kind != TraditionalColumnKind.COMBINED &&
-                    column.kind != TraditionalColumnKind.COMPONENT_LEVEL &&
+                (column.kind == TraditionalColumnKind.SINGLE || column.kind == TraditionalColumnKind.COMBINED) &&
                     (!column.optional || dto.subjectResult(column.parentName ?: column.name)
                         ?.rawScore?.let { it > 0 } == true)
             }
@@ -383,14 +385,22 @@ object TraditionalReportModel {
         // average the raw scores for the column, then divide by that column's dynamic
         // maximum. Averaging pre-computed percentages is wrong when maxima differ.
         val subjectMeans = subjects.indices.map { index ->
-            val values = ranked.mapNotNull { row ->
-                row.cells.getOrNull(index)
-                    ?.takeIf { it.present }
-                    ?.rawScore
-                    ?.toDouble()
+            val column = subjects[index]
+            if (column.kind == TraditionalColumnKind.COMBINED) {
+                val percentages = ranked.mapNotNull { row ->
+                    row.cells.getOrNull(index)?.takeIf { it.present }?.percentage
+                }
+                if (percentages.isEmpty()) 0.0 else percentages.average()
+            } else {
+                val values = ranked.mapNotNull { row ->
+                    row.cells.getOrNull(index)
+                        ?.takeIf { it.present }
+                        ?.rawScore
+                        ?.toDouble()
+                }
+                val max = column.maxScore
+                if (values.isEmpty() || max <= 0) 0.0 else values.average() / max * 100.0
             }
-            val max = subjects[index].maxScore
-            if (values.isEmpty() || max <= 0) 0.0 else values.average() / max * 100.0
         }
         val learnerTotalSum = ranked.sumOf { it.total }
         val subjectRawTotals = subjects.indices.map { index ->
@@ -403,6 +413,9 @@ object TraditionalReportModel {
             val values = ranked.mapNotNull { row -> row.cells.getOrNull(index)?.takeIf { it.present }?.rawScore?.toDouble() }
             if (values.isEmpty()) 0.0 else values.average()
         }
+        // The MEAN column is the class mean of each learner's percentage mean. The
+        // SUM column's footer mean is learnerTotalSum / rankedCount and reconciles
+        // with the sum of the subject means.
         val overallMean = if (ranked.isEmpty()) 0.0 else ranked.sumOf { it.mean } / ranked.size
         val classMean = if (classTag == null) null else overallMean
         val classTeacher = classTag?.let { tag ->
@@ -900,8 +913,9 @@ internal object TraditionalListPainter {
                 // Footer MEAN is always =AVERAGE(raw range)/max*100.
                 canvas.textC(ReportTheme.oneDecimal(model.subjectMeans.getOrElse(index) { 0.0 }), pctX, meanBase, theme.sansBold, valueFont, ReportTheme.NAVY)
             } else if (subject.kind == TraditionalColumnKind.COMPONENT) {
+                // Components are score sub-columns. Their subject mean is printed once under
+                // the combined % column, so the footer means sum to the SUM-column mean.
                 canvas.textC(whole(model.subjectRawTotals.getOrElse(index) { 0.0 }), center, totalBase, theme.sansBold, valueFont, ReportTheme.INK)
-                canvas.textC(ReportTheme.oneDecimal(model.subjectMeans.getOrElse(index) { 0.0 }), center, meanBase, theme.sansBold, valueFont, ReportTheme.NAVY)
             } else if (subject.kind == TraditionalColumnKind.COMBINED) {
                 val pctX = px + itemW * 0.25f
                 canvas.textC(whole(model.subjectPercentageTotals.getOrElse(index) { 0.0 }), pctX, totalBase, theme.sansBold, valueFont, ReportTheme.INK)
@@ -930,7 +944,7 @@ internal object TraditionalListPainter {
         )
         canvas.text(
             "TOTAL = \u03a3 score / % per column   \u00b7   MEAN = AVERAGE(raw score) \u00f7 subject max \u00d7 100" +
-                "   \u00b7   SUM = \u03a3 subject % (unweighted)   \u00b7   MEAN % = SUM \u00f7 subjects offered" +
+                "   \u00b7   SUM = \u03a3 one % per subject (combined once)   \u00b7   MEAN % = SUM \u00f7 subjects offered" +
                 "   \u00b7   incomplete marks excluded",
             x + 8f,
             canvas.top(overallTop + 16f),

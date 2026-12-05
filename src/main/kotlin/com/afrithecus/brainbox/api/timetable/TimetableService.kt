@@ -1,5 +1,6 @@
 package com.afrithecus.brainbox.api.timetable
 
+import com.afrithecus.brainbox.api.classes.TeacherAccessPolicy
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.common.error.ApiException
@@ -29,6 +30,7 @@ class TimetableService(
     private val entryRepository: TimetableEntryRepository,
     private val bookingRepository: RoomBookingRepository,
     private val classRepository: TeacherClassRepository,
+    private val accessPolicy: TeacherAccessPolicy,
 ) {
 
     @Transactional(readOnly = true)
@@ -223,8 +225,27 @@ class TimetableService(
     private fun applyEntry(entity: TimetableEntryEntity, request: TimetableEntryPayload, teacher: UserEntity) {
         entity.teacherId = teacher.id
         entity.schoolId = teacher.schoolId
-        entity.classId = request.classId.trim().takeIf { it.isNotEmpty() }
-        entity.className = request.className.trim()
+        val classIdRaw = request.classId.trim()
+        if (classIdRaw.isEmpty()) {
+            if (request.entryType in LEARNER_ENTRY_TYPES) {
+                throw invalidArgument("Choose a real class for this timetable entry so learners receive it")
+            }
+            entity.classId = null
+            entity.className = request.className.trim()
+        } else {
+            val clazz = runCatching { UUID.fromString(classIdRaw) }.getOrNull()
+                ?.let { classRepository.findById(it).orElse(null) }
+                ?: throw invalidArgument("classId is not a valid class")
+            if (clazz.schoolId != teacher.schoolId) {
+                throw ApiException(ApiErrorCode.FORBIDDEN, "That class is not in your school")
+            }
+            if (accessPolicy.classesForTeacher(teacher.id).none { it.id == clazz.id }) {
+                throw ApiException(ApiErrorCode.FORBIDDEN, "You do not teach that class")
+            }
+            // The class is the source of truth; never trust a client-supplied name.
+            entity.classId = clazz.id.toString()
+            entity.className = clazz.name
+        }
         entity.subject = request.subject.trim()
         entity.dayOfWeek = request.dayOfWeek.coerceIn(1, 7)
         entity.startTime = validateTime(request.startTime, "startTime")
@@ -334,5 +355,6 @@ class TimetableService(
         const val MONDAY = 1
         val TIME_PATTERN = Regex("^([01][0-9]|2[0-3]):[0-5][0-9]$")
         val PRACTICAL_TYPES = setOf("LAB_PERIOD", "FIELD_WORK", "COMMUNITY_WORKSHOP", "NONE")
+        val LEARNER_ENTRY_TYPES = setOf("LECTURE", "PRACTICAL", "CLUB", "COMMUNITY_SERVICE", "HOUSE", "PEER_CIRCLE")
     }
 }

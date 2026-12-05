@@ -17,6 +17,7 @@ import org.springframework.http.MediaType
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
@@ -117,6 +118,55 @@ class ContestAuthoringWebTests(
             get("/contests/upcoming").header("Authorization", auth(student))
         ).andExpect(status().isOk).andReturn().response.contentAsString
         return objectMapper.readValue(body, Array<ContestPayload>::class.java).toList()
+    }
+
+    @Test
+    fun paidContestsAreRefusedUntilPaymentExists() {
+        val school = newSchool("F4 Paid School")
+        val teacher = user(Role.TEACHER, school = school)
+        mockMvc.perform(
+            post("/teacher/contests").header("Authorization", auth(teacher))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(draft("Paid Cup", "Grade 7").copy(entryFee = 50)))
+        ).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun finalisedContestCannotBeCancelled() {
+        val school = newSchool("F4 Finalised School")
+        val teacher = user(Role.TEACHER, school = school)
+        val created = mockMvc.perform(
+            post("/teacher/contests").header("Authorization", auth(teacher))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(draft("Finalised Cup", "Grade 7")))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val id = objectMapper.readValue(created, ContestPayload::class.java).id
+        mockMvc.perform(post("/teacher/contests/" + id + "/publish").header("Authorization", auth(teacher)))
+            .andExpect(status().isOk)
+        mockMvc.perform(post("/teacher/contests/" + id + "/finalise").header("Authorization", auth(teacher)))
+            .andExpect(status().isOk)
+        mockMvc.perform(delete("/teacher/contests/" + id).header("Authorization", auth(teacher)))
+            .andExpect(status().isConflict)
+    }
+
+    @Test
+    fun teacherCannotPublishAfterTheStartTime() {
+        val school = newSchool("F4 Late School")
+        val teacher = user(Role.TEACHER, school = school)
+        val now = System.currentTimeMillis()
+        val late = draft("Late Cup", "Grade 7").copy(
+            startTime = now - 60_000,
+            endTime = now + 3_600_000,
+        )
+        val created = mockMvc.perform(
+            post("/teacher/contests").header("Authorization", auth(teacher))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(late))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val id = objectMapper.readValue(created, ContestPayload::class.java).id
+        mockMvc.perform(
+            post("/teacher/contests/" + id + "/publish").header("Authorization", auth(teacher))
+        ).andExpect(status().isConflict)
     }
 
     @Test

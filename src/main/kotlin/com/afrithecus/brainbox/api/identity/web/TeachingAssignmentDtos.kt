@@ -8,6 +8,7 @@ data class TeachingAssignmentPayload(
     val className: String,
     val gradeLevel: String,
     val subjectCodes: List<String>,
+    val subjectNames: List<String> = emptyList(),
     val source: String,
     val assignedByName: String? = null,
 )
@@ -46,4 +47,7 @@ data class OwnedClassPayload(
     val className: String,
     val gradeLevel: String,
     val studentCount: Long = 0,
+    /** Subjects the owner actually teaches in this class; ownership alone is not all subjects. */
+    val subjectCodes: List<String> = emptyList(),
+    val subjectNames: List<String> = emptyList(),
 )

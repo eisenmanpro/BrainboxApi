@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.PutMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
+import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 
 /**
@@ -75,7 +76,8 @@ class TeacherContestController(private val authoring: ContestAuthoringService) {
     fun participants(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable id: String,
-    ): List<ContestParticipantPayload> = authoring.participantsTeacher(id, currentUser.userId)
+        @RequestParam(required = false) schoolId: String?,
+    ): List<ContestParticipantPayload> = authoring.participantsTeacher(id, currentUser.userId, schoolId)
 
     @PostMapping("/{id}/results/publish")
     fun publishResults(

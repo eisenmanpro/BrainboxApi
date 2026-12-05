@@ -80,7 +80,7 @@ class TeacherAssignmentTests(
     }
 
     @Test
-    fun `teacher can add a class themselves but not their owned class`() {
+    fun `teacher records the subjects they teach in a class they own`() {
         service.selfCreate(
             CurrentUser(teacher.id, teacher.role, teacher.subRole),
             CreateTeachingAssignmentRequest(classId = coral.id.toString(), subjectCodes = listOf("sci")),
@@ -91,12 +91,12 @@ class TeacherAssignmentTests(
             actor(), schoolId.toString(), teacher.id.toString(),
             ChangeTeacherRoleRequest(role = "CTEACHER", ownedClassId = blue.id.toString()),
         )
-        expect(ApiErrorCode.CONFLICT) {
-            service.selfCreate(
-                CurrentUser(teacher.id, teacher.role, teacher.subRole),
-                CreateTeachingAssignmentRequest(classId = blue.id.toString(), subjectCodes = listOf("eng")),
-            )
-        }
+        val afterOwnership = service.selfCreate(
+            CurrentUser(teacher.id, teacher.role, teacher.subRole),
+            CreateTeachingAssignmentRequest(classId = blue.id.toString(), subjectCodes = listOf("eng")),
+        )
+        check(afterOwnership.ownedClass?.subjectCodes == listOf("eng"))
+        check(afterOwnership.teachingAssignments.none { it.classId == blue.id.toString() })
     }
 
     @Test

@@ -142,7 +142,8 @@ class ClassChatWebTests(
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             Array<ClassGroupPayload>::class.java,
         )
-        check(list.single().id == group.id)
+        check(list.any { it.id == group.id })
+        check(list.any { it.scope == "BRAINBOX" })
 
         val members = objectMapper.writeValueAsString(listOf(f.studentA.id.toString(), f.studentB.id.toString()))
         val updated = objectMapper.readValue(
@@ -163,7 +164,7 @@ class ClassChatWebTests(
             mockMvc.perform(get("/teacher/class-groups?teacherId=${f.teacher.id}").header("Authorization", auth(f.token)))
                 .andReturn().response.contentAsString,
             Array<ClassGroupPayload>::class.java,
-        ).isEmpty())
+        ).none { it.id == group.id })
     }
 
     @Test
@@ -214,7 +215,8 @@ class ClassChatWebTests(
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             Array<ClassGroupMessagePayload>::class.java,
         )
-        check(messages.size == 3)
+        check(messages.size == 4)
+        check(messages.any { it.senderRole == "TEACHER" && it.text == group.description })
 
         mockMvc.perform(post("/teacher/class-groups/${group.id}/messages/${first.id}/pin").header("Authorization", auth(f.token)))
             .andExpect(status().isNoContent)

@@ -374,6 +374,43 @@ class TraditionalExamWebTests(
     }
 
     @Test
+    fun `grade analysis counts a combined subject as one percentage, never its components`() {
+        val coordinator = user(Role.TEACHER, "Combined Analyst", "0700000202", grade = "Grade 5", subRole = SubRole.GRADE_COORDINATOR)
+        val student = user(Role.STUDENT, "Combined Learner", "0700000203", grade = "Grade 5", admission = "ADM-102")
+        val token = token(coordinator)
+        val exam = createExam(
+            token, "Grade 5",
+            listOf(
+                SubjectConfigDto(
+                    "SCI", "Science & Technology", 100, TraditionalSubjectType.COMBINED,
+                    components = listOf(
+                        SubjectComponentDto("S/TEC", "S/TEC", 50),
+                        SubjectComponentDto("AGR/NUT", "AGR/NUT", 50),
+                    ),
+                ),
+            ),
+        )
+        saveMarks(
+            token, exam.examId,
+            listOf(MarkEntryDto(student.id.toString(), "SCI", 90, mapOf("S/TEC" to 40, "AGR/NUT" to 50))),
+        )
+
+        val analysis = objectMapper.readValue(
+            mockMvc.perform(get("/traditional/exams/" + exam.examId + "/grade-analysis").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TraditionalGradeAnalysisDto::class.java,
+        )
+
+        check(analysis.subjects == listOf("Science & Technology"))
+        val row = analysis.classes.single()
+        check(row.subjectAverages.keys.toList() == listOf("Science & Technology"))
+        check(row.subjectAverages["Science & Technology"] == 90.0)
+        check(row.totalAverage == 90.0)
+        check(row.meanAverage == 90.0)
+        check(analysis.subjectTeacherContributions.map { it.subjectName } == listOf("Science & Technology"))
+    }
+
+    @Test
     fun `grade config round-trips, generation is idempotent and self-approval unlocks the exam`() {
         val coordinator = user(Role.TEACHER, "Coordinator Three", "0700000300", grade = "Grade 6", subRole = SubRole.GRADE_COORDINATOR)
         val student = user(Role.STUDENT, "Dave Kamau", "0700000302", grade = "Grade 6")

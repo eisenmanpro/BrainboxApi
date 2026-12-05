@@ -75,6 +75,7 @@ import com.afrithecus.brainbox.api.traditional.web.SubmissionSummaryDto
 import com.afrithecus.brainbox.api.traditional.web.TopPerformerDto
 import com.afrithecus.brainbox.api.traditional.web.StrugglingStudentDto
 import com.afrithecus.brainbox.api.traditional.web.TraditionalExamAnalyticsDto
+import com.afrithecus.brainbox.api.traditional.web.TraditionalStrandMasteryDto
 import com.afrithecus.brainbox.api.traditional.web.TraditionalCoordinatorSummaryDto
 import com.afrithecus.brainbox.api.traditional.web.TraditionalExamDto
 import com.afrithecus.brainbox.api.traditional.web.TraditionalGradeAnalysisDto
@@ -1311,6 +1312,34 @@ class TraditionalExamService(
             StrugglingStudentDto(rank.studentId.toString(), names[rank.studentId] ?: "Unknown Student", rank.totalScore, rank.percentage, weak)
         }
         val subjectAverages = marks.groupBy { it.subjectId }.mapValues { (_, rows) -> rows.mapNotNull { it.percentage }.average() }
+        val strandScores = linkedMapOf<String, MutableList<Double>>()
+        val strandStudents = linkedMapOf<String, MutableSet<UUID>>()
+        val strandSubjects = linkedMapOf<String, MutableSet<String>>()
+        val unmappedSubjects = linkedSetOf<String>()
+        marks.forEach { mark ->
+            val subject = subjects[mark.subjectId] ?: return@forEach
+            val strands = parseStringArray(subject.cbcStrands).ifEmpty {
+                parseComponents(subject.components).flatMap { it.cbcStrands }.distinct()
+            }
+            if (strands.isEmpty()) {
+                unmappedSubjects += subject.name
+                return@forEach
+            }
+            val pct = mark.percentage ?: percentage(mark.rawScore, subject.maxScore)
+            strands.forEach { strand ->
+                strandScores.getOrPut(strand) { mutableListOf() } += pct
+                strandSubjects.getOrPut(strand) { linkedSetOf() } += subject.name
+                if (pct < 50.0) strandStudents.getOrPut(strand) { linkedSetOf() } += mark.studentId
+            }
+        }
+        val weakStrands = strandScores.map { (strand, values) ->
+            TraditionalStrandMasteryDto(
+                strand = strand,
+                mastery = round2(values.average()),
+                affectedStudents = strandStudents[strand]?.size ?: 0,
+                subjectNames = strandSubjects[strand]?.toList()?.sorted().orEmpty(),
+            )
+        }.sortedWith(compareBy<TraditionalStrandMasteryDto> { it.mastery }.thenBy { it.strand })
         val gradeDistribution = marks.mapNotNull { it.gradeBand }.groupingBy { it }.eachCount()
         val classComparison = classComparison(exam, byStudent.keys, studentPercentages)
         val tally = confirmationTally(exam)
@@ -1333,6 +1362,8 @@ class TraditionalExamService(
             totalTeachers = tally.total,
             omittedStudents = view.omittedStudents,
             excludedSubjects = view.excludedSubjects,
+            weakStrands = weakStrands,
+            unmappedSubjects = unmappedSubjects.toList().sorted(),
         )
     }
 
@@ -1386,27 +1417,11 @@ class TraditionalExamService(
             requiredSubjects.all { subject -> subjectIsComplete(row, subject) }
         }
         if (complete.isEmpty()) throw notFound("No complete marks recorded for this exam")
-        // Report columns: combined subjects expose each component and the combined subject,
-        // so grade analysis is detailed at both levels.
-        val analysisSubjectNames = subjects.flatMap { subject ->
-            // The analysis sheet represents a combined subject as its individual
-            // components; each component mean is calculated against its own maximum.
-            // Do not add the aggregate combined column as a separate subject.
-            if (subject.subjectType == TraditionalSubjectType.COMBINED) {
-                subjectComponentDtos(subject).map { it.name }
-            } else {
-                listOf(subject.name)
-            }
-        }
-        val subjectMaxById = subjects.associate { it.subjectId to it.maxScore }
-        val subjectMaxByName = LinkedHashMap<String, Int>()
-        subjects.forEach { subject ->
-            if (subject.subjectType == TraditionalSubjectType.COMBINED) {
-                subjectComponentDtos(subject).forEach { component -> subjectMaxByName[component.name] = component.maxScore }
-            } else {
-                subjectMaxByName[subject.name] = subject.maxScore
-            }
-        }
+        // Grade analysis uses one column per configured subject, matching the class
+        // table and PDF. A combined subject contributes its combined % once, never
+        // its component percentages again.
+        val analysisSubjectNames = subjects.map { it.name }
+        val subjectMaxByName = subjects.associate { it.name to it.maxScore }
         val marksByStudent = markRepository.findAllByExamId(exam.id).groupBy { it.studentId }
         val percentagesByStudent = complete.associate { row ->
             val studentId = UUID.fromString(row.studentId)
@@ -1423,40 +1438,20 @@ class TraditionalExamService(
             }
             studentId to values
         }
-        val reportPercentagesByStudent = complete.associate { row ->
-            val studentId = UUID.fromString(row.studentId)
-            val marks = marksByStudent[studentId].orEmpty()
-            val values = LinkedHashMap<String, Double>()
-            marks.forEach { mark ->
-                val subject = subjects.firstOrNull { it.subjectId == mark.subjectId } ?: return@forEach
-                val result = subjectResult(subject, mark, grading)
-                values[subject.name] = result.percentage
-                if (subject.subjectType == TraditionalSubjectType.COMBINED) {
-                    result.components.orEmpty().forEach { component ->
-                        values[component.name] = component.percentage
-                    }
-                }
-            }
-            studentId to values
-        }
         // Raw scores are kept alongside percentages because the school's footer formula
         // is AVERAGE(raw scores) / subject max * 100, not the mean of cached percentages.
-        // A combined subject contributes each component separately, against its own max.
+        // A combined subject contributes its aggregate raw score once, against its max.
         val rawValuesByStudent = complete.associate { row ->
             val studentId = UUID.fromString(row.studentId)
             val values = LinkedHashMap<String, Double>()
             marksByStudent[studentId].orEmpty().forEach { mark ->
                 val subject = subjects.firstOrNull { it.subjectId == mark.subjectId } ?: return@forEach
                 val result = subjectResult(subject, mark, grading)
-                if (subject.subjectType == TraditionalSubjectType.COMBINED) {
-                    result.components.orEmpty().forEach { component -> values[component.name] = component.rawScore.toDouble() }
-                } else {
-                    values[subject.name] = result.rawScore.toDouble()
-                }
+                values[subject.name] = result.rawScore.toDouble()
             }
             studentId to values
         }
-        // Page-1 subject means in exam subject order (§2.5D), expanded to component columns.
+        // Page-1 subject means in exam subject order (§2.5D), one per configured subject.
         val gradeSubjectMeans = LinkedHashMap<String, Double>()
         analysisSubjectNames.forEach { name ->
             val values = rawValuesByStudent.values.mapNotNull { it[name] }
@@ -1995,6 +1990,7 @@ class TraditionalExamService(
                 subjectType = dto.type
                 isOptional = dto.isOptional
                 components = dto.components?.let { mapper.writeValueAsString(it) }
+                cbcStrands = dto.cbcStrands.takeIf { it.isNotEmpty() }?.let { mapper.writeValueAsString(it) }
                 orderIndex = index
             })
         }
@@ -2591,30 +2587,25 @@ class TraditionalExamService(
                 percentages = percentagesByStudent[UUID.fromString(row.studentId)].orEmpty(),
             )
         }
-        // One contribution panel per displayed analysis subject. Combined subjects are
-        // split into their components so the panel means match the component columns on
-        // page 1 and the class-table footer, not the aggregate combined percentage.
-        val panels = gradeSubjectMeans.keys.mapNotNull { name ->
-            val configured = subjects.firstOrNull { subject ->
-                if (subject.subjectType == TraditionalSubjectType.COMBINED) {
-                    subjectComponentDtos(subject).any { it.name == name }
-                } else {
-                    subject.name == name
-                }
-            } ?: return@mapNotNull null
-            val component = if (configured.subjectType == TraditionalSubjectType.COMBINED) {
-                subjectComponentDtos(configured).firstOrNull { it.name == name }
-            } else null
-            TraditionalSubjectTeacherAttribution.SubjectPanel(
-                subjectId = component?.name ?: configured.subjectId,
-                subjectName = name,
-                matchKeys = if (component != null) {
-                    TraditionalSubjectTeacherAttribution.subjectMatchKeys(name, listOf(configured.name))
-                } else {
-                    TraditionalSubjectTeacherAttribution.subjectMatchKeys(configured.name)
-                },
-                gradeMean = gradeSubjectMeans[name] ?: 0.0,
-            )
+        // One contribution panel per configured subject. Combined subjects use their
+        // combined percentage, matching the class-table footer and PDF. Teacher
+        // assignments may still name a component, so those remain match keys.
+        val panels = subjects.mapNotNull { configured ->
+            configured.name.takeIf { it.isNotBlank() }?.let { name ->
+                TraditionalSubjectTeacherAttribution.SubjectPanel(
+                    subjectId = configured.subjectId,
+                    subjectName = name,
+                    matchKeys = TraditionalSubjectTeacherAttribution.subjectMatchKeys(
+                        name,
+                        if (configured.subjectType == TraditionalSubjectType.COMBINED) {
+                            subjectComponentDtos(configured).map { it.name }
+                        } else {
+                            emptyList()
+                        },
+                    ),
+                    gradeMean = gradeSubjectMeans[name] ?: 0.0,
+                )
+            }
         }
         return TraditionalSubjectTeacherAttribution.build(panels, rows, assignments)
     }
@@ -2922,6 +2913,7 @@ class TraditionalExamService(
         type = entity.subjectType,
         components = subjectComponentDtos(entity),
         isOptional = entity.isOptional,
+        cbcStrands = parseStringArray(entity.cbcStrands),
     )
 
     private fun subjectConfigDto(entity: TraditionalSubjectConfigEntity): SubjectConfigDto = SubjectConfigDto(
@@ -2931,6 +2923,7 @@ class TraditionalExamService(
         type = entity.subjectType,
         components = parseComponents(entity.components),
         isOptional = entity.isOptional,
+        cbcStrands = parseStringArray(entity.cbcStrands),
     )
 
     private fun subjectComponentDtos(entity: TraditionalExamSubjectEntity): List<SubjectComponentDto> =
@@ -3000,6 +2993,7 @@ class TraditionalExamService(
                 subjectType = dto.type
                 isOptional = dto.isOptional
                 components = dto.components?.let { mapper.writeValueAsString(it) }
+                cbcStrands = dto.cbcStrands.takeIf { it.isNotEmpty() }?.let { mapper.writeValueAsString(it) }
                 orderIndex = index
             })
         }
@@ -3418,8 +3412,18 @@ class TraditionalExamService(
                 name = item.get("name")?.asString() ?: id,
                 maxScore = item.get("maxScore")?.intValue() ?: 0,
                 weight = item.get("weight")?.doubleValue() ?: 1.0,
+                cbcStrands = item.get("cbcStrands")?.let { node ->
+                    if (node.isArray) (0 until node.size()).mapNotNull { node.get(it)?.asString()?.takeIf { s -> s.isNotBlank() } } else emptyList()
+                }.orEmpty(),
             )
         }
+    }
+
+    private fun parseStringArray(json: String?): List<String> {
+        if (json.isNullOrBlank()) return emptyList()
+        val node = runCatching { mapper.readTree(json) }.getOrNull() ?: return emptyList()
+        if (!node.isArray) return emptyList()
+        return (0 until node.size()).mapNotNull { node.get(it)?.asString()?.takeIf { s -> s.isNotBlank() } }
     }
 
     private fun parseComponentScores(json: String?): Map<String, Int> {

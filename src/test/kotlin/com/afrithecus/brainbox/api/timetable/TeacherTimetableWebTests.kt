@@ -148,7 +148,7 @@ class TeacherTimetableWebTests(
         val updated = objectMapper.readValue(
             mockMvc.perform(put("/teacher/timetable/entries/entry_1").header("Authorization", auth(t))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(entry().copy(subject = "Algebra"))))
+                .content(objectMapper.writeValueAsString(entry().copy(classId = clazz.id.toString(), subject = "Algebra"))))
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             TimetableEntryPayload::class.java,
         )
@@ -551,13 +551,14 @@ class TeacherTimetableWebTests(
     @Test
     fun `timetable entries reject overlapping slots`() {
         val teacher = user(Role.TEACHER, "Clash Teacher", "0755020090")
+        val clashClass = teachClass(teacher, "Grade 4 Clash", "Mathematics")
         val t = token(teacher)
         fun save(id: String, start: String, end: String, day: Int = 1) =
             mockMvc.perform(post("/teacher/timetable/entries").header("Authorization", auth(t))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(
                     objectMapper.writeValueAsString(
-                        entry().copy(id = id, startTime = start, endTime = end, dayOfWeek = day)
+                        entry().copy(id = id, classId = clashClass.id.toString(), startTime = start, endTime = end, dayOfWeek = day)
                     )
                 ))
 
@@ -577,7 +578,7 @@ class TeacherTimetableWebTests(
         // Moving an existing entry onto another slot is rejected as well.
         mockMvc.perform(put("/teacher/timetable/entries/entry_1").header("Authorization", auth(t))
             .contentType(MediaType.APPLICATION_JSON)
-            .content(objectMapper.writeValueAsString(entry().copy(startTime = "09:30", endTime = "10:30"))))
+            .content(objectMapper.writeValueAsString(entry().copy(classId = clashClass.id.toString(), startTime = "09:30", endTime = "10:30"))))
             .andExpect(status().isConflict)
 
         // A different day at the same clock time is independent.

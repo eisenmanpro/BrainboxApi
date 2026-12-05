@@ -30,5 +30,6 @@ data class ContestResultPayload(
     val integrityScore: Int,
     val integrityFlags: List<String>,
     val answers: JsonNode? = null,
+    val resultsPublished: Boolean = false,
     val questionResults: List<QuestionResultPayload>,
 )

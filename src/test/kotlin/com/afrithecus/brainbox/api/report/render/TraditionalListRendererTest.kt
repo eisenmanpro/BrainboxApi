@@ -264,7 +264,7 @@ class TraditionalListRendererTest {
 
         assertTrue(model.ranked.isEmpty())
         assertEquals(1, model.incomplete.size)
-        assertEquals(80.0, model.incomplete.single().total, 0.01)
+        assertEquals(40.0, model.incomplete.single().total, 0.01)
     }
 
     @Test
@@ -358,6 +358,63 @@ class TraditionalListRendererTest {
         assertEquals(80.0, model.ranked.single().cells[4].percentage, 0.01)
         assertEquals(20.0, model.subjectRawTotals[0], 0.01)
         assertEquals(20.0, model.subjectRawMeans[0], 0.01)
+    }
+
+    @Test
+    fun sumAndMeanCountOnePercentagePerSubjectIncludingCombinedSubjects() {
+        val base = spec(2)
+        val combined = SubjectConfigDto(
+            subjectId = "combined-science",
+            name = "Science/Agriculture",
+            maxScore = 50,
+            type = com.afrithecus.brainbox.api.traditional.model.TraditionalSubjectType.COMBINED,
+            components = listOf(
+                com.afrithecus.brainbox.api.traditional.web.SubjectComponentDto("sci", "Scie/Tech", 25),
+                com.afrithecus.brainbox.api.traditional.web.SubjectComponentDto("agri", "AGR/NUT", 25),
+            ),
+        )
+        val row = StudentGradeRowDto(
+            rank = 1,
+            studentId = "mixed-learner",
+            studentName = "Mixed Learner",
+            classTag = "Grade 5 Lion",
+            subjects = listOf(
+                TraditionalSubjectResultDto("Mathematics", 50, 100, 50.0, "AE"),
+                TraditionalSubjectResultDto("English", 30, 40, 75.0, "ME"),
+                TraditionalSubjectResultDto(
+                    subjectName = combined.name,
+                    rawScore = 40,
+                    maxScore = 50,
+                    percentage = 80.0,
+                    grade = "EE",
+                    isCombined = true,
+                    components = listOf(
+                        com.afrithecus.brainbox.api.traditional.web.SubjectComponentResultDto("Scie/Tech", 20, 25, 80.0, "EE"),
+                        com.afrithecus.brainbox.api.traditional.web.SubjectComponentResultDto("AGR/NUT", 20, 25, 80.0, "EE"),
+                    ),
+                ),
+            ),
+            totalPercentage = 205.0,
+            totalScore = 120,
+            overallGrade = "ME",
+        )
+        val model = TraditionalReportModel.combined(
+            base.copy(exam = base.exam.copy(subjects = base.exam.subjects + combined), rows = listOf(row)),
+        )
+
+        val ranked = model.ranked.single()
+        assertEquals(205.0, ranked.total, 0.01)
+        assertEquals(205.0 / 3.0, ranked.mean, 0.01)
+        assertEquals(205.0, model.learnerTotalSum, 0.01)
+        assertEquals(205.0 / 3.0, model.overallMean, 0.01)
+
+        val subjectMeans = model.subjects.indices
+            .filter { model.subjects[it].kind == TraditionalColumnKind.SINGLE || model.subjects[it].kind == TraditionalColumnKind.COMBINED }
+            .map { model.subjectMeans[it] }
+        assertEquals(3, subjectMeans.size)
+        assertEquals(listOf(50.0, 75.0, 80.0), subjectMeans.map { (it * 100).roundToInt() / 100.0 })
+        assertEquals(model.learnerTotalSum / model.rankedCount, subjectMeans.sum(), 0.01)
+        assertEquals(ranked.mean, model.overallMean, 0.01)
     }
 
 

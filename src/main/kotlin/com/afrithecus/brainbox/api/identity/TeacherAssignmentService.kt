@@ -33,8 +33,9 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 
 /**
- * Subject-teaching assignments (plan §7). Ownership is untouched here: a teacher's owned class
- * already covers every subject, so trying to add it as a teaching class is a conflict.
+ * Subject-teaching assignments (plan §7). Owning a class does not mean teaching every subject:
+ * the owner records the subjects they actually teach in it, and those rows feed exam analytics
+ * exactly like any other teaching assignment.
  *
  * Admin calls are school-scoped. Teacher calls act on the current user only. Removing the last
  * class starts the 7-day no-class clock; adding one clears it and lifts a no-class freeze.
@@ -110,9 +111,11 @@ class TeacherAssignmentService(
                     className = it.name,
                     gradeLevel = it.gradeLevel,
                     studentCount = memberships.countByClassId(it.id),
+                    subjectCodes = rows.filter { row -> row.classId == it.id }.map { row -> row.subjectCode },
+                    subjectNames = rows.filter { row -> row.classId == it.id }.map { row -> subjectName(it, row.subjectCode) },
                 )
             },
-            teachingAssignments = group(rows),
+            teachingAssignments = group(rows.filter { owned == null || it.classId != owned.id }),
             availableClasses = available,
             classDeadlineAt = state?.classDeadlineAt?.toEpochMilli(),
             frozenForNoClass = state?.frozenForNoClass == true,
@@ -143,9 +146,6 @@ class TeacherAssignmentService(
 
     private fun replace(teacher: UserEntity, classId: UUID, subjectCodesRaw: List<String>, source: String, actor: UserEntity) {
         val clazz = classFor(teacher, classId)
-        if (ownedClass(teacher.id)?.id == clazz.id) {
-            throw conflict("You already own this class; the class teacher covers every subject.")
-        }
         val codes = validateSubjects(clazz, subjectCodesRaw)
         codes.forEach { code ->
             val existing = assignments.findByClassIdAndSubjectCode(clazz.id, code)
@@ -237,7 +237,17 @@ class TeacherAssignmentService(
 
     private fun validateSubjects(clazz: TeacherClassEntity, raw: List<String>): List<String> {
         val allowed = subjectCodesFor(clazz)
-        val codes = raw.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val nameToCode = allowed.associateWith { code -> subjectName(clazz, code) }
+            .plus(allowed.associateWith { code -> code })
+        val normalizedNames = nameToCode.entries.associate { (code, name) -> normaliseSubject(name) to code }
+            .plus(nameToCode.entries.associate { (code, name) -> normaliseSubject(code) to code })
+        // The shared dropdown catalogue still sends display names. Accept either a code
+        // or a name and store the canonical code so analytics keep matching.
+        val codes = raw.map { value ->
+            val trimmed = value.trim()
+            if (trimmed in allowed) trimmed
+            else normalizedNames[normaliseSubject(trimmed)] ?: trimmed
+        }.filter { it.isNotEmpty() }.distinct()
         if (codes.isEmpty()) throw invalidArgument("Choose at least one subject.")
         val invalid = codes.filter { it !in allowed }
         if (invalid.isNotEmpty()) {
@@ -245,6 +255,9 @@ class TeacherAssignmentService(
         }
         return codes
     }
+
+    private fun normaliseSubject(value: String): String =
+        value.lowercase().replace("&", "and").filter { it.isLetterOrDigit() }
 
     private fun subjectCodesFor(clazz: TeacherClassEntity): Set<String> {
         val schoolId = clazz.schoolId
@@ -281,6 +294,7 @@ class TeacherAssignmentService(
                     className = clazz.name,
                     gradeLevel = clazz.gradeLevel,
                     subjectCodes = list.map { it.subjectCode }.sorted(),
+                    subjectNames = list.map { it.subjectCode }.sorted().map { code -> subjectName(clazz, code) },
                     source = list.first().source,
                     assignedByName = list.firstNotNullOfOrNull { it.assignedBy?.let { id -> actors[id]?.name } },
                 )

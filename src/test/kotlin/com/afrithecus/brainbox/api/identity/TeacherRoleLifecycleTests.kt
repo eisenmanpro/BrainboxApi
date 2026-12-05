@@ -239,11 +239,20 @@ class TeacherRoleLifecycleTests(
         })
 
         check(accessPolicy.ownedClass(normal.id)?.id == blue.id)
-        check(accessPolicy.canAuthor(normal.id, blue.id, "anything")) { "an owner covers every subject" }
+        check(!accessPolicy.canAuthor(normal.id, blue.id, "anything")) { "ownership alone does not cover subjects" }
+        teaching.save(TeacherClassSubjectEntity().apply {
+            this.schoolId = this@TeacherRoleLifecycleTests.schoolId
+            teacherId = normal.id
+            classId = blue.id
+            subjectCode = "eng"
+            source = "TEACHER"
+        })
+        check(accessPolicy.canAuthor(normal.id, blue.id, "eng"))
+        check(!accessPolicy.canAuthor(normal.id, blue.id, "anything"))
         check(accessPolicy.canAuthor(normal.id, coral.id, "mat"))
         check(!accessPolicy.canAuthor(normal.id, coral.id, "eng"))
         check(accessPolicy.classesForTeacher(normal.id).map { it.id }.toSet() == setOf(blue.id, coral.id))
-        check(accessPolicy.subjectScope(normal.id, blue.id) == null)
+        check(accessPolicy.subjectScope(normal.id, blue.id) == setOf("eng"))
         check(accessPolicy.subjectScope(normal.id, coral.id) == setOf("mat"))
     }
 

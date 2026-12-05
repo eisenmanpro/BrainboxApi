@@ -128,6 +128,29 @@ data class SchoolAttendanceOverviewPayload(
     val overallAttendanceRate: Double,
     val chronicAbsenteeCount: Int,
     val classes: List<ClassAttendanceSummaryPayload> = emptyList(),
+    val from: Long = 0,
+    val to: Long = 0,
+)
+
+data class AttendanceStudentDayPayload(
+    val date: Long,
+    val status: String,
+    val notes: String? = null,
+    val recordedBy: String? = null,
+    val recordedByName: String? = null,
+)
+
+data class AttendanceStudentDetailPayload(
+    val studentId: String,
+    val studentName: String,
+    val classId: String,
+    val className: String,
+    val month: String,
+    val present: Int = 0,
+    val late: Int = 0,
+    val absent: Int = 0,
+    val excused: Int = 0,
+    val days: List<AttendanceStudentDayPayload> = emptyList(),
 )
 
 data class BackupResultPayload(

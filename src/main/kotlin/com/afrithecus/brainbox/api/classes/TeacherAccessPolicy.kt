@@ -13,8 +13,9 @@ import java.util.UUID
  * The single read model for "what may this teacher do?" (plan §6).
  *
  * Ownership is `teacher_classes.teacher_user_id`. Teaching is a subject row in
- * `teacher_class_subjects`. The two are deliberately separate: an owner covers every subject
- * of their class; a subject teacher covers only the named subjects in that class.
+ * `teacher_class_subjects`. Ownership does not imply every subject: an owner teaches the
+ * subject rows they recorded for that class, and a subject teacher covers only their named
+ * subjects. A class with no rows grants no subject authoring until the teacher records them.
  *
  * Callers must not combine `teacher_classes.teacher_user_id` with the global
  * `teacher_settings.subjects_taught` list to answer authoring questions.
@@ -50,26 +51,20 @@ class TeacherAccessPolicy(
 
     /**
      * True when the teacher may author homework/exams for [subjectCode] in [classId].
-     * An owner may author every subject of their class; a subject teacher only the rows
-     * assigned to them.
+     * The represented subject rows decide, whether the teacher owns the class or not.
      */
     fun canAuthor(teacherId: UUID, classId: UUID, subjectCode: String? = null): Boolean {
-        val owned = ownedClass(teacherId)
-        if (owned != null && owned.id == classId) return true
         val assigned = subjectAssignments.findAllByTeacherIdAndClassId(teacherId, classId)
         if (assigned.isEmpty()) return false
         val subject = subjectCode?.trim()?.takeIf { it.isNotEmpty() } ?: return true
         return assigned.any { it.subjectCode.equals(subject, ignoreCase = true) }
     }
 
-    /** Subject codes this teacher may author in [classId]; null means "all subjects" (owner). */
-    fun subjectScope(teacherId: UUID, classId: UUID): Set<String>? {
-        val owned = ownedClass(teacherId)
-        if (owned != null && owned.id == classId) return null
-        return subjectAssignments.findAllByTeacherIdAndClassId(teacherId, classId)
+    /** Subject codes this teacher may author in [classId]. */
+    fun subjectScope(teacherId: UUID, classId: UUID): Set<String> =
+        subjectAssignments.findAllByTeacherIdAndClassId(teacherId, classId)
             .map { it.subjectCode }
             .toSet()
-    }
 
     /**
      * Authoring check for a client-supplied subject label (homework/exams store the human
@@ -78,8 +73,6 @@ class TeacherAccessPolicy(
      */
     fun canAuthorSubject(teacherId: UUID, classId: UUID, subjectText: String?): Boolean {
         if (canAuthor(teacherId, classId, null).not()) return false
-        val owned = ownedClass(teacherId)
-        if (owned != null && owned.id == classId) return true
         val assigned = subjectAssignments.findAllByTeacherIdAndClassId(teacherId, classId).map { it.subjectCode }
         if (assigned.isEmpty()) return false
         val label = subjectText?.trim().orEmpty()

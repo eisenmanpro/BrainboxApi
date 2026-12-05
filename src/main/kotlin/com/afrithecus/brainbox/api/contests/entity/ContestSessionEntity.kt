@@ -35,7 +35,7 @@ class ContestSessionEntity {
     @Column(columnDefinition = "text")
     var answers: String? = null
 
-    @Column(name = "started_at", nullable = false, updatable = false)
+    @Column(name = "started_at", nullable = false)
     var startedAt: Instant = Instant.now()
 
     @Column(name = "completed_at")

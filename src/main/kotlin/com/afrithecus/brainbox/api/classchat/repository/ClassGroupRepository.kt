@@ -19,6 +19,10 @@ interface ClassGroupRepository : JpaRepository<ClassGroupEntity, UUID> {
         audience: String,
     ): ClassGroupEntity?
 
+    fun findFirstByScopeAndAudienceAndIsSystemTrue(scope: String, audience: String): ClassGroupEntity?
+
+    fun findAllByOrderByUpdatedAtDesc(): List<ClassGroupEntity>
+
     /** Grade-scoped groups of one school, newest activity first. */
     fun findAllBySchoolIdAndScopeAndGradeLevelOrderByUpdatedAtDesc(
         schoolId: UUID,

@@ -22,6 +22,7 @@ data class ExamSessionResponse(
 /** Per-question grading detail returned after submission (doc 02 §3.3). */
 data class QuestionResultPayload(
     val questionId: String,
+    val questionText: String? = null,
     val isCorrect: Boolean,
     val userAnswer: String? = null,
     val correctAnswer: String? = null,

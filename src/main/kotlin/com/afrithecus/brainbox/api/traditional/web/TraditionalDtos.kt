@@ -20,6 +20,7 @@ data class SubjectComponentDto(
     val name: String,
     val maxScore: Int,
     val weight: Double = 1.0,
+    val cbcStrands: List<String> = emptyList(),
 )
 
 data class SubjectConfigDto(
@@ -29,6 +30,7 @@ data class SubjectConfigDto(
     val type: TraditionalSubjectType = TraditionalSubjectType.SINGLE,
     val components: List<SubjectComponentDto>? = null,
     val isOptional: Boolean = false,
+    val cbcStrands: List<String> = emptyList(),
 )
 
 data class TraditionalExamDto(
@@ -449,6 +451,16 @@ data class TraditionalExamAnalyticsDto(
     val omittedStudents: Int = 0,
     /** Subject columns skipped because capture coverage was under the 10% rule. */
     val excludedSubjects: List<String> = emptyList(),
+    /** CBC strand mastery derived from the mapped subjects/components. */
+    val weakStrands: List<TraditionalStrandMasteryDto> = emptyList(),
+    val unmappedSubjects: List<String> = emptyList(),
+)
+
+data class TraditionalStrandMasteryDto(
+    val strand: String,
+    val mastery: Double,
+    val affectedStudents: Int,
+    val subjectNames: List<String> = emptyList(),
 )
 
 data class StudentGradeRowDto(

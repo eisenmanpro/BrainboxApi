@@ -165,7 +165,46 @@ class AdminSchoolController(
     fun attendanceOverview(
         @AuthenticationPrincipal current: CurrentUser,
         @PathVariable schoolId: String,
-    ): SchoolAttendanceOverviewPayload = service.attendanceOverview(current, schoolId)
+        @RequestParam(required = false) grade: String?,
+        @RequestParam(required = false) classId: String?,
+        @RequestParam(required = false) month: String?,
+    ): SchoolAttendanceOverviewPayload = service.attendanceOverview(current, schoolId, grade, classId, month)
+
+    @GetMapping("/{schoolId}/classes/{classId}/attendance/register")
+    fun classAttendanceRegister(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable classId: String,
+        @RequestParam date: Long,
+    ) = service.classAttendanceRegister(current, schoolId, classId, date)
+
+    @GetMapping("/{schoolId}/classes/{classId}/attendance/analytics")
+    fun classAttendanceAnalytics(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable classId: String,
+        @RequestParam startDate: Long,
+        @RequestParam endDate: Long,
+    ) = service.classAttendanceAnalytics(current, schoolId, classId, startDate, endDate)
+
+    @GetMapping("/{schoolId}/classes/{classId}/attendance/performance")
+    fun classAttendancePerformance(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable classId: String,
+        @RequestParam startDate: Long,
+        @RequestParam endDate: Long,
+    ) = service.classAttendancePerformance(current, schoolId, classId, startDate, endDate)
+
+    @GetMapping("/{schoolId}/classes/{classId}/attendance/students/{studentId}")
+    fun studentAttendanceDetail(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable classId: String,
+        @PathVariable studentId: String,
+        @RequestParam(required = false) month: String?,
+    ): AttendanceStudentDetailPayload =
+        service.studentAttendanceDetail(current, schoolId, classId, studentId, month)
 
     @GetMapping("/{schoolId}/system-settings")
     fun systemSettings(

@@ -53,8 +53,9 @@ class ClassChatController(private val service: ClassChatService) {
         @RequestParam(required = false) scope: String?,
         @RequestParam(required = false) gradeLevel: String?,
         @RequestParam(required = false) audience: String?,
+        @RequestParam(required = false) description: String?,
         @RequestBody(required = false) memberIds: List<String>?,
-    ): ClassGroupPayload = service.create(current, teacherId, name, classId, scope, gradeLevel, audience, memberIds.orEmpty())
+    ): ClassGroupPayload = service.create(current, teacherId, name, classId, scope, gradeLevel, audience, memberIds.orEmpty(), description)
 
     @PutMapping("/{groupId}")
     fun update(

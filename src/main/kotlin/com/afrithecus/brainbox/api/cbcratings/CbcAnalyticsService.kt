@@ -351,9 +351,8 @@ class CbcAnalyticsService(
             if (!accessPolicy.canAuthor(teacher.id, clazz.id)) return@flatMap emptyList()
             listOf(accessPolicy.subjectScope(teacher.id, clazz.id))
         }
-        if (scopes.contains(null)) return null
         if (scopes.isEmpty()) return emptySet()
-        return scopes.filterNotNull().flatten().toSet()
+        return scopes.flatten().toSet()
     }
 
     /**

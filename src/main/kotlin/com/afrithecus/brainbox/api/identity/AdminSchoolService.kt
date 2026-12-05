@@ -1,6 +1,7 @@
 package com.afrithecus.brainbox.api.identity
 
 import com.afrithecus.brainbox.api.announcement.SchoolAnnouncementService
+import com.afrithecus.brainbox.api.attendance.AttendanceService
 import com.afrithecus.brainbox.api.attendance.model.AttendanceStatus
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
 import com.afrithecus.brainbox.api.attendance.repository.AttendanceRecordRepository
@@ -28,6 +29,8 @@ import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.SchoolSystemSettingsRepository
 import com.afrithecus.brainbox.api.identity.repository.TeacherCodeRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.identity.web.AttendanceStudentDayPayload
+import com.afrithecus.brainbox.api.identity.web.AttendanceStudentDetailPayload
 import com.afrithecus.brainbox.api.identity.web.AuditLogEntryPayload
 import com.afrithecus.brainbox.api.identity.web.BackupDownload
 import com.afrithecus.brainbox.api.identity.web.BackupResultPayload
@@ -56,6 +59,7 @@ import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -74,6 +78,7 @@ class AdminSchoolService(
     private val membershipRepository: ClassMembershipRepository,
     private val gradebookEntryRepository: GradebookEntryRepository,
     private val attendanceRepository: AttendanceRecordRepository,
+    private val attendanceService: AttendanceService,
     private val settingsRepository: SchoolSystemSettingsRepository,
     private val configService: SchoolConfigService,
     private val announcementService: SchoolAnnouncementService,
@@ -483,15 +488,35 @@ class AdminSchoolService(
     }
 
     @Transactional(readOnly = true)
-    fun attendanceOverview(current: CurrentUser, schoolIdRaw: String): SchoolAttendanceOverviewPayload {
+    fun attendanceOverview(
+        current: CurrentUser,
+        schoolIdRaw: String,
+        gradeRaw: String? = null,
+        classIdRaw: String? = null,
+        monthRaw: String? = null,
+    ): SchoolAttendanceOverviewPayload {
         val schoolId = requireSchoolId(schoolIdRaw)
         access.require(current, schoolId)
-        val classes = classRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
+        val (from, to) = monthRange(monthRaw)
+        var classes = classRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
+        val gradeFilter = gradeRaw?.trim()?.takeIf { it.isNotEmpty() }?.let(::parseGradeFilter)
+        if (gradeFilter != null) classes = classes.filter { gradeNumber(it.gradeLevel) == gradeFilter }
+        val classFilter = classIdRaw?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            val id = runCatching { UUID.fromString(raw) }.getOrNull()
+                ?: throw invalidArgument("classId is not a valid identifier")
+            classes.firstOrNull { it.id == id } ?: throw notFound("Class not found in this school")
+        }
+        if (classFilter != null) {
+            if (gradeFilter != null && gradeNumber(classFilter.gradeLevel) != gradeFilter) {
+                throw invalidArgument("That class is not in the selected grade")
+            }
+            classes = listOf(classFilter)
+        }
         val studentIds = classes.flatMap { membershipRepository.findAllByClassId(it.id).map { m -> m.studentId } }.distinct()
         val records = if (studentIds.isEmpty()) {
             emptyList()
         } else {
-            attendanceRepository.findAllByStudentIdInAndAttendanceDateBetween(studentIds, termStart(), LocalDate.now(zone()))
+            attendanceRepository.findAllByStudentIdInAndAttendanceDateBetween(studentIds, from, to)
         }.filter { it.status != AttendanceStatus.EXCUSED }
         val byClass = records.groupBy { it.classId }
         val summaries = classes.map { clazz ->
@@ -515,8 +540,92 @@ class AdminSchoolService(
             overallAttendanceRate = if (records.isEmpty()) 0.0 else round1(attended * 100.0 / records.size),
             chronicAbsenteeCount = summaries.sumOf { it.chronicAbsentees },
             classes = summaries,
+            from = from.atStartOfDay(zone()).toInstant().toEpochMilli(),
+            to = to.atStartOfDay(zone()).toInstant().toEpochMilli(),
         )
     }
+
+    /** The same class analytics/register a teacher sees, opened to the school administrator. */
+    @Transactional(readOnly = true)
+    fun classAttendanceRegister(current: CurrentUser, schoolIdRaw: String, classIdRaw: String, dateMillis: Long) =
+        attendanceService.register(current, requireClassInSchool(current, schoolIdRaw, classIdRaw).id.toString(), dateMillis)
+
+    @Transactional(readOnly = true)
+    fun classAttendanceAnalytics(current: CurrentUser, schoolIdRaw: String, classIdRaw: String, startMillis: Long, endMillis: Long) =
+        attendanceService.analytics(current, requireClassInSchool(current, schoolIdRaw, classIdRaw).id.toString(), startMillis, endMillis)
+
+    @Transactional(readOnly = true)
+    fun classAttendancePerformance(current: CurrentUser, schoolIdRaw: String, classIdRaw: String, startMillis: Long, endMillis: Long) =
+        attendanceService.performance(current, requireClassInSchool(current, schoolIdRaw, classIdRaw).id.toString(), startMillis, endMillis)
+
+    /** One learner's day-by-day attendance for a month inside a class. */
+    @Transactional(readOnly = true)
+    fun studentAttendanceDetail(
+        current: CurrentUser,
+        schoolIdRaw: String,
+        classIdRaw: String,
+        studentIdRaw: String,
+        monthRaw: String?,
+    ): AttendanceStudentDetailPayload {
+        val schoolId = requireSchoolId(schoolIdRaw)
+        access.require(current, schoolId)
+        val clazz = requireClassInSchool(current, schoolIdRaw, classIdRaw)
+        val studentId = runCatching { UUID.fromString(studentIdRaw.trim()) }.getOrNull()
+            ?: throw invalidArgument("studentId is not a valid identifier")
+        val isMember = membershipRepository.findAllByClassId(clazz.id).any { it.studentId == studentId }
+        if (!isMember) throw notFound("That learner is not in this class")
+        val student = userRepository.findById(studentId).orElse(null) ?: throw notFound("Learner not found")
+        val (from, to) = monthRange(monthRaw)
+        val rows = attendanceRepository
+            .findAllByStudentIdInAndAttendanceDateBetween(listOf(studentId), from, to)
+            .filter { it.classId == clazz.id }
+            .sortedBy { it.attendanceDate }
+        return AttendanceStudentDetailPayload(
+            studentId = studentId.toString(),
+            studentName = student.name,
+            classId = clazz.id.toString(),
+            className = clazz.name,
+            month = monthRaw?.trim()?.takeIf { it.isNotEmpty() } ?: YearMonth.from(from).toString(),
+            present = rows.count { it.status == AttendanceStatus.PRESENT },
+            late = rows.count { it.status == AttendanceStatus.LATE },
+            absent = rows.count { it.status == AttendanceStatus.ABSENT },
+            excused = rows.count { it.status == AttendanceStatus.EXCUSED },
+            days = rows.map {
+                AttendanceStudentDayPayload(
+                    date = it.attendanceDate.atStartOfDay(zone()).toInstant().toEpochMilli(),
+                    status = it.status.name,
+                    notes = it.notes,
+                    recordedBy = it.recordedBy?.toString(),
+                    recordedByName = it.recordedByName,
+                )
+            },
+        )
+    }
+
+    private fun requireClassInSchool(current: CurrentUser, schoolIdRaw: String, classIdRaw: String): TeacherClassEntity {
+        val schoolId = requireSchoolId(schoolIdRaw)
+        access.require(current, schoolId)
+        val id = runCatching { UUID.fromString(classIdRaw.trim()) }.getOrNull()
+            ?: throw invalidArgument("classId is not a valid identifier")
+        val clazz = classRepository.findById(id).orElse(null) ?: throw notFound("Class not found")
+        if (clazz.schoolId != schoolId) throw notFound("Class not found in this school")
+        return clazz
+    }
+
+    private fun monthRange(monthRaw: String?): Pair<LocalDate, LocalDate> {
+        val today = LocalDate.now(zone())
+        val raw = monthRaw?.trim()?.takeIf { it.isNotEmpty() } ?: return termStart() to today
+        val month = runCatching { YearMonth.parse(raw) }.getOrElse {
+            throw invalidArgument("month must be YYYY-MM")
+        }
+        val start = month.atDay(1)
+        val end = month.atEndOfMonth().coerceAtMost(today)
+        return start to end
+    }
+
+    private fun parseGradeFilter(raw: String): Int =
+        gradeNumber(raw).takeIf { it > 0 } ?: throw invalidArgument("grade is not a known grade")
+
 
     @Transactional(readOnly = true)
     fun systemSettings(current: CurrentUser, schoolIdRaw: String): SystemSettingsPayload {
