@@ -243,7 +243,7 @@ class TeacherAuthWebTests(
         mockMvc.perform(
             post("/auth/login").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"identifier\":\"0755200005\",\"password\":\"password123\"}")
-        ).andExpect(status().isUnauthorized)
+        ).andExpect(status().isForbidden)
 
         val frozen = objectMapper.readValue(
             mockMvc.perform(post("/auth/teachers/" + teacher.id + "/freeze").header("Authorization", auth(adminToken)))
@@ -435,7 +435,7 @@ class TeacherAuthWebTests(
                     )
                 )
         ).andExpect(status().isConflict).andReturn().response.contentAsString
-        check(duplicate.contains("already has a grade coordinator")) { "got " + duplicate }
+        check(duplicate.contains("contact your school admin")) { "got " + duplicate }
 
         // A different grade still has its own, free coordinator slot.
         val otherGrade = teacherSignup(

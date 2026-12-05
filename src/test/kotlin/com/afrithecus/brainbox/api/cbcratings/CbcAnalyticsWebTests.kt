@@ -6,9 +6,12 @@ import com.afrithecus.brainbox.api.cbcratings.web.CbcCurriculumMapPayload
 import com.afrithecus.brainbox.api.cbcratings.web.CbcReportCardPayload
 import com.afrithecus.brainbox.api.cbcratings.web.StrandMasteryDetailPayload
 import com.afrithecus.brainbox.api.classes.entity.ClassMembershipEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherAssignmentSource
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
@@ -39,6 +42,7 @@ class CbcAnalyticsWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val schoolRepository: SchoolRepository,
     @Autowired private val classRepository: TeacherClassRepository,
+    @Autowired private val subjectAssignments: TeacherClassSubjectRepository,
     @Autowired private val membershipRepository: ClassMembershipRepository,
     @Autowired private val cbcStrands: com.afrithecus.brainbox.api.cbcratings.repository.CbcStrandRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
@@ -83,6 +87,24 @@ class CbcAnalyticsWebTests(
             gradeLevel = "Grade 4"
             subject = "Mathematics"
             isActive = true
+        })
+        // MC-SUBJ-04: the rating endpoints require the subject-teaching row.
+        subjectAssignments.save(TeacherClassSubjectEntity().apply {
+            schoolId = school.id
+            teacherId = teacher.id
+            classId = clazz.id
+            subjectCode = "mat"
+            assignedBy = teacher.id
+            source = TeacherAssignmentSource.TEACHER
+        })
+        // The fixture also rates an English strand; the policy is subject-scoped.
+        subjectAssignments.save(TeacherClassSubjectEntity().apply {
+            schoolId = school.id
+            teacherId = teacher.id
+            classId = clazz.id
+            subjectCode = "eng"
+            assignedBy = teacher.id
+            source = TeacherAssignmentSource.TEACHER
         })
         membershipRepository.save(ClassMembershipEntity().apply {
             classId = clazz.id

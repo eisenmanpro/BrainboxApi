@@ -32,4 +32,6 @@ data class ContestResultPayload(
     val answers: JsonNode? = null,
     val resultsPublished: Boolean = false,
     val questionResults: List<QuestionResultPayload>,
+    /** The server graded the stored answers at the deadline, not a live submit. */
+    val autoSubmitted: Boolean = false,
 )

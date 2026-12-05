@@ -109,6 +109,7 @@ class NotificationService(
         actionRoute: String? = null,
         actionLabel: String? = null,
         metadata: Map<String, String> = emptyMap(),
+        dedupeKey: String? = null,
         /**
          * Whether the recipient may receive this event as a push at all (D1 subscription-aware
          * routing). False still writes the in-app row; [shouldPush] continues to apply the user's
@@ -116,6 +117,9 @@ class NotificationService(
          */
         pushEligible: Boolean = true,
     ): AppNotificationPayload {
+        if (dedupeKey != null) {
+            repository.findByUserIdAndDedupeKey(userId, dedupeKey)?.let { return payload(it) }
+        }
         val saved = repository.save(NotificationEntity().apply {
             this.userId = userId
             this.title = title.trim()
@@ -126,6 +130,7 @@ class NotificationService(
             this.actionRoute = actionRoute
             this.actionLabel = actionLabel
             this.metadata = mapper.writeValueAsString(metadata)
+            this.dedupeKey = dedupeKey
         })
         if (pushEligible && shouldPush(userId, saved.type, saved.urgency)) {
             pushFanout.dispatch(

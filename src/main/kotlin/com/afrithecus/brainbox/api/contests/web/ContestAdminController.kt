@@ -15,38 +15,46 @@ import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 
-/** Contest authoring (ADMIN gate for now). */
+/** Contest authoring (platform admin + school ICT admin moderation). */
 @RestController
 @RequestMapping("/admin/contests")
-@PreAuthorize("hasRole('ADMIN')")
 class ContestAdminController(private val authoring: ContestAuthoringService) {
 
     @PostMapping
+    @PreAuthorize("hasRole('ADMIN')")
     fun create(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @Valid @RequestBody request: CreateContestRequest,
     ): ContestPayload = authoring.create(request, currentUser.userId)
 
     @GetMapping
+    @PreAuthorize("hasRole('ADMIN')")
     fun list(): List<ContestPayload> = authoring.list()
 
     @GetMapping("/{id}")
+    @PreAuthorize("hasRole('ADMIN')")
     fun get(@PathVariable id: String): ContestPayload = authoring.get(id)
 
     /** Every contest in the admin's school, all lifecycles (moderation queue). */
     @GetMapping("/school")
+    @PreAuthorize("hasAnyRole('ADMIN','TEACHER')")
     fun schoolContests(@AuthenticationPrincipal currentUser: CurrentUser): List<ContestPayload> =
         authoring.schoolContestsForAdmin(currentUser.userId)
 
     @PostMapping("/{id}/finalise")
+    @PreAuthorize("hasAnyRole('ADMIN','TEACHER')")
     fun finalise(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable id: String,
     ): ContestPayload = authoring.adminFinalise(id, currentUser.userId)
 
     @DeleteMapping("/{id}")
-    fun cancel(@PathVariable id: String): ResponseEntity<Void> {
-        authoring.cancel(id)
+    @PreAuthorize("hasAnyRole('ADMIN','TEACHER')")
+    fun cancel(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable id: String,
+    ): ResponseEntity<Void> {
+        authoring.cancel(id, currentUser.userId)
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
     }
 }

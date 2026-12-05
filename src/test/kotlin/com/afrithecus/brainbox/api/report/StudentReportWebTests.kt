@@ -2,9 +2,12 @@ package com.afrithecus.brainbox.api.report
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
 import com.afrithecus.brainbox.api.classes.entity.ClassMembershipEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherAssignmentSource
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
@@ -44,6 +47,7 @@ class StudentReportWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val schoolRepository: SchoolRepository,
     @Autowired private val classRepository: TeacherClassRepository,
+    @Autowired private val subjectAssignments: TeacherClassSubjectRepository,
     @Autowired private val membershipRepository: ClassMembershipRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
@@ -70,6 +74,15 @@ class StudentReportWebTests(
             gradeLevel = "Grade 4"
             subject = "Mathematics"
             isActive = true
+        })
+        // MC-SUBJ-04: the teacher-of-record CBC report path needs the subject row.
+        subjectAssignments.save(TeacherClassSubjectEntity().apply {
+            schoolId = school.id
+            teacherId = teacher.id
+            classId = clazz.id
+            subjectCode = "mat"
+            assignedBy = teacher.id
+            source = TeacherAssignmentSource.TEACHER
         })
         membershipRepository.save(ClassMembershipEntity().apply { classId = clazz.id; studentId = student.id })
     }

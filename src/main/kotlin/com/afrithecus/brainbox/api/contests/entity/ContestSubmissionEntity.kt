@@ -46,6 +46,10 @@ class ContestSubmissionEntity : BaseEntity() {
     @Column(name = "integrity_score", nullable = false)
     var integrityScore: Int = 100
 
+    /** True when the deadline sweep graded the answers the learner had synced. */
+    @Column(name = "auto_submitted", nullable = false)
+    var autoSubmitted: Boolean = false
+
     /** JSON array of stable flag tokens (ABNORMALLY_FAST, TAB_OUT, ABNORMAL_VELOCITY). */
     @Column(name = "integrity_flags", columnDefinition = "text")
     var integrityFlags: String? = null

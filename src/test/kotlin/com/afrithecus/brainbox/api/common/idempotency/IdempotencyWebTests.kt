@@ -80,8 +80,8 @@ class IdempotencyWebTests(
                 .content("""{"identifier":"missing-user","password":"password123"}""")
         ).andExpect(status().isUnauthorized).andReturn().response.contentAsString
 
-        check(objectMapper.readValue(firstBody, ApiError::class.java).error == "UNAUTHORIZED")
-        check(objectMapper.readValue(secondBody, ApiError::class.java).error == "UNAUTHORIZED")
+        check(objectMapper.readValue(firstBody, ApiError::class.java).error == "ACCOUNT_NOT_FOUND")
+        check(objectMapper.readValue(secondBody, ApiError::class.java).error == "ACCOUNT_NOT_FOUND")
         check(repository.findByKeyHash(hashKey("bad-login")) == null)
     }
 

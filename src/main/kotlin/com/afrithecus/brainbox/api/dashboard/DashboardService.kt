@@ -3,11 +3,13 @@ package com.afrithecus.brainbox.api.dashboard
 import com.afrithecus.brainbox.api.analytics.AnalyticsService
 import com.afrithecus.brainbox.api.analytics.web.StudentPerformancePayload
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
-import com.afrithecus.brainbox.api.common.domain.GradeNormalizer
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.contests.entity.ContestEntity
+import com.afrithecus.brainbox.api.contests.ContestStatusPolicy
+import com.afrithecus.brainbox.api.contests.ContestVisibility
 import com.afrithecus.brainbox.api.contests.model.ContestLifecycle
+import com.afrithecus.brainbox.api.contests.model.ContestStatus
 import com.afrithecus.brainbox.api.contests.repository.ContestRegistrationRepository
 import com.afrithecus.brainbox.api.contests.repository.ContestRepository
 import com.afrithecus.brainbox.api.contests.repository.ContestSubmissionRepository
@@ -89,7 +91,7 @@ class DashboardService(
     fun contests(student: UserEntity): List<ContestPayload> {
         val now = clock.instant()
         return contestRepository.findAllByLifecycle(ContestLifecycle.PUBLISHED)
-            .filter { contest -> contest.grade.isBlank() || GradeNormalizer.sameGrade(contest.grade, student.gradeLevel) }
+            .filter { contest -> ContestVisibility.visibleTo(student, contest) }
             .map { toContestPayload(it, student, now) }
             .sortedWith(compareBy({ statusOrder(it.status) }, { it.startTime }))
             .take(20)
@@ -242,7 +244,7 @@ class DashboardService(
             .maxByOrNull { it.createdAt }
             ?.let { notes += "New exam: " + it.title }
         contestRepository.findAllByLifecycle(ContestLifecycle.PUBLISHED)
-            .filter { it.startTime.isAfter(clock.instant()) }
+            .filter { ContestStatusPolicy.statusOf(it, clock.instant()) == ContestStatus.UPCOMING && ContestVisibility.visibleTo(student, it) }
             .minByOrNull { it.startTime }
             ?.let { notes += it.title + " starts in " + countdown(clock.instant(), it.startTime) }
         if (performance.weaknesses.isNotEmpty()) {
@@ -253,7 +255,7 @@ class DashboardService(
 
     private fun featuredContest(student: UserEntity, now: Instant): FeaturedContestPayload {
         val next = contestRepository.findAllByLifecycle(ContestLifecycle.PUBLISHED)
-            .filter { it.startTime.isAfter(now) && (it.grade.isBlank() || GradeNormalizer.sameGrade(it.grade, student.gradeLevel)) }
+            .filter { ContestStatusPolicy.statusOf(it, now) == ContestStatus.UPCOMING && ContestVisibility.visibleTo(student, it) }
             .minByOrNull { it.startTime }
             ?: return FeaturedContestPayload("", "", "")
         return FeaturedContestPayload(next.title, countdown(now, next.startTime), next.prize ?: "")
@@ -304,13 +306,10 @@ class DashboardService(
     // ------------------------------------------------------------ helpers
 
     private fun toContestPayload(contest: ContestEntity, student: UserEntity, now: Instant): ContestPayload {
-        val status = when {
-            now.isBefore(contest.startTime) -> "UPCOMING"
-            now.isAfter(contest.endTime) -> "COMPLETED"
-            else -> "ONGOING"
-        }
+        val status = ContestStatusPolicy.statusOf(contest, now).name
         val registration = contestRegistrationRepository.findByStudentIdAndContestId(student.id, contest.id)
         val submission = contestSubmissionRepository.findByUserIdAndContestId(student.id, contest.id)
+        val published = contest.resultsPublishedAt != null
         return ContestPayload(
             id = contest.id.toString(),
             title = contest.title,
@@ -324,8 +323,10 @@ class DashboardService(
             registeredCount = contestRegistrationRepository.countByContestId(contest.id).toInt(),
             maxParticipants = contest.maxParticipants ?: 0,
             currentParticipantCount = if (status == "ONGOING") contestRegistrationRepository.countByContestId(contest.id).toInt() else null,
-            userRank = submission?.let { contestSubmissionRepository.countStrictlyBetter(contest.id, it.score).toInt() + 1 },
-            userScore = submission?.percentage?.toDouble(),
+            userRank = submission?.takeIf { published }?.let {
+                contestSubmissionRepository.countStrictlyBetter(contest.id, it.score).toInt() + 1
+            },
+            userScore = submission?.score?.toDouble(),
             isUserRegistered = registration != null,
         )
     }

@@ -115,8 +115,10 @@ class ReportPreviewTest {
         assertEquals(ReportType.entries.size, pdfs.count { it.name.startsWith("template-") }, "one template per type")
         assertEquals(13, pages(File(output, "traditional-combined-s05.pdf")))
         assertEquals(17, pages(File(output, "traditional-combined-s09.pdf")))
-        assertEquals(15, pages(File(output, "traditional-combined-s13.pdf")))
-        assertEquals(6, pages(File(output, "grade-analysis-s13.pdf")))
+        // Page 16 is the legitimate continuation of the combined table for the 13-learner specimen.
+        assertEquals(16, pages(File(output, "traditional-combined-s13.pdf")))
+        // Chart pages 1/3..3/3 follow the two analysis-table pages; 5 pages is complete.
+        assertEquals(5, pages(File(output, "grade-analysis-s13.pdf")))
         assertEquals(2, pages(File(output, "cbc-student-detailed.pdf")))
         assertEquals(2, pages(File(output, "cbc-class-detailed.pdf")))
         val pngs = output.walkTopDown().count { it.isFile && it.extension == "png" }

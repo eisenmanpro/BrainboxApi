@@ -185,7 +185,7 @@ class AuthFlowWebTests(
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""{"identifier":"0711000003","password":"wrong-password"}""")
         ).andExpect(status().isUnauthorized).andReturn().response.contentAsString
-        check(objectMapper.readValue(bad, ApiError::class.java).error == "UNAUTHORIZED")
+        check(objectMapper.readValue(bad, ApiError::class.java).error == "INVALID_CREDENTIALS")
     }
 
     @Test

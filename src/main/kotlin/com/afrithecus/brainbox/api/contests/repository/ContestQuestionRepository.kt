@@ -7,6 +7,4 @@ import java.util.UUID
 interface ContestQuestionRepository : JpaRepository<ContestQuestionEntity, UUID> {
 
     fun findAllByContestIdOrderByOrderIndexAsc(contestId: UUID): List<ContestQuestionEntity>
-
-    fun countByContestId(contestId: UUID): Long
 }

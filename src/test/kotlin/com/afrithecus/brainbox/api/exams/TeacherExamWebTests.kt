@@ -3,8 +3,11 @@ package com.afrithecus.brainbox.api.exams
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
 import com.afrithecus.brainbox.api.classes.entity.ClassMembershipEntity
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherAssignmentSource
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
 import com.afrithecus.brainbox.api.exams.repository.ExamRepository
 import com.afrithecus.brainbox.api.exams.repository.ExamSubmissionRepository
 import com.afrithecus.brainbox.api.exams.web.ExamAnalysisReportPayload
@@ -54,6 +57,7 @@ class TeacherExamWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val schoolRepository: SchoolRepository,
     @Autowired private val classRepository: TeacherClassRepository,
+    @Autowired private val subjectAssignments: TeacherClassSubjectRepository,
     @Autowired private val membershipRepository: ClassMembershipRepository,
     @Autowired private val examRepository: ExamRepository,
     @Autowired private val submissionRepository: ExamSubmissionRepository,
@@ -103,8 +107,8 @@ class TeacherExamWebTests(
         })
     }
 
-    private fun teacherClass(teacher: UserEntity): TeacherClassEntity =
-        classRepository.save(TeacherClassEntity().apply {
+    private fun teacherClass(teacher: UserEntity): TeacherClassEntity {
+        val clazz = classRepository.save(TeacherClassEntity().apply {
             teacherUserId = teacher.id
             this.schoolId = this@TeacherExamWebTests.schoolId
             name = "Grade 4 South"
@@ -112,6 +116,17 @@ class TeacherExamWebTests(
             subject = "Mathematics"
             isActive = true
         })
+        // MC-SUBJ-04: ownership alone does not grant subject authoring; record the subject row.
+        subjectAssignments.save(TeacherClassSubjectEntity().apply {
+            schoolId = this@TeacherExamWebTests.schoolId
+            teacherId = teacher.id
+            classId = clazz.id
+            subjectCode = "mat"
+            assignedBy = teacher.id
+            source = TeacherAssignmentSource.TEACHER
+        })
+        return clazz
+    }
 
     private fun question(
         id: String,

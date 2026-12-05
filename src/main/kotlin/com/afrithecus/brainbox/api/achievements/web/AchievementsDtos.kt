@@ -96,6 +96,8 @@ data class ContestHistoryEntryPayload(
     val date: Long,
     val prizeWon: String? = null,
     val certificateUrl: String? = null,
+    /** Rank/prize stay hidden until the author publishes results. */
+    val resultsPublished: Boolean = false,
 )
 
 data class LeaderboardEntryPayload(

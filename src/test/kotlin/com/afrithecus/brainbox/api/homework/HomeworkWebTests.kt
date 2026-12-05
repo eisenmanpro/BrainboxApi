@@ -1,6 +1,9 @@
 package com.afrithecus.brainbox.api.homework
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
+import com.afrithecus.brainbox.api.classes.entity.TeacherAssignmentSource
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
 import com.afrithecus.brainbox.api.classes.web.CreateClassRequest
 import com.afrithecus.brainbox.api.classes.web.TeacherClassPayload
 import com.afrithecus.brainbox.api.homework.web.HomeworkPayload
@@ -43,6 +46,7 @@ class HomeworkWebTests(
     @Autowired private val mockMvc: MockMvc,
     @Autowired private val objectMapper: ObjectMapper,
     @Autowired private val userRepository: UserRepository,
+    @Autowired private val subjectAssignments: TeacherClassSubjectRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
 
@@ -85,6 +89,16 @@ class HomeworkWebTests(
                 .contentType(MediaType.APPLICATION_JSON).content(body)
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val clazz = objectMapper.readValue(resp, TeacherClassPayload::class.java)
+        // MC-SUBJ-04: the owner must record the subject they teach before authoring.
+        val teacherId = UUID.fromString(teacher.user.id)
+        subjectAssignments.save(TeacherClassSubjectEntity().apply {
+            schoolId = UUID.fromString(teacher.user.schoolId ?: error("teacher school missing"))
+            this.teacherId = teacherId
+            classId = UUID.fromString(clazz.classId)
+            subjectCode = "mat"
+            assignedBy = teacherId
+            source = TeacherAssignmentSource.TEACHER
+        })
         mockMvc.perform(
             post("/teacher/classes/${clazz.classId}/students").header("Authorization", auth(teacher.sessionToken!!))
                 .contentType(MediaType.APPLICATION_JSON)

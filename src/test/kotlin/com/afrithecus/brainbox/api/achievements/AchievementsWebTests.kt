@@ -229,6 +229,19 @@ class AchievementsWebTests(
             lastPracticed = Instant.now()
         })
 
+        val historyBeforePublish = objectMapper.readValue(
+            mockMvc.perform(get("/achievements/user/${student.user.id}/contest-history").header("Authorization", auth(student.sessionToken!!)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<ContestHistoryEntryPayload>::class.java,
+        )
+        check(historyBeforePublish.size == 1)
+        check(historyBeforePublish.single().rank == 0)
+        check(historyBeforePublish.single().prizeWon == null)
+        check(!historyBeforePublish.single().resultsPublished)
+
+        contest.resultsPublishedAt = Instant.now().minusSeconds(1800)
+        contestRepository.save(contest)
+
         val history = objectMapper.readValue(
             mockMvc.perform(get("/achievements/user/${student.user.id}/contest-history").header("Authorization", auth(student.sessionToken!!)))
                 .andExpect(status().isOk).andReturn().response.contentAsString,
@@ -237,6 +250,7 @@ class AchievementsWebTests(
         check(history.size == 1)
         check(history.single().rank == 1)
         check(history.single().prizeWon == "Ksh 5,000")
+        check(history.single().resultsPublished)
 
         val tree = objectMapper.readValue(
             mockMvc.perform(get("/achievements/user/${student.user.id}/mastery-tree").header("Authorization", auth(student.sessionToken!!)))

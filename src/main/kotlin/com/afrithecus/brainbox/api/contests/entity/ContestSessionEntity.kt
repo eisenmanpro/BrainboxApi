@@ -35,6 +35,17 @@ class ContestSessionEntity {
     @Column(columnDefinition = "text")
     var answers: String? = null
 
+    /** Server-observed SHA-256 of the last synced answer map. */
+    @Column(name = "answer_hash", length = 64)
+    var answerHash: String? = null
+
+    /** Number of distinct answer maps the server has observed for this attempt. */
+    @Column(name = "answer_revision", nullable = false)
+    var answerRevision: Int = 0
+
+    @Column(name = "last_synced_at")
+    var lastSyncedAt: Instant? = null
+
     @Column(name = "started_at", nullable = false)
     var startedAt: Instant = Instant.now()
 

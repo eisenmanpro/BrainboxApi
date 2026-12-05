@@ -2,9 +2,11 @@ package com.afrithecus.brainbox.api.contests
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
 import com.afrithecus.brainbox.api.contests.entity.ContestRegistrationEntity
+import com.afrithecus.brainbox.api.contests.entity.ContestSubmissionEntity
 import com.afrithecus.brainbox.api.contests.repository.ContestRegistrationRepository
 import com.afrithecus.brainbox.api.contests.repository.ContestRepository
 import com.afrithecus.brainbox.api.contests.repository.ContestSessionRepository
+import com.afrithecus.brainbox.api.contests.repository.ContestSubmissionRepository
 import com.afrithecus.brainbox.api.contests.web.ContestPayload
 import com.afrithecus.brainbox.api.contests.web.ContestResultPayload
 import com.afrithecus.brainbox.api.contests.web.ContestSessionResponse
@@ -49,6 +51,8 @@ class ContestsSessionWebTests(
     @Autowired private val registrationRepository: ContestRegistrationRepository,
     @Autowired private val contestRepository: ContestRepository,
     @Autowired private val sessionRepository: ContestSessionRepository,
+    @Autowired private val submissionRepository: ContestSubmissionRepository,
+    @Autowired private val grading: ContestGradingService,
     @Autowired private val entityManager: EntityManager,
 ) {
 
@@ -223,10 +227,13 @@ class ContestsSessionWebTests(
             get("/contests/${contestId}/session").header("Authorization", auth(student.sessionToken!!))
         ).andExpect(status().isConflict)
 
-        mockMvc.perform(
+        val secondSubmit = mockMvc.perform(
             post("/contests/${contestId}/submit").header("Authorization", auth(student.sessionToken!!))
                 .contentType(MediaType.APPLICATION_JSON).content(submitBody)
-        ).andExpect(status().isConflict)
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val retried = objectMapper.readValue(secondSubmit, ContestResultPayload::class.java)
+        check(retried.score == result.score)
+        check(retried.submittedAt == result.submittedAt)
     }
 
     @Test
@@ -266,6 +273,7 @@ class ContestsSessionWebTests(
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val payload = objectMapper.readValue(board, LeaderboardPayload::class.java)
         check(payload.entries.size == 2)
+        check(payload.totalParticipants == 2)
         check(payload.entries[0].score == 6)
         check(payload.entries[0].rank == 1)
         check(payload.entries[1].rank == 2)
@@ -297,6 +305,7 @@ class ContestsSessionWebTests(
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val payload = objectMapper.readValue(board, LeaderboardPayload::class.java)
         check(payload.entries.size == 2)
+        check(payload.totalParticipants == 2)
         check(payload.entries.all { it.rank == 1 }) { "tied scores must share rank 1: " + payload.entries.map { it.rank } }
         check(payload.userEntry?.rank == 1)
     }
@@ -345,9 +354,22 @@ class ContestsSessionWebTests(
             multi.id to listOf("Carbon dioxide"),
             matchingQ.id to mapOf("Heart" to "Pumps blood", "Lungs" to "Exchange gases"),
         )
+        // Three distinct server-observed answer maps give a high revision count without elapsed time.
+        listOf(
+            mapOf(multi.id to listOf("Oxygen")),
+            mapOf(multi.id to listOf("Carbon dioxide")),
+            answers,
+        ).forEach { revision ->
+            mockMvc.perform(
+                post("/contests/" + contestId + "/session/sync").header("Authorization", auth(student.sessionToken!!))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(mapOf("answers" to revision)))
+            ).andExpect(status().isOk)
+        }
         val body = objectMapper.writeValueAsString(
             mapOf(
                 "answers" to answers,
+                // Deliberately spoofed client telemetry must not create a TAB_OUT flag.
                 "telemetry" to mapOf(
                     "tabOutCount" to 3,
                     "answerVelocities" to listOf(80.0, 90.0, 70.0),
@@ -361,8 +383,9 @@ class ContestsSessionWebTests(
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val result = objectMapper.readValue(resultBody, ContestResultPayload::class.java)
         check(result.score == 5) { "expected 5 points, got " + result.score }
-        check(result.integrityFlags.contains("TAB_OUT"))
+        check(result.integrityFlags.contains("ABNORMALLY_FAST"))
         check(result.integrityFlags.contains("ABNORMAL_VELOCITY"))
+        check(!result.integrityFlags.contains("TAB_OUT")) { "client telemetry must not set the score" }
         check(result.integrityScore == (100 - result.integrityFlags.size * 25).coerceAtLeast(0))
 
         mockMvc.perform(
@@ -376,7 +399,136 @@ class ContestsSessionWebTests(
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val stored = objectMapper.readValue(durable, ContestResultPayload::class.java)
         check(stored.score == 5)
-        check(stored.integrityFlags.contains("TAB_OUT"))
+        check(stored.integrityFlags.contains("ABNORMAL_VELOCITY"))
+        check(!stored.integrityFlags.contains("TAB_OUT"))
+    }
+
+    @Test
+    fun `leaderboard returns only the top three ranks and the viewer row`() {
+        val students = (1..5).map { entitled("078100002" + it) }
+        val contestId = seedOngoing("Podium Cup")
+        val contestUuid = UUID.fromString(contestId)
+        val scores = listOf(10, 8, 6, 4, 2)
+        students.forEachIndexed { index, student ->
+            submissionRepository.save(ContestSubmissionEntity().apply {
+                this.contestId = contestUuid
+                this.userId = UUID.fromString(student.user.id)
+                score = scores[index]
+                totalPoints = 10
+                percentage = scores[index] * 10
+                correctCount = 1
+                questionCount = 3
+                submittedAt = Instant.now().plusSeconds(index.toLong())
+            })
+        }
+        publishResults(contestId)
+
+        val viewer = students[3] // score 4, rank 4
+        val board = mockMvc.perform(
+            get("/contests/" + contestId + "/leaderboard").header("Authorization", auth(viewer.sessionToken!!))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val payload = objectMapper.readValue(board, LeaderboardPayload::class.java)
+        check(payload.entries.size == 3) { "podium must be three rows, got " + payload.entries.size }
+        check(payload.entries.map { it.rank } == listOf(1, 2, 3))
+        check(payload.totalParticipants == 5)
+        check(payload.userEntry?.rank == 4)
+        check(payload.userEntry?.score == 4)
+    }
+
+    @Test
+    fun `deadline sweep grades the answers a disconnected learner synced`() {
+        val student = entitled("0781000014")
+        val contestId = seedOngoing("Sweep Cup")
+        val session = registerAndStart(student, contestId)
+        // The fixture started just now; move it back so the deadline is genuinely after the start.
+        val attempt = sessionRepository.findByUserIdAndContestId(
+            UUID.fromString(student.user.id), UUID.fromString(contestId)
+        ) ?: error("session fixture missing")
+        attempt.startedAt = Instant.now().minusSeconds(600)
+        sessionRepository.saveAndFlush(attempt)
+        entityManager.clear()
+        val qids = session.questions.map { it.id }
+        val sync = objectMapper.writeValueAsString(
+            mapOf("answers" to mapOf(qids[0] to "4", qids[1] to "6", qids[2] to "2"))
+        )
+        mockMvc.perform(
+            post("/contests/" + contestId + "/session/sync").header("Authorization", auth(student.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON).content(sync)
+        ).andExpect(status().isOk)
+
+        // The window closes and the submission grace passes without a live submit.
+        val contest = contestRepository.findById(UUID.fromString(contestId)).orElseThrow()
+        contest.endTime = Instant.now().minusSeconds(ContestGradingService.SUBMIT_GRACE_SECONDS + 60)
+        contestRepository.saveAndFlush(contest)
+        entityManager.clear()
+
+        val graded = grading.autoSubmitExpired()
+        check(graded >= 1) { "expected the sweep to grade at least one attempt, got " + graded }
+
+        val submission = submissionRepository.findByUserIdAndContestId(
+            UUID.fromString(student.user.id), UUID.fromString(contestId)
+        ) ?: error("auto-submit did not create a submission")
+        check(submission.autoSubmitted)
+        check(submission.score == 6)
+        check(submission.percentage == 100)
+
+        val stored = sessionRepository.findByUserIdAndContestId(
+            UUID.fromString(student.user.id), UUID.fromString(contestId)
+        ) ?: error("session fixture missing")
+        check(stored.status.name == "COMPLETED")
+    }
+
+    @Test
+    fun `sync after the deadline without a session is rejected`() {
+        val student = entitled("0781000015")
+        val contestId = seedOngoing("No Session Cup")
+        registrationRepository.save(ContestRegistrationEntity().apply {
+            this.contestId = UUID.fromString(contestId)
+            this.studentId = UUID.fromString(student.user.id)
+            registeredAt = Instant.now()
+        })
+        val contest = contestRepository.findById(UUID.fromString(contestId)).orElseThrow()
+        contest.endTime = Instant.now().minusSeconds(30)
+        contestRepository.saveAndFlush(contest)
+        entityManager.clear()
+
+        val body = objectMapper.writeValueAsString(mapOf("answers" to emptyMap<String, String>()))
+        mockMvc.perform(
+            post("/contests/" + contestId + "/session/sync").header("Authorization", auth(student.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON).content(body)
+        ).andExpect(status().isConflict)
+    }
+
+    @Test
+    fun `cold resume of an existing session works inside the grace window`() {
+        val student = entitled("0781000016")
+        val contestId = seedOngoing("Cold Resume Cup")
+        registerAndStart(student, contestId)
+        val stored = sessionRepository.findByUserIdAndContestId(
+            UUID.fromString(student.user.id), UUID.fromString(contestId)
+        ) ?: error("session fixture missing")
+        stored.startedAt = Instant.now().minusSeconds(600)
+        sessionRepository.saveAndFlush(stored)
+        entityManager.clear()
+
+        val contest = contestRepository.findById(UUID.fromString(contestId)).orElseThrow()
+        contest.endTime = Instant.now().minusSeconds(30)
+        contestRepository.saveAndFlush(contest)
+        entityManager.clear()
+
+        mockMvc.perform(
+            get("/contests/" + contestId + "/session").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isOk)
+    }
+
+    @Test
+    fun `global leaderboard is participants only`() {
+        val stranger = entitled("0781000026")
+        val contestId = seedOngoing("Private Podium Cup")
+        publishResults(contestId)
+        mockMvc.perform(
+            get("/contests/" + contestId + "/leaderboard").header("Authorization", auth(stranger.sessionToken!!))
+        ).andExpect(status().isForbidden)
     }
 
     private companion object {

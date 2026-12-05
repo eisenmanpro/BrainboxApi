@@ -181,9 +181,10 @@ class ContestsWebTests(
         check(contest.registeredCount == 1)
         check(contest.questions == null) // questions not revealed before the start
 
-        mockMvc.perform(
+        val duplicate = mockMvc.perform(
             post("/contests/${contestId}/register").header("Authorization", auth(student.sessionToken!!))
-        ).andExpect(status().isConflict)
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        check(objectMapper.readValue(duplicate, RegistrationResponse::class.java).success)
     }
 
     @Test

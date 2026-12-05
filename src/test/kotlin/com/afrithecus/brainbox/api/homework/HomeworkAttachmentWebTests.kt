@@ -1,12 +1,17 @@
 package com.afrithecus.brainbox.api.homework
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
+import com.afrithecus.brainbox.api.classes.entity.TeacherAssignmentSource
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
 import com.afrithecus.brainbox.api.homework.web.HomeworkPayload
 import com.afrithecus.brainbox.api.homework.web.HomeworkUpsertRequest
+import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.media.MediaUploadResponsePayload
 import org.junit.jupiter.api.Test
@@ -39,7 +44,9 @@ class HomeworkAttachmentWebTests(
     @Autowired private val mockMvc: MockMvc,
     @Autowired private val objectMapper: ObjectMapper,
     @Autowired private val userRepository: UserRepository,
+    @Autowired private val schoolRepository: SchoolRepository,
     @Autowired private val classRepository: TeacherClassRepository,
+    @Autowired private val subjectAssignments: TeacherClassSubjectRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
 
@@ -91,13 +98,29 @@ class HomeworkAttachmentWebTests(
 
     @Test
     fun `practice paper review requires a paper code and round-trips it`() {
+        val school = schoolRepository.save(SchoolEntity().apply {
+            name = "Attachment School"
+            isActive = true
+        })
         val teacher = newUser("0779500000", "attach.teacher@test", Role.TEACHER)
+        teacher.schoolId = school.id
+        userRepository.save(teacher)
         val token = login("attach.teacher@test")
         val clazz = classRepository.save(TeacherClassEntity().apply {
             teacherUserId = teacher.id
+            this.schoolId = school.id
             name = "Form 3 East"
             gradeLevel = "Form 3"
             subject = "Mathematics"
+        })
+        // MC-SUBJ-04: ownership alone does not grant subject authoring.
+        subjectAssignments.save(TeacherClassSubjectEntity().apply {
+            schoolId = school.id
+            teacherId = teacher.id
+            classId = clazz.id
+            subjectCode = "mat"
+            assignedBy = teacher.id
+            source = TeacherAssignmentSource.TEACHER
         })
 
         // missing paper code is rejected

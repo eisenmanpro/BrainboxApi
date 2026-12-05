@@ -14,6 +14,8 @@ interface ContestSubmissionRepository : JpaRepository<ContestSubmissionEntity, U
 
     fun findAllByUserId(userId: UUID): List<ContestSubmissionEntity>
 
+    fun countByContestId(contestId: UUID): Long
+
     /** Students who beat this score; +1 gives the user's rank among participants. */
     @Query(
         """

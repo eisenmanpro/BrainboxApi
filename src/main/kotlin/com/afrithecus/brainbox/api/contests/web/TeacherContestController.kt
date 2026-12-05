@@ -83,5 +83,6 @@ class TeacherContestController(private val authoring: ContestAuthoringService) {
     fun publishResults(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable id: String,
-    ): ContestPayload = authoring.publishResultsTeacher(id, currentUser.userId)
+        @RequestParam(required = false) force: Boolean = false,
+    ): ContestPayload = authoring.publishResultsTeacher(id, currentUser.userId, force)
 }

@@ -117,7 +117,12 @@ class AchievementsService(
         return contestSubmissionRepository.findAllByUserId(userId).sortedByDescending { it.submittedAt }
             .mapNotNull { submission ->
                 val contest = contestRepository.findById(submission.contestId).orElse(null) ?: return@mapNotNull null
-                val rank = (contestSubmissionRepository.countStrictlyBetter(contest.id, submission.score) + 1).toInt()
+                val published = contest.resultsPublishedAt != null
+                val rank = if (published) {
+                    (contestSubmissionRepository.countStrictlyBetter(contest.id, submission.score) + 1).toInt()
+                } else {
+                    0
+                }
                 val registered = contestRegistrationRepository.countByContestId(contest.id).toInt()
                 val participants = if (registered > 0) registered else contestSubmissionRepository.findAllByContestId(contest.id).size
                 ContestHistoryEntryPayload(
@@ -129,7 +134,8 @@ class AchievementsService(
                     rank = rank,
                     totalParticipants = participants,
                     date = submission.submittedAt.toEpochMilli(),
-                    prizeWon = if (rank <= 3) contest.prize else null,
+                    prizeWon = if (published && rank in 1..3) contest.prize else null,
+                    resultsPublished = published,
                 )
             }
     }
@@ -360,8 +366,11 @@ class AchievementsService(
         val projectApproved = cbcProjectRepository.findAllByStudentIdOrderByCreatedAtDesc(userId)
             .any { it.status == ProjectStatus.APPROVED || it.status == ProjectStatus.FEATURED }
         val submissionsForContest = contestSubmissionRepository.findAllByUserId(userId)
-        val contestsWon = submissionsForContest.count {
-            contestSubmissionRepository.countStrictlyBetter(it.contestId, it.score) == 0L
+        val contestsById = contestRepository.findAllById(submissionsForContest.map { it.contestId }).associateBy { it.id }
+        val contestsWon = submissionsForContest.count { submission ->
+            val contest = contestsById[submission.contestId]
+            contest != null && contest.resultsPublishedAt != null &&
+                contestSubmissionRepository.countStrictlyBetter(submission.contestId, submission.score) == 0L
         }
         val xpRow = userAchievementsRepository.findByUserId(userId)
         val rank = xpRow?.let { (userAchievementsRepository.countByTotalXpGreaterThan(it.totalXp) + 1).toInt() } ?: 0
@@ -436,8 +445,13 @@ class AchievementsService(
         val rank = (userAchievementsRepository.countByTotalXpGreaterThan(xp) + 1).toInt()
         val total = userAchievementsRepository.count().coerceAtLeast(1).toInt()
         val contestsParticipated = contestRegistrationRepository.findAllByStudentId(userId).size
-        val contestsWon = contestSubmissionRepository.findAllByUserId(userId)
-            .count { contestSubmissionRepository.countStrictlyBetter(it.contestId, it.score) == 0L }
+        val summarySubmissions = contestSubmissionRepository.findAllByUserId(userId)
+        val summaryContests = contestRepository.findAllById(summarySubmissions.map { it.contestId }).associateBy { it.id }
+        val contestsWon = summarySubmissions.count { submission ->
+            val contest = summaryContests[submission.contestId]
+            contest != null && contest.resultsPublishedAt != null &&
+                contestSubmissionRepository.countStrictlyBetter(submission.contestId, submission.score) == 0L
+        }
         val overall = masteryService.overallScore(userId)
         return UserAchievementsPayload(
             userId = userId.toString(),

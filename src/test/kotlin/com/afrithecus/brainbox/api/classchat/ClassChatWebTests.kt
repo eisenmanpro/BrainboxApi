@@ -295,7 +295,7 @@ class ClassChatWebTests(
             Array<GroupTeacherPayload>::class.java,
         )
         check(teachers.single().teacherId == f.teacher.id.toString())
-        check(teachers.single().grade == 8)
+        check(teachers.single().grade == 11)
         check(teachers.single().subject == "Science")
 
         // graded homework becomes a gradebook contribution

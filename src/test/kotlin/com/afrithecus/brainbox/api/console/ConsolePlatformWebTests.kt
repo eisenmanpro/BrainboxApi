@@ -181,7 +181,7 @@ class ConsolePlatformWebTests(
                         ),
                     ),
                 )
-        ).andExpect(status().isUnauthorized)
+        ).andExpect(status().isForbidden)
 
         val reset = objectMapper.readValue(
             mockMvc.perform(
@@ -199,7 +199,7 @@ class ConsolePlatformWebTests(
                         mapOf("identifier" to reset.identifier, "password" to reset.temporaryPassword),
                     ),
                 )
-        ).andExpect(status().isUnauthorized)
+        ).andExpect(status().isForbidden)
         mockMvc.perform(
             post("/admin/console/users/${teacher.user.userId}/active").header("Authorization", auth(ownerToken))
                 .contentType(MediaType.APPLICATION_JSON).content("""{"active":true}""")
@@ -260,7 +260,7 @@ class ConsolePlatformWebTests(
                         """"schoolId":"${school.schoolId}","gradeLevel":"Grade 6","phoneNumber":"0755080203"}""",
                 )
         ).andExpect(status().isConflict).andReturn().response.contentAsString
-        check(duplicate.contains("already has a grade coordinator")) { "got " + duplicate }
+        check(duplicate.contains("already has a coordinator")) { "got " + duplicate }
     }
 
     @Test

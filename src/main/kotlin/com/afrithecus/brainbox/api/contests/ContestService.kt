@@ -63,7 +63,8 @@ class ContestService(
         if (!visibleTo(user, contest)) throw notFound("Contest not found")
         val base = authoring.toPayload(contest, includeQuestions = false, includeKeys = false)
         val registered = registrationRepository.findByStudentIdAndContestId(userId, contest.id) != null
-        val withUser = enrich(contest, userId)
+        val submission = submissionRepository.findByUserIdAndContestId(userId, contest.id)
+        val published = contest.resultsPublishedAt != null
         val reveal = registered && authoring.statusOf(contest) == ContestStatus.ONGOING && user.role == Role.STUDENT
         return base.copy(
             questions = if (reveal) {
@@ -71,16 +72,19 @@ class ContestService(
             } else {
                 null
             },
-            isUserRegistered = withUser.isUserRegistered,
-            userRank = withUser.userRank,
-            userScore = withUser.userScore,
-            registeredCount = withUser.registeredCount,
+            isUserRegistered = registered,
+            userRank = submission?.takeIf { published }?.let {
+                submissionRepository.countStrictlyBetter(contest.id, it.score).toInt() + 1
+            },
+            userScore = submission?.score,
         )
     }
 
     @Transactional
     fun register(userId: UUID, contestIdRaw: String): RegistrationResponse {
-        val contest = findPublished(contestIdRaw)
+        // Lock the contest row before the capacity check so two concurrent registrations cannot
+        // both observe the last seat and oversubscribe a capped contest.
+        val contest = findPublishedForUpdate(contestIdRaw)
         val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
         if (user.role != Role.STUDENT) {
             throw ApiException(
@@ -109,8 +113,9 @@ class ContestService(
         if (authoring.statusOf(contest) != ContestStatus.UPCOMING) {
             throw conflict("Contest registration is closed")
         }
-        if (registrationRepository.findByStudentIdAndContestId(userId, contest.id) != null) {
-            throw conflict("Already registered for this contest")
+        registrationRepository.findByStudentIdAndContestId(userId, contest.id)?.let {
+            // A retried registration is idempotent: return the existing row instead of an error.
+            return RegistrationResponse(success = true, message = "Registered", registrationId = it.id.toString())
         }
         contest.maxParticipants?.let { max ->
             if (registrationRepository.countByContestId(contest.id) >= max) {
@@ -165,8 +170,14 @@ class ContestService(
         if (contest.resultsPublishedAt == null) {
             throw conflict("Results are not published yet")
         }
-        val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
-        if (!visibleTo(user, contest)) throw notFound("Contest not found")
+        val viewer = userRepository.findById(userId).orElseThrow { notFound("User not found") }
+        if (!visibleTo(viewer, contest)) throw notFound("Contest not found")
+        val participant = registrationRepository.findByStudentIdAndContestId(userId, contest.id) != null ||
+            submissionRepository.findByUserIdAndContestId(userId, contest.id) != null
+        // A cross-school contest exposes minors from other schools; only participants may read it.
+        if (contest.scope == ContestScope.GLOBAL && !participant) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "Join the contest to see the leaderboard")
+        }
         val ranked = submissionRepository.findAllByContestId(contest.id)
             .sortedWith(
                 compareByDescending<com.afrithecus.brainbox.api.contests.entity.ContestSubmissionEntity> { it.score }
@@ -175,14 +186,20 @@ class ContestService(
         var userEntry: com.afrithecus.brainbox.api.contests.web.LeaderboardEntry? = null
         var previousScore: Int? = null
         var currentRank = 0
-        val entries = ranked.mapIndexed { index, submission ->
+        val entries = mutableListOf<com.afrithecus.brainbox.api.contests.web.LeaderboardEntry>()
+        ranked.forEachIndexed { index, submission ->
             if (previousScore != submission.score) {
                 currentRank = index + 1
                 previousScore = submission.score
             }
-            val user = userRepository.findById(submission.userId).orElse(null)
-            val name = user?.name ?: "Student"
-            val schoolName = user?.schoolId?.let { schoolRepository.findById(it).orElse(null)?.name }
+            val participantUser = userRepository.findById(submission.userId).orElse(null)
+            val sameSchool = viewer.schoolId != null && viewer.schoolId == participantUser?.schoolId
+            val name = when {
+                participantUser == null -> "Student"
+                contest.scope == ContestScope.GLOBAL && !sameSchool -> maskName(participantUser.name)
+                else -> participantUser.name
+            }
+            val schoolName = participantUser?.schoolId?.let { schoolRepository.findById(it).orElse(null)?.name }
             val entry = com.afrithecus.brainbox.api.contests.web.LeaderboardEntry(
                 rank = currentRank,
                 studentName = name,
@@ -190,16 +207,26 @@ class ContestService(
                 schoolName = schoolName,
             )
             if (submission.userId == userId) userEntry = entry
-            entry
+            // The learner payload is a podium, not the full list; ties at third may add rows.
+            if (currentRank <= 3 && entries.size < 10) entries += entry
         }
         return com.afrithecus.brainbox.api.contests.web.LeaderboardPayload(
             contestId = contest.id.toString(),
             entries = entries,
             userEntry = userEntry,
+            totalParticipants = ranked.size,
         )
     }
 
     // ------------------------------------------------------------ internals
+
+    /** "Elius Kimani" -> "Elius K." for a learner from another school. */
+    private fun maskName(raw: String?): String {
+        val parts = (raw ?: "Student").trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return "Student"
+        if (parts.size == 1) return parts.first()
+        return parts.first() + " " + parts.last().first().uppercaseChar() + "."
+    }
 
     private fun published(): List<ContestEntity> =
         contestRepository.findAllByLifecycle(ContestLifecycle.PUBLISHED)
@@ -209,22 +236,8 @@ class ContestService(
      * grade-filtered; SCHOOL/SCHOOL_GRADE additionally require the caller's school. If a contest has
      * no grade token it is treated as open (legacy rows), never as a different grade.
      */
-    private fun visibleTo(user: com.afrithecus.brainbox.api.identity.entity.UserEntity, contest: ContestEntity): Boolean {
-        val sameSchool = contest.scope == ContestScope.GLOBAL ||
-            (user.schoolId != null && user.schoolId == contest.schoolId)
-        if (!sameSchool) return false
-        val contestGrade = contest.grade.trim()
-        val userGrade = user.gradeLevel?.trim()
-        if (contestGrade.isEmpty()) return true
-        // A learner with no known grade cannot be proven eligible; do not leak a grade contest.
-        if (userGrade.isNullOrEmpty()) return false
-        return normaliseGrade(contestGrade) == normaliseGrade(userGrade)
-    }
-
-    private fun normaliseGrade(raw: String): String {
-        val digits = Regex("\\d+").find(raw)?.value
-        return digits ?: raw.trim().lowercase()
-    }
+    private fun visibleTo(user: com.afrithecus.brainbox.api.identity.entity.UserEntity, contest: ContestEntity): Boolean =
+        ContestVisibility.visibleTo(user, contest)
 
     private fun com.afrithecus.brainbox.api.contests.entity.ContestSubmissionEntity.toResultPayload(
         elapsedSeconds: Int,
@@ -252,6 +265,7 @@ class ContestService(
             answers = answers,
             resultsPublished = true,
             questionResults = questionResults,
+            autoSubmitted = autoSubmitted,
         )
     }
 
@@ -264,14 +278,25 @@ class ContestService(
         return contest
     }
 
+    private fun findPublishedForUpdate(raw: String): ContestEntity {
+        val id = runCatching { UUID.fromString(raw) }.getOrNull()
+            ?: throw invalidArgument("contest id is not a valid identifier")
+        val contest = contestRepository.findByIdForUpdate(id).orElse(null)
+            ?: throw notFound("Contest not found")
+        if (contest.lifecycle != ContestLifecycle.PUBLISHED) throw notFound("Contest not found")
+        return contest
+    }
+
     private fun enrich(contest: ContestEntity, userId: UUID): ContestPayload {
         val base = authoring.toPayload(contest, includeQuestions = false, includeKeys = false)
         val registered = registrationRepository.findByStudentIdAndContestId(userId, contest.id) != null
         val submission = submissionRepository.findByUserIdAndContestId(userId, contest.id)
+        // Rank is a result: it stays hidden until the author publishes results, on every surface.
+        val published = contest.resultsPublishedAt != null
         return base.copy(
             isUserRegistered = registered,
             userScore = submission?.score,
-            userRank = submission?.let {
+            userRank = submission?.takeIf { published }?.let {
                 submissionRepository.countStrictlyBetter(contest.id, it.score).toInt() + 1
             },
         )
