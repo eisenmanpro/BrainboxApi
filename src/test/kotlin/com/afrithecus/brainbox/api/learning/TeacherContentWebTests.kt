@@ -5,6 +5,7 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.web.ContentAnalyticsPayload
+import com.afrithecus.brainbox.api.learning.web.MaterialInsightPayload
 import com.afrithecus.brainbox.api.learning.web.MaterialUpdateRequest
 import com.afrithecus.brainbox.api.learning.web.MaterialVersionPayload
 import com.afrithecus.brainbox.api.learning.web.PublicMaterialPayload
@@ -14,6 +15,19 @@ import com.afrithecus.brainbox.api.learning.web.TeacherDocumentPayload
 import com.afrithecus.brainbox.api.learning.web.TeacherPostPayload
 import com.afrithecus.brainbox.api.media.entity.MediaUploadEntity
 import com.afrithecus.brainbox.api.media.repository.MediaUploadRepository
+import com.afrithecus.brainbox.api.classes.entity.ClassMembershipEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
+import com.afrithecus.brainbox.api.homework.entity.HomeworkEntity
+import com.afrithecus.brainbox.api.homework.entity.HomeworkSubmissionEntity
+import com.afrithecus.brainbox.api.homework.model.SubmissionStatus
+import com.afrithecus.brainbox.api.homework.repository.HomeworkRepository
+import com.afrithecus.brainbox.api.homework.repository.HomeworkSubmissionRepository
+import com.afrithecus.brainbox.api.learning.entity.LearningProgressEntity
+import com.afrithecus.brainbox.api.learning.entity.LearningViewEntity
+import com.afrithecus.brainbox.api.learning.repository.LearningProgressRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningViewRepository
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -44,6 +58,13 @@ class TeacherContentWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
     @Autowired private val mediaUploads: MediaUploadRepository,
+    @Autowired private val contentService: TeacherContentService,
+    @Autowired private val classRepository: TeacherClassRepository,
+    @Autowired private val memberships: ClassMembershipRepository,
+    @Autowired private val homework: HomeworkRepository,
+    @Autowired private val homeworkSubmissions: HomeworkSubmissionRepository,
+    @Autowired private val progress: LearningProgressRepository,
+    @Autowired private val views: LearningViewRepository,
 ) {
     private fun teacher(phone: String): UserEntity = userRepository.save(UserEntity().apply {
         phoneNumber = phone
@@ -144,6 +165,15 @@ class TeacherContentWebTests(
             ContentAnalyticsPayload::class.java,
         )
         check(analytics.views == 0 && analytics.engagementRate == 0.0)
+
+        val insight = read(
+            mockMvc.perform(get("/teacher/content/" + materialId + "/insights").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            MaterialInsightPayload::class.java,
+        )
+        check(insight.materialId == materialId)
+        check(insight.uniqueViewers == 0)
+        check(insight.sources.any { it.key == "LEARNING" })
 
         // Drafts upsert by client id and delete.
         val draft = TeacherContentDraftPayload(
@@ -519,5 +549,87 @@ class TeacherContentWebTests(
         check(own.isEmpty()) { "the caller's own material must not appear in the public library" }
     }
 
-}
 
+    @Test
+    fun `material insight composes homework and learning sources`() {
+        val teacher = teacher("0744000199")
+        val learner = learner("0744000200")
+        val classId = classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            name = "Grade 8 North"
+            gradeLevel = "Grade 8"
+            subject = "Mathematics"
+            isActive = true
+        }).id
+        memberships.save(ClassMembershipEntity().apply {
+            this.classId = classId
+            this.studentId = learner.id
+        })
+        val postId = UUID.randomUUID().toString()
+        val materialId = UUID.randomUUID().toString()
+        val post = contentService.createPost(teacher, TeacherPostPayload(
+            id = postId,
+            title = "Fractions lesson",
+            subject = "MATHEMATICS",
+            gradeLevel = "Grade 8",
+            description = "Fractions",
+            cbcStrand = "MAT-NUM",
+            scope = "GLOBAL",
+            visibility = "GLOBAL",
+            isPublished = true,
+        ))
+        contentService.updateMaterial(teacher, materialId, MaterialUpdateRequest(
+            post = post,
+            content = TeacherContentPayload(
+                id = materialId,
+                postId = postId,
+                type = "NOTES",
+                title = "Fractions",
+                content = "One half.",
+            ),
+        ))
+        contentService.publishMaterial(teacher, materialId, null)
+        homework.save(HomeworkEntity().apply {
+            id = "hw_insight_1"
+            this.classId = classId
+            teacherId = teacher.id
+            teacherName = teacher.name
+            title = "Fractions practice"
+            description = "Practice"
+            subject = "MATHEMATICS"
+            gradeLevel = 8
+            dueDate = java.time.Instant.now().plusSeconds(86_400)
+            relatedMaterialId = materialId
+            cbcStrandTag = "MAT-NUM"
+            isDraft = false
+            isActive = true
+        })
+        homeworkSubmissions.save(HomeworkSubmissionEntity().apply {
+            homeworkId = "hw_insight_1"
+            studentId = learner.id
+            status = SubmissionStatus.GRADED
+            grade = 80
+            cbcStrandTag = "MAT-NUM"
+        })
+        progress.save(LearningProgressEntity().apply {
+            userId = learner.id
+            this.postId = UUID.fromString(postId)
+            quizScore = 80
+            completed = true
+            lastViewedAt = java.time.Instant.now()
+        })
+        views.save(LearningViewEntity().apply {
+            this.postId = UUID.fromString(postId)
+            userId = learner.id
+            dayKey = "20261206"
+        })
+
+        val insight = contentService.insights(teacher, materialId)
+        check(insight.assignedLearners >= 1)
+        check(insight.uniqueViewers == 1)
+        check(insight.homeworkSubmissions == 1)
+        check(insight.homeworkAverage == 80.0)
+        check(insight.sources.any { it.key == "HOMEWORK" && it.count == 1 })
+        check(insight.cbcStrands.any { it.code == "MAT-NUM" && it.sampleSize == 1 && it.score == 80.0 })
+    }
+}

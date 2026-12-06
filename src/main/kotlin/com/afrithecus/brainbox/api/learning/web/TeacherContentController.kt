@@ -3,6 +3,7 @@ package com.afrithecus.brainbox.api.learning.web
 import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.learning.MaterialPathService
 import com.afrithecus.brainbox.api.learning.TeacherContentService
 import com.afrithecus.brainbox.api.learning.web.MaterialUsagePayload
 import com.afrithecus.brainbox.api.learning.web.MaterialVersionPayload
@@ -28,6 +29,7 @@ import org.springframework.web.multipart.MultipartFile
 @RequestMapping("/teacher")
 class TeacherContentController(
     private val service: TeacherContentService,
+    private val pathService: MaterialPathService,
     private val userRepository: UserRepository,
 ) {
     private fun teacher(current: CurrentUser) =
@@ -53,7 +55,14 @@ class TeacherContentController(
         @RequestParam(required = false) subject: String?,
         @RequestParam(required = false) gradeLevel: String?,
         @RequestParam(required = false) q: String?,
-    ): List<PublicMaterialPayload> = service.publicMaterials(teacher(currentUser), type, subject, gradeLevel, q)
+        @RequestParam(required = false) origin: String?,
+    ): List<PublicMaterialPayload> = service.publicMaterials(teacher(currentUser), type, subject, gradeLevel, q, origin)
+
+    @PostMapping("/content/public/{materialId}/adopt")
+    fun adoptPublicMaterial(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+    ): AdoptedPublicMaterialPayload = service.adoptPublicMaterial(teacher(currentUser), materialId)
 
     @PostMapping("/content/post")
     fun createPost(
@@ -191,4 +200,72 @@ class TeacherContentController(
         @PathVariable contentId: String,
         @RequestParam(required = false) teacherId: String?,
     ): ContentAnalyticsPayload = service.analytics(teacher(currentUser), contentId)
+
+    /** Composed, multi-source material insight (reach, outcomes, CBC, trends). */
+    @GetMapping("/content/{contentId}/insights")
+    fun insights(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable contentId: String,
+        @RequestParam(required = false) range: String?,
+    ): MaterialInsightPayload = service.insights(teacher(currentUser), contentId, range)
+
+    /** Server-owned library rollup over one activity window. */
+    @GetMapping("/content/insights/summary")
+    fun insightSummary(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @RequestParam(required = false) range: String?,
+    ): MaterialInsightSummaryPayload = service.insightSummary(teacher(currentUser), range)
+
+    /** Series, previous/next and prerequisite guidance for one material. */
+    @GetMapping("/content/{contentId}/path")
+    fun path(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable contentId: String,
+    ): MaterialPathPayload = pathService.pathForTeacher(teacher(currentUser), contentId)
+
+    @GetMapping("/content/series")
+    fun series(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+    ): List<MaterialSeriesPayload> = pathService.series(teacher(currentUser))
+
+    @PostMapping("/content/series")
+    fun createSeries(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @RequestBody request: MaterialSeriesUpsertRequest,
+    ): MaterialSeriesPayload = pathService.createSeries(teacher(currentUser), request)
+
+    @PutMapping("/content/series/{seriesId}")
+    fun updateSeries(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable seriesId: String,
+        @RequestBody request: MaterialSeriesUpsertRequest,
+    ): MaterialSeriesPayload = pathService.updateSeries(teacher(currentUser), seriesId, request)
+
+    @PostMapping("/content/series/{seriesId}/items")
+    fun addSeriesItem(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable seriesId: String,
+        @RequestBody request: MaterialSeriesItemRequest,
+    ): MaterialSeriesPayload = pathService.addItem(teacher(currentUser), seriesId, request)
+
+    @DeleteMapping("/content/series/{seriesId}/items/{materialId}")
+    fun removeSeriesItem(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable seriesId: String,
+        @PathVariable materialId: String,
+    ): MaterialSeriesPayload = pathService.removeItem(teacher(currentUser), seriesId, materialId)
+
+    @PostMapping("/content/{contentId}/prerequisites")
+    fun prerequisites(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable contentId: String,
+        @RequestBody request: MaterialPrerequisiteRequest,
+    ): MaterialPathPayload = pathService.setPrerequisites(teacher(currentUser), contentId, request)
+
+    /** Copy/derivation edges for this material (copiedFrom + own copies). */
+    @GetMapping("/content/{contentId}/lineage")
+    fun lineage(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable contentId: String,
+    ): MaterialLineagePayload = service.lineage(teacher(currentUser), contentId)
 }

@@ -153,6 +153,7 @@ class MaterialsService(
             pageCount = request.pageCount
             sizeBytes = request.sizeBytes
             this.scope = scope
+            visibility = com.afrithecus.brainbox.api.learning.model.MaterialVisibility.fromScope(scope)
             schoolId = request.schoolId?.takeIf { it.isNotBlank() }?.let { runCatching { UUID.fromString(it) }.getOrNull() }
             gradeLevel = request.gradeLevel?.trim()?.takeIf { it.isNotEmpty() }
             createdBy = authorUserId

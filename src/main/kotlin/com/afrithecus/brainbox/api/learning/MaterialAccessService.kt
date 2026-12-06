@@ -1,5 +1,6 @@
 package com.afrithecus.brainbox.api.learning
 
+import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMemberRepository
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.homework.entity.HomeworkEntity
 import com.afrithecus.brainbox.api.exams.model.ExamScope
@@ -11,6 +12,7 @@ import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
 import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
 import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
+import com.afrithecus.brainbox.api.learning.repository.MaterialShareGrantRepository
 import org.springframework.stereotype.Service
 import tools.jackson.databind.ObjectMapper
 
@@ -27,6 +29,8 @@ class MaterialAccessService(
     private val homework: HomeworkRepository,
     private val exams: ExamRepository,
     private val memberships: ClassMembershipRepository,
+    private val groupMembers: ClassGroupMemberRepository,
+    private val shareGrants: MaterialShareGrantRepository,
     private val mapper: ObjectMapper,
 ) {
 
@@ -41,9 +45,18 @@ class MaterialAccessService(
             )
         ) return true
 
-        if (post.visibility != MaterialVisibility.PRIVATE || user.role != Role.STUDENT) return false
         val materialIds = contents.findAllByPostIdOrderByOrderIndexAsc(post.id).map { it.id.toString() }
         if (materialIds.isEmpty()) return false
+
+        // A message/group share is a first-class access grant. It is checked for
+        // every role, including a teacher or parent recipient.
+        if (materialIds.any { shareGrants.existsByMaterialIdAndUserIdAndRevokedAtIsNull(it, user.id) }) return true
+        val groupIds = groupMembers.findAllByMemberId(user.id).map { it.groupId }.distinct()
+        if (groupIds.isNotEmpty() && materialIds.any { shareGrants.existsByMaterialIdAndGroupIdInAndRevokedAtIsNull(it, groupIds) }) return true
+        val classIds = memberships.findAllByStudentId(user.id).map { it.classId }.distinct()
+        if (classIds.isNotEmpty() && materialIds.any { shareGrants.existsByMaterialIdAndClassIdInAndRevokedAtIsNull(it, classIds) }) return true
+
+        if (post.visibility != MaterialVisibility.PRIVATE || user.role != Role.STUDENT) return false
         val fromHomework = homework.findAllByRelatedMaterialIdInAndIsDraftFalseAndIsActiveTrue(materialIds)
             .any { assignmentGrants(it, user) }
         if (fromHomework) return true

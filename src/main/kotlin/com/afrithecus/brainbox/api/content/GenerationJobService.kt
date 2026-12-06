@@ -53,6 +53,7 @@ class GenerationJobService(
         source: String = GenerationJobSource.USER,
         schoolId: UUID? = null,
         requestedBy: UUID? = null,
+        batchId: UUID? = null,
     ): GenerationJobEntity {
         val requestedSource = GenerationJobSource.normalize(source)
         val existing = generationJobs
@@ -66,6 +67,7 @@ class GenerationJobService(
         val job = existing ?: GenerationJobEntity()
         if (schoolId != null) job.schoolId = schoolId
         if (requestedBy != null) job.requestedBy = requestedBy
+        if (batchId != null) job.batchId = batchId
         job.generationKey = request.generationKey
         job.taskType = request.taskType
         job.conceptId = conceptId(request.conceptCode)

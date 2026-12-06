@@ -45,6 +45,7 @@ class ReviewService(
     private val contentUnits: ContentUnitRepository,
     private val users: UserRepository,
     private val moderationPolicy: ModerationPolicyService,
+    private val reviewPolicies: ContentReviewPolicyService,
     private val mapper: ObjectMapper,
     private val contentProjection: ContentProjectionService,
 ) {
@@ -126,7 +127,10 @@ class ReviewService(
         val rejections = all.count { it.decision == DECISION_REJECT }
         val distinctApprovers = approvals.map { it.reviewerId }.distinct().size
         val weightedApprovals = approvals.sumOf { it.weight }
-        val quorumRequired = moderationPolicy.quorumRequired()
+        val unitForPolicy = if (contentType == CONTENT_TYPE_UNIT) contentUnits.findById(contentId).orElse(null) else null
+        val quorumRequired = reviewPolicies
+            .effective(unitForPolicy?.taskType, unitForPolicy?.subject, unitForPolicy?.gradeLevel)
+            .quorumRequired
 
         val quorumMet = approvals.size >= quorumRequired && distinctApprovers >= MIN_DISTINCT_APPROVERS
         val state = when {
@@ -154,6 +158,8 @@ class ReviewService(
         outcome.autoApproved = false
         outcome.confidenceScore = null
         outcome.reviewerId = if (isResolved(state)) actorId else null
+        outcome.publishMode = if (state == STATE_REVIEWED) "HUMAN" else null
+        outcome.publishedBy = if (state == STATE_REVIEWED) actorId else null
         outcomes.save(outcome)
 
         if (contentType == CONTENT_TYPE_UNIT) {

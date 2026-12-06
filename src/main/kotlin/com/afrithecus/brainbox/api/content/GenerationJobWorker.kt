@@ -73,7 +73,7 @@ class GenerationJobWorker(
         if (sources.isEmpty()) return
         try {
             service.reclaimStale(properties.worker.staleRunSeconds)
-            processBatch(service.claim(properties.worker.batchSize, sources))
+            processBatch(service.claim(moderationPolicy.contentWorkerBatchSize(properties.worker.batchSize), sources))
         } catch (failure: Exception) {
             log.warn("generation worker poll failed: {}", failure.message)
         }

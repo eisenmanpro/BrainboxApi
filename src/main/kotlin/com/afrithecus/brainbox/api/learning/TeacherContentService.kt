@@ -22,6 +22,7 @@ import com.afrithecus.brainbox.api.learning.entity.MaterialVersionEntity
 import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
 import com.afrithecus.brainbox.api.learning.repository.MaterialVersionRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningContentSessionRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningProgressRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningViewRepository
 import com.afrithecus.brainbox.api.learning.repository.ReadableFileRepository
@@ -33,12 +34,17 @@ import com.afrithecus.brainbox.api.media.MediaPolicies
 import com.afrithecus.brainbox.api.media.MediaService
 import org.springframework.web.multipart.MultipartFile
 import com.afrithecus.brainbox.api.learning.web.ContentAnalyticsPayload
+import com.afrithecus.brainbox.api.learning.web.MaterialInsightPayload
+import com.afrithecus.brainbox.api.learning.web.MaterialInsightSummaryPayload
+import com.afrithecus.brainbox.api.learning.web.MaterialLineageItem
+import com.afrithecus.brainbox.api.learning.web.MaterialLineagePayload
 import com.afrithecus.brainbox.api.learning.web.MaterialUpdateRequest
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMessageRepository
 import com.afrithecus.brainbox.api.learning.web.MaterialUsageItem
 import com.afrithecus.brainbox.api.messaging.repository.MessageRepository
 import com.afrithecus.brainbox.api.learning.web.MaterialUsagePayload
 import com.afrithecus.brainbox.api.learning.web.MaterialVersionPayload
+import com.afrithecus.brainbox.api.learning.web.AdoptedPublicMaterialPayload
 import com.afrithecus.brainbox.api.learning.web.PublicMaterialPayload
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.learning.web.StudentEngagementPayload
@@ -65,6 +71,8 @@ class TeacherContentService(
     private val draftRepository: ContentDraftRepository,
     private val viewRepository: LearningViewRepository,
     private val progressRepository: LearningProgressRepository,
+    private val sessionRepository: LearningContentSessionRepository,
+    private val materialPathService: MaterialPathService,
     private val fileRepository: ReadableFileRepository,
     private val mediaService: MediaService,
     private val mediaUploads: com.afrithecus.brainbox.api.media.MediaUploadService,
@@ -77,6 +85,7 @@ class TeacherContentService(
     private val messageRepository: MessageRepository,
     private val groupMessageRepository: ClassGroupMessageRepository,
     private val versionRepository: MaterialVersionRepository,
+    private val materialInsightService: MaterialInsightService,
     private val mapper: ObjectMapper,
     private val clock: Clock,
 ) {
@@ -95,10 +104,11 @@ class TeacherContentService(
         val postIds = postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id).map { it.id }
         if (postIds.isEmpty()) return emptyList()
         val filter = type?.takeIf { it.isNotBlank() }?.let { materialType(it) }
-        return contentRepository.findAllByPostIdIn(postIds)
+        val rows = contentRepository.findAllByPostIdIn(postIds)
             .filter { filter == null || (it.contentTypeLabel ?: it.contentType.name) == filter }
             .sortedWith(compareBy({ it.postId }, { it.orderIndex }))
-            .map(::contentPayload)
+        val series = materialPathService.seriesMeta(teacher, rows.map { it.id })
+        return rows.map { contentPayload(it, series[it.id]) }
     }
 
     /**
@@ -114,50 +124,180 @@ class TeacherContentService(
         subject: String?,
         gradeLevel: String?,
         query: String?,
+        origin: String? = null,
+        includeOwnSchool: Boolean = false,
     ): List<PublicMaterialPayload> {
         requireTeacher(teacher)
         val wantedType = type?.takeIf { it.isNotBlank() }?.let { materialType(it) }
         val wantedSubject = subject?.trim()?.takeIf { it.isNotEmpty() }
         val wantedGrade = gradeLevel?.trim()?.takeIf { it.isNotEmpty() }
         val needle = query?.trim()?.takeIf { it.isNotEmpty() }
+        val wantedOrigin = origin?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        if (wantedOrigin != null && wantedOrigin !in setOf("PLATFORM", "COMMUNITY", "ALL")) {
+            throw invalidArgument("origin must be PLATFORM, COMMUNITY or ALL")
+        }
         val posts = postRepository.findAllByIsPublishedTrue()
             .filter { it.visibility == MaterialVisibility.GLOBAL && it.status == PUBLISHED }
-            .filter { it.createdBy != teacher.id }
-            .filter { teacher.schoolId == null || it.schoolId == null || it.schoolId != teacher.schoolId }
             .filter { wantedSubject == null || it.subject.contains(wantedSubject, ignoreCase = true) }
-            .filter { wantedGrade == null || (it.gradeLevel ?: "").contains(wantedGrade, ignoreCase = true) }
+            .filter { wantedGrade == null || gradeMatches(it.gradeLevel, wantedGrade) }
             .filter { needle == null || it.title.contains(needle, ignoreCase = true) ||
                 (it.description ?: "").contains(needle, ignoreCase = true) ||
                 (it.topic ?: "").contains(needle, ignoreCase = true) ||
                 it.subject.contains(needle, ignoreCase = true) }
         if (posts.isEmpty()) return emptyList()
         val postById = posts.associateBy { it.id }
-        val blocks = contentRepository.findAllByPostIdIn(posts.map { it.id })
-            .filter { wantedType == null || (it.contentTypeLabel ?: it.contentType.name) == wantedType }
+        val allBlocks = contentRepository.findAllByPostIdIn(posts.map { it.id })
+        val primaryByPost = allBlocks.groupBy { it.postId }.mapValues { (_, rows) -> rows.minByOrNull { it.orderIndex } }
+        val blockCounts = allBlocks.groupingBy { it.postId }.eachCount()
         val authorNames = userRepository.findAllById(posts.map { it.createdBy }.distinct()).associate { it.id to it.name }
         val schoolNames = schoolRepository.findAllById(posts.mapNotNull { it.schoolId }.distinct()).associate { it.id to it.name }
-        return blocks.mapNotNull { block ->
-            val post = postById[block.postId] ?: return@mapNotNull null
+        val ownContent = contentRepository.findAllByPostIdIn(
+            postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id).map { it.id }
+        )
+        val adoptedBySource = ownContent
+            .mapNotNull { block -> block.sourceMaterialId?.takeIf { it.isNotBlank() }?.let { it to block } }
+            .toMap()
+        val rows = posts.mapNotNull { post ->
+            val primary = primaryByPost[post.id] ?: return@mapNotNull null
+            if (wantedType != null && (primary.contentTypeLabel ?: primary.contentType.name) != wantedType) return@mapNotNull null
+            val provenance = provenanceService.of(post.id)
+            val isPlatform = provenance.generated && post.teacherId == null
+            val rowOrigin = if (isPlatform) "PLATFORM" else "COMMUNITY"
+            if (wantedOrigin != null && wantedOrigin != "ALL" && wantedOrigin != rowOrigin) return@mapNotNull null
+            if (rowOrigin == "COMMUNITY" && post.createdBy == teacher.id) return@mapNotNull null
+            if (rowOrigin == "COMMUNITY" && !includeOwnSchool && teacher.schoolId != null &&
+                post.schoolId != null && post.schoolId == teacher.schoolId) return@mapNotNull null
+            val adopted = adoptedBySource[primary.id.toString()]
             PublicMaterialPayload(
-                materialId = block.id.toString(),
+                materialId = primary.id.toString(),
                 postId = post.id.toString(),
-                type = block.contentTypeLabel ?: block.contentType.name,
-                title = block.title?.takeIf { it.isNotBlank() } ?: post.title,
+                type = primary.contentTypeLabel ?: primary.contentType.name,
+                title = post.title.ifBlank { primary.title ?: "Platform material" },
                 description = post.description.orEmpty(),
-                content = block.content.orEmpty(),
+                content = primary.content.orEmpty(),
                 subject = post.subject,
                 gradeLevel = post.gradeLevel.orEmpty(),
                 topic = post.topic.orEmpty(),
                 cbcStrand = post.cbcStrand,
                 cbcSubStrand = post.cbcSubStrand,
-                durationMinutes = block.durationMinutes,
-                thumbnailUrl = block.thumbnailUrl ?: post.imageUrl,
-                metadata = block.metadata,
+                durationMinutes = primary.durationMinutes,
+                thumbnailUrl = primary.thumbnailUrl ?: post.imageUrl,
+                metadata = primary.metadata,
                 schoolName = post.schoolId?.let { schoolNames[it] }.orEmpty(),
-                authorName = authorNames[post.createdBy].orEmpty(),
+                authorName = if (rowOrigin == "PLATFORM") "BrainBox Study Team" else authorNames[post.createdBy].orEmpty(),
                 createdAt = post.createdAt.toEpochMilli(),
+                origin = rowOrigin,
+                generated = provenance.generated,
+                reviewState = provenance.reviewState,
+                blockCount = blockCounts[post.id] ?: 1,
+                adopted = adopted != null,
+                adoptedMaterialId = adopted?.id?.toString(),
             )
-        }.sortedByDescending { it.createdAt }
+        }.sortedWith(compareByDescending<PublicMaterialPayload> { it.origin == "PLATFORM" }.thenByDescending { it.createdAt })
+        return rows
+    }
+
+    /**
+     * Adopts a public/platform material as a private teacher working copy. Copies
+     * the whole post and every ordered block, preserves metadata/quiz keys/media,
+     * and records lineage through source_material_id. Idempotent per teacher.
+     */
+    @Transactional
+    fun adoptPublicMaterial(teacher: UserEntity, materialIdRaw: String): AdoptedPublicMaterialPayload {
+        requireTeacher(teacher)
+        val materialId = runCatching { UUID.fromString(materialIdRaw.trim()) }.getOrNull()
+            ?: throw invalidArgument("material id is not a valid identifier")
+        val sourceBlock = contentRepository.findById(materialId).orElse(null)
+            ?: throw notFound("Material not found")
+        val sourcePost = postRepository.findById(sourceBlock.postId).orElse(null)
+            ?: throw notFound("Material not found")
+        if (!sourcePost.isPublished || sourcePost.status != PUBLISHED || sourcePost.visibility != MaterialVisibility.GLOBAL) {
+            throw notFound("Material not found")
+        }
+        val already = contentRepository.findAllBySourceMaterialId(materialId.toString())
+            .firstOrNull { block -> postRepository.findById(block.postId).orElse(null)?.createdBy == teacher.id }
+        if (already != null) {
+            val post = postRepository.findById(already.postId).orElseThrow { notFound("Copied material not found") }
+            val count = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id).size
+            return AdoptedPublicMaterialPayload(
+                postId = post.id.toString(),
+                materialId = already.id.toString(),
+                title = post.title,
+                blockCount = count,
+                duplicate = true,
+                adoptedFromMaterialId = materialId.toString(),
+            )
+        }
+        val newPost = LearningPostEntity().apply {
+            id = UUID.randomUUID()
+            title = sourcePost.title
+            subject = sourcePost.subject
+            topic = sourcePost.topic
+            subtopic = sourcePost.subtopic
+            imageUrl = sourcePost.imageUrl
+            description = sourcePost.description
+            estimatedMinutes = sourcePost.estimatedMinutes
+            difficulty = sourcePost.difficulty
+            tags = sourcePost.tags
+            gradeLevel = sourcePost.gradeLevel
+            cbcStrand = sourcePost.cbcStrand
+            cbcSubStrand = sourcePost.cbcSubStrand
+            customSubjectName = sourcePost.customSubjectName
+            scope = LearningScope.SCHOOL_GRADE_CLASS
+            visibility = MaterialVisibility.PRIVATE
+            schoolId = teacher.schoolId
+            teacherId = teacher.id
+            createdBy = teacher.id
+            status = PUBLISHED
+            isPublished = true
+            publishAt = null
+            updatedAt = clock.instant()
+        }
+        postRepository.save(newPost)
+        val sourceBlocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(sourcePost.id)
+        val copies = sourceBlocks.mapIndexed { index, source ->
+            val metadata = source.metadata?.let { raw ->
+                runCatching {
+                    val node = mapper.readTree(raw)
+                    if (node is tools.jackson.databind.node.ObjectNode) {
+                        node.put("sourceMaterialId", materialId.toString())
+                        node.put("sourcePostId", sourcePost.id.toString())
+                        node.put("sourceOrigin", if (provenanceService.of(sourcePost.id).generated) "PLATFORM" else "COMMUNITY")
+                        mapper.writeValueAsString(node)
+                    } else raw
+                }.getOrElse { raw }
+            }
+            LearningContentEntity().apply {
+                id = UUID.randomUUID()
+                postId = newPost.id
+                contentType = source.contentType
+                contentTypeLabel = source.contentTypeLabel
+                title = source.title
+                content = source.content
+                durationMinutes = source.durationMinutes
+                orderIndex = source.orderIndex
+                thumbnailUrl = source.thumbnailUrl
+                this.metadata = metadata
+                sourceMaterialId = materialId.toString()
+            }
+        }
+        contentRepository.saveAll(copies)
+        val primary = copies.minByOrNull { it.orderIndex } ?: throw notFound("Copied material has no blocks")
+        return AdoptedPublicMaterialPayload(
+            postId = newPost.id.toString(),
+            materialId = primary.id.toString(),
+            title = newPost.title,
+            blockCount = copies.size,
+            duplicate = false,
+            adoptedFromMaterialId = materialId.toString(),
+        )
+    }
+
+    private fun gradeMatches(raw: String?, wanted: String): Boolean {
+        if (raw.isNullOrBlank()) return true
+        val a = raw.filter { it.isDigit() }.take(2)
+        val b = wanted.filter { it.isDigit() }.take(2)
+        return if (a.isNotEmpty() && b.isNotEmpty()) a == b else raw.contains(wanted, ignoreCase = true)
     }
 
     /** Upserts a post by its client id (a UUID); a replayed create converges. */
@@ -588,31 +728,102 @@ class TeacherContentService(
         requireTeacher(teacher)
         val content = ownContent(teacher, contentIdRaw)
         val postId = content.postId
-        val views = viewRepository.countByPostId(postId).toInt()
+        val viewRows = viewRepository.findAllByPostId(postId)
+        val viewDays = viewRows.size
+        val uniqueViewers = viewRows.map { it.userId }.distinct().size
         val progress = progressRepository.findAllByPostId(postId)
         val completions = progress.count { it.completed }
-        val students = userRepository.findAllById(progress.map { it.userId }).associateBy { it.id }
+        val progressByUser = progress.associateBy { it.userId }
+        val sessions = sessionRepository.findAllByPostId(postId)
+        val timeByUser = sessions.groupBy { it.userId }
+            .mapValues { (_, rows) -> rows.sumOf { it.activeSeconds.toLong() } }
+        val timeTrackedLearners = timeByUser.count { it.value > 0 }
+        val trackedAverage = if (timeTrackedLearners == 0) null else
+            round2(timeByUser.values.filter { it > 0 }.average())
+        val viewerIds = (viewRows.map { it.userId } + progress.map { it.userId } + sessions.map { it.userId }).distinct()
+        val students = userRepository.findAllById(viewerIds).associateBy { it.id }
         val scores = progress.mapNotNull { it.quizScore.takeIf { s -> s >= 0 }?.toDouble() }
         return ContentAnalyticsPayload(
             contentId = content.id.toString(),
-            views = views,
+            views = viewDays,
             completions = completions,
-            // Per-user time-on-content is not tracked server-side yet.
-            averageTimeSpentSeconds = 0,
+            averageTimeSpentSeconds = (trackedAverage ?: 0.0).toLong(),
             averageQuizScore = if (scores.isEmpty()) null else (scores.average() * 100).toInt() / 100.0,
-            engagementRate = if (views == 0) 0.0 else ((completions * 10000 / views) / 100.0),
-            studentEngagement = progress.mapNotNull { row ->
-                val student = students[row.userId] ?: return@mapNotNull null
+            engagementRate = if (uniqueViewers == 0) 0.0 else ((completions * 10000 / uniqueViewers) / 100.0),
+            studentEngagement = viewerIds.mapNotNull { userId ->
+                val student = students[userId] ?: return@mapNotNull null
+                val row = progressByUser[userId]
                 StudentEngagementPayload(
-                    studentId = row.userId.toString(),
+                    studentId = userId.toString(),
                     studentName = student.name,
-                    status = if (row.completed) "COMPLETED" else "VIEWED",
-                    timeSpentSeconds = 0,
-                    lastAccessedAt = row.lastViewedAt.toEpochMilli(),
-                    quizScore = row.quizScore.takeIf { it >= 0 },
+                    status = if (row?.completed == true) "COMPLETED" else "VIEWED",
+                    timeSpentSeconds = timeByUser[userId] ?: 0L,
+                    lastAccessedAt = row?.lastViewedAt?.toEpochMilli()
+                        ?: viewRows.filter { it.userId == userId }.maxOfOrNull { it.createdAt.toEpochMilli() }
+                        ?: sessions.filter { it.userId == userId }.maxOfOrNull { it.endedAt.toEpochMilli() }
+                        ?: 0L,
+                    quizScore = row?.quizScore?.takeIf { it >= 0 },
                 )
             }.sortedByDescending { it.lastAccessedAt },
+            uniqueViewers = uniqueViewers,
+            viewDays = viewDays,
+            timeTracked = timeTrackedLearners > 0,
+            timeTrackedLearners = timeTrackedLearners,
+            totalTimeSpentSeconds = timeByUser.values.sum(),
         )
+    }
+
+    @Transactional(readOnly = true)
+    fun lineage(teacher: UserEntity, contentIdRaw: String): MaterialLineagePayload {
+        requireTeacher(teacher)
+        val content = ownContent(teacher, contentIdRaw)
+        val blocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(content.postId)
+        val sourceIds = blocks.mapNotNull { it.sourceMaterialId?.takeIf { id -> id.isNotBlank() } }.distinct()
+        val copiedFrom = sourceIds.firstOrNull()?.let { sourceId ->
+            val sourceBlock = runCatching { UUID.fromString(sourceId) }.getOrNull()
+                ?.let { contentRepository.findById(it).orElse(null) }
+                ?: return@let null
+            val sourcePost = postRepository.findById(sourceBlock.postId).orElse(null) ?: return@let null
+            MaterialLineageItem(
+                materialId = sourceBlock.id.toString(),
+                postId = sourcePost.id.toString(),
+                title = sourcePost.title,
+                authorName = userRepository.findById(sourcePost.createdBy).orElse(null)?.name.orEmpty(),
+                createdAt = sourcePost.createdAt.toEpochMilli(),
+            )
+        }
+        val copies = contentRepository.findAllBySourceMaterialId(content.id.toString())
+            .mapNotNull { block ->
+                val post = postRepository.findById(block.postId).orElse(null) ?: return@mapNotNull null
+                if (post.createdBy != teacher.id) return@mapNotNull null
+                MaterialLineageItem(
+                    materialId = block.id.toString(),
+                    postId = post.id.toString(),
+                    title = post.title,
+                    authorName = userRepository.findById(post.createdBy).orElse(null)?.name.orEmpty(),
+                    createdAt = post.createdAt.toEpochMilli(),
+                )
+            }
+            .sortedByDescending { it.createdAt }
+        return MaterialLineagePayload(
+            materialId = content.id.toString(),
+            copiedFrom = copiedFrom,
+            copies = copies,
+        )
+    }
+
+    @Transactional(readOnly = true)
+    fun insights(teacher: UserEntity, contentIdRaw: String, range: String? = null): MaterialInsightPayload {
+        requireTeacher(teacher)
+        val content = ownContent(teacher, contentIdRaw)
+        val post = postRepository.findById(content.postId).orElseThrow { notFound("Post not found") }
+        return materialInsightService.insight(teacher, content, post, range ?: "8w")
+    }
+
+    @Transactional(readOnly = true)
+    fun insightSummary(teacher: UserEntity, range: String? = null): MaterialInsightSummaryPayload {
+        requireTeacher(teacher)
+        return materialInsightService.summary(teacher, range ?: "8w")
     }
 
     // ---------------------------------------------------------------- mapping
@@ -654,6 +865,9 @@ class TeacherContentService(
         entity.orderIndex = payload.orderIndex
         entity.thumbnailUrl = payload.thumbnailUrl
         entity.metadata = payload.metadata
+        entity.sourceMaterialId = payload.metadata?.let { raw ->
+            runCatching { mapper.readTree(raw).get("sourceMaterialId")?.asString() }.getOrNull()
+        }?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     private fun postPayload(entity: LearningPostEntity, authorName: String) = TeacherPostPayload(
@@ -685,7 +899,7 @@ class TeacherContentService(
         status = effectiveStatus(entity),
     )
 
-    private fun contentPayload(entity: LearningContentEntity) = TeacherContentPayload(
+    private fun contentPayload(entity: LearningContentEntity, series: MaterialPathService.SeriesMeta? = null) = TeacherContentPayload(
         id = entity.id.toString(),
         postId = entity.postId.toString(),
         type = entity.contentTypeLabel ?: entity.contentType.name,
@@ -695,6 +909,10 @@ class TeacherContentService(
         orderIndex = entity.orderIndex,
         thumbnailUrl = entity.thumbnailUrl,
         metadata = entity.metadata,
+        seriesId = series?.seriesId,
+        seriesTitle = series?.title,
+        seriesPosition = series?.position,
+        seriesTotal = series?.total,
     )
 
     private fun draftPayload(entity: ContentDraftEntity) = TeacherContentDraftPayload(
@@ -742,6 +960,8 @@ class TeacherContentService(
         "DIAGRAM" -> ContentType.DIAGRAM
         else -> ContentType.DOCUMENT
     }
+
+    private fun round2(value: Double): Double = kotlin.math.round(value * 100) / 100
 
     private fun requireTeacher(user: UserEntity) {
         if (user.role != Role.TEACHER) throw ApiException(ApiErrorCode.FORBIDDEN, "Teacher access only")

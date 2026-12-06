@@ -57,7 +57,38 @@ interface ContentUnitRepository : JpaRepository<ContentUnitEntity, UUID> {
         pageable: Pageable,
     ): List<ContentUnitEntity>
 
+    /** Admin generation query: units filtered by content type, review state, scope and batch. */
+    @Query(
+        "SELECT u FROM ContentUnitEntity u WHERE " +
+            "(:taskType IS NULL OR u.taskType = :taskType) AND " +
+            "(:reviewState IS NULL OR u.reviewState = :reviewState) AND " +
+            "(:subject IS NULL OR LOWER(u.subject) = LOWER(:subject)) AND " +
+            "(:grade IS NULL OR u.gradeLevel = :grade) AND " +
+            "(:scope IS NULL OR u.scope = :scope) AND " +
+            "(:batchId IS NULL OR u.batchId = :batchId) AND " +
+            "(:provenance IS NULL OR u.provenance = :provenance) AND " +
+            "(:after IS NULL OR u.createdAt > :after) " +
+            "ORDER BY u.createdAt DESC"
+    )
+    fun searchAdmin(
+        @Param("taskType") taskType: String?,
+        @Param("reviewState") reviewState: String?,
+        @Param("subject") subject: String?,
+        @Param("grade") grade: String?,
+        @Param("scope") scope: com.afrithecus.brainbox.api.learning.model.LearningScope?,
+        @Param("batchId") batchId: UUID?,
+        @Param("provenance") provenance: String?,
+        @Param("after") after: Instant?,
+        pageable: Pageable,
+    ): List<ContentUnitEntity>
+
     /** O1 summary: the machine exception queue, i.e. units still UNREVIEWED created in [from, to). */
+    fun countByReviewState(reviewState: String): Long
+
+    fun countByReviewStateAndStatus(reviewState: String, status: String): Long
+
+    fun countByBatchId(batchId: UUID): Long
+
     fun countByReviewStateAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
         reviewState: String,
         from: Instant,

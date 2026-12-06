@@ -66,10 +66,13 @@ data class ContentBatchRequest(
     val standardVersion: String = CONTENT_BATCH_DEFAULT_STANDARD_VERSION,
     val limit: Int = CONTENT_BATCH_DEFAULT_LIMIT,
     val practicePapers: Int = CONTENT_BATCH_DEFAULT_PRACTICE_PAPERS,
+    /** GLOBAL (default), SCHOOL or SCHOOL_GRADE_CLASS; projection inherits it. */
+    val scope: String = "GLOBAL",
 )
 
 /** What one batch call did, so an operator or the startup log can size and audit it. */
 data class ContentBatchSummary(
+    val batchId: String? = null,
     val subject: String?,
     val gradeLevel: String,
     val taskTypes: List<String>,

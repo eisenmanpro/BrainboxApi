@@ -12,6 +12,7 @@ import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.MaterialReferenceService
+import com.afrithecus.brainbox.api.learning.MaterialShareGrantService
 import com.afrithecus.brainbox.api.messaging.entity.MessageEntity
 import com.afrithecus.brainbox.api.messaging.model.AudienceType
 import com.afrithecus.brainbox.api.messaging.model.Folder
@@ -61,6 +62,7 @@ class MessagingService(
     private val mapper: ObjectMapper,
     private val clock: Clock,
     private val materialReferences: MaterialReferenceService,
+    private val materialShareGrants: MaterialShareGrantService,
 ) {
     private companion object {
         val MESSAGE_CATEGORIES = setOf("GENERAL", "ACADEMIC", "ADMIN", "SUPPORT", "COUNSELING")
@@ -88,9 +90,17 @@ class MessagingService(
         val threadId = resolveThreadId(msgGroup, request.parentMessageId)
         val category = normalizeCategory(request.category)
         val relatedMaterialId = materialReferences.normalize(sender, request.relatedMaterialId)
-        val sent = saveRow(msgGroup, sender.id, recipient.id, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = request.priority, relatedMaterialId = relatedMaterialId)
-        saveRow(msgGroup, sender.id, recipient.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = request.priority, relatedMaterialId = relatedMaterialId)
-        notifyRecipients(sender, listOf(recipient), threadId, sent.id, request.subject, request.body)
+        if (request.body.isBlank() && request.attachments.isNullOrEmpty() && relatedMaterialId == null) {
+            throw invalidArgument("A message needs text, an attachment or a shared material")
+        }
+        val messageSubject = request.subject?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (relatedMaterialId != null) "Shared learning material" else null
+        val sent = saveRow(msgGroup, sender.id, recipient.id, messageSubject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = request.priority, relatedMaterialId = relatedMaterialId)
+        saveRow(msgGroup, sender.id, recipient.id, messageSubject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = request.priority, relatedMaterialId = relatedMaterialId)
+        if (relatedMaterialId != null) {
+            materialShareGrants.grantToUsers(relatedMaterialId, listOf(recipient.id), sent.id.toString(), "MESSAGE")
+        }
+        notifyRecipients(sender, listOf(recipient), threadId, sent.id, messageSubject, request.body)
         return toPayload(sent, sender, recipient, statusOf(sent, emptyMap()))
     }
 
@@ -106,33 +116,47 @@ class MessagingService(
         val category = normalizeCategory(request.category)
         val priority = request.priority
         val relatedMaterialId = materialReferences.normalize(teacher, request.relatedMaterialId)
+        if (request.body.isBlank() && request.attachments.isNullOrEmpty() && relatedMaterialId == null) {
+            throw invalidArgument("A message needs text, an attachment or a shared material")
+        }
+        val messageSubject = request.subject?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (relatedMaterialId != null) "Shared learning material" else null
 
         when (audience) {
             AudienceType.INDIVIDUAL -> {
                 val recipient = request.recipientId?.let { resolveUser(it, "recipientId") }
                     ?: throw invalidArgument("recipientId is required for INDIVIDUAL")
                 assertCanMessage(teacher, recipient)
-                val sent = saveRow(msgGroup, teacher.id, recipient.id, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
-                saveRow(msgGroup, teacher.id, recipient.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
-                notifyRecipients(teacher, listOf(recipient), threadId, sent.id, request.subject, request.body)
+                val sent = saveRow(msgGroup, teacher.id, recipient.id, messageSubject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
+                saveRow(msgGroup, teacher.id, recipient.id, messageSubject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
+                if (relatedMaterialId != null) {
+                    materialShareGrants.grantToUsers(relatedMaterialId, listOf(recipient.id), sent.id.toString(), "MESSAGE")
+                }
+                notifyRecipients(teacher, listOf(recipient), threadId, sent.id, messageSubject, request.body)
                 return toPayload(sent, teacher, recipient, statusOf(sent, emptyMap()))
             }
             AudienceType.CLASS -> {
                 val students = rosterOfOwnedClass(teacher, request.audienceId)
-                val sent = saveRow(msgGroup, teacher.id, null, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
+                val sent = saveRow(msgGroup, teacher.id, null, messageSubject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 students.forEach { student ->
-                    saveRow(msgGroup, teacher.id, student.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
+                    saveRow(msgGroup, teacher.id, student.id, messageSubject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 }
-                notifyRecipients(teacher, students, threadId, sent.id, request.subject, request.body)
+                if (relatedMaterialId != null) {
+                    materialShareGrants.grantToUsers(relatedMaterialId, students.map { it.id }, sent.id.toString(), "MESSAGE")
+                }
+                notifyRecipients(teacher, students, threadId, sent.id, messageSubject, request.body)
                 return toPayload(sent, teacher, null, statusOf(sent, emptyMap()))
             }
             AudienceType.CLASS_PARENTS -> {
                 val students = rosterOfOwnedClass(teacher, request.audienceId)
-                val sent = saveRow(msgGroup, teacher.id, null, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
+                val sent = saveRow(msgGroup, teacher.id, null, messageSubject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 students.forEach { student ->
-                    saveRow(msgGroup, teacher.id, student.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, intendedForParent = true, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
+                    saveRow(msgGroup, teacher.id, student.id, messageSubject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, intendedForParent = true, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 }
-                notifyRecipients(teacher, students, threadId, sent.id, request.subject, request.body)
+                if (relatedMaterialId != null) {
+                    materialShareGrants.grantToUsers(relatedMaterialId, students.map { it.id }, sent.id.toString(), "MESSAGE")
+                }
+                notifyRecipients(teacher, students, threadId, sent.id, messageSubject, request.body)
                 return toPayload(sent, teacher, null, statusOf(sent, emptyMap()))
             }
         }

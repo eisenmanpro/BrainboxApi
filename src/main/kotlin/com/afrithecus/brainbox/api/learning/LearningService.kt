@@ -5,6 +5,7 @@ import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.common.domain.GradeNormalizer
 import com.afrithecus.brainbox.api.content.ContentProvenanceService
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
+import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.entity.LearningContentEntity
 import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
@@ -43,6 +44,7 @@ class LearningService(
     private val userRepository: UserRepository,
     private val provenanceService: ContentProvenanceService,
     private val materialAccess: MaterialAccessService,
+    private val materialPathService: MaterialPathService,
     private val clock: Clock,
 ) {
 
@@ -81,7 +83,8 @@ class LearningService(
     fun detail(user: UserEntity, postIdRaw: String): LearningPostPayload {
         val post = findVisible(user, postIdRaw)
         val blocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
-        return toPost(post).copy(content = blocks.map { toContent(it, includeKeys = false) })
+        val path = blocks.firstOrNull()?.let { materialPathService.pathForReader(user, it.id, post) }
+        return toPost(post).copy(content = blocks.map { toContent(it, includeKeys = false) }, path = path)
     }
 
     @Transactional(readOnly = true)
@@ -89,6 +92,27 @@ class LearningService(
         val post = findVisible(user, postIdRaw)
         return contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
             .map { toContent(it, includeKeys = false) }
+    }
+
+    /**
+     * Open one material block by its material id, not its post id. This is the
+     * read path for a material shared through a message or class group: the
+     * share grant is checked by [MaterialAccessService], and answer keys are
+     * stripped for learner/parent readers while teachers keep the authoring view.
+     */
+    @Transactional(readOnly = true)
+    fun materialDetail(user: UserEntity, materialIdRaw: String): LearningPostPayload {
+        val materialId = runCatching { UUID.fromString(materialIdRaw.trim()) }.getOrNull()
+            ?: throw invalidArgument("material id is not a valid identifier")
+        val content = contentRepository.findById(materialId).orElse(null)
+            ?: throw notFound("Learning material not found")
+        val post = postRepository.findById(content.postId).orElse(null)
+            ?: throw notFound("Learning material not found")
+        if (!post.isPublished || !isVisible(post, user)) throw notFound("Learning material not found")
+        val blocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
+        val includeKeys = user.role == Role.TEACHER || user.role == Role.ADMIN
+        val path = materialPathService.pathForReader(user, content.id, post)
+        return toPost(post).copy(content = blocks.map { toContent(it, includeKeys) }, path = path)
     }
 
     @Transactional
@@ -242,6 +266,7 @@ class LearningService(
             difficulty = request.difficulty
             tags = codec.toJson(request.tags)
             this.scope = scope
+            visibility = com.afrithecus.brainbox.api.learning.model.MaterialVisibility.fromScope(scope)
             schoolId = request.schoolId?.takeIf { it.isNotBlank() }?.let { runCatching { UUID.fromString(it) }.getOrNull() }
             gradeLevel = request.gradeLevel?.trim()?.takeIf { it.isNotEmpty() }
             teacherId = request.teacherId?.takeIf { it.isNotBlank() }?.let { runCatching { UUID.fromString(it) }.getOrNull() }

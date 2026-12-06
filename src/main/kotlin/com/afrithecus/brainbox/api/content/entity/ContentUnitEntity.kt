@@ -134,6 +134,10 @@ class ContentUnitEntity : BaseEntity() {
     @Column(name = "critique_findings", columnDefinition = "text")
     var critiqueFindings: String? = null
 
+    /** Admin batch that produced this unit, when one exists. */
+    @Column(name = "batch_id")
+    var batchId: UUID? = null
+
     @Column(name = "review_state", nullable = false, length = 16)
     var reviewState: String = "UNREVIEWED"
 

@@ -1,7 +1,9 @@
 package com.afrithecus.brainbox.api.learning
 
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupEntity
+import com.afrithecus.brainbox.api.classchat.entity.ClassGroupMemberEntity
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupMessageEntity
+import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMemberRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMessageRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupRepository
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
@@ -9,6 +11,7 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.learning.web.MaterialUpdateRequest
 import com.afrithecus.brainbox.api.learning.web.TeacherContentPayload
 import com.afrithecus.brainbox.api.learning.web.TeacherPostPayload
@@ -33,8 +36,11 @@ class MaterialSharingTests(
     @Autowired private val messagingService: MessagingService,
     @Autowired private val groupMessages: ClassGroupMessageRepository,
     @Autowired private val groups: ClassGroupRepository,
+    @Autowired private val groupMembers: ClassGroupMemberRepository,
     @Autowired private val users: UserRepository,
     @Autowired private val schools: SchoolRepository,
+    @Autowired private val learningService: LearningService,
+    @Autowired private val materialShareGrants: MaterialShareGrantService,
 ) {
 
     private fun school(name: String): UUID = schools.save(SchoolEntity().apply {
@@ -99,6 +105,60 @@ class MaterialSharingTests(
             "the sent message must appear in the material usage panel"
         }
         check(usage.total >= 1)
+    }
+
+    @Test
+    fun `a direct share grants the recipient access and allows a material-only message`() {
+        val schoolId = school("Grant School")
+        val owner = teacher("0744900111", schoolId)
+        val colleague = teacher("0744900112", schoolId)
+        val outsider = teacher("0744900113", schoolId)
+        val materialId = material(owner)
+        contentService.publishMaterial(owner, materialId, null)
+
+        val payload = messagingService.teacherSend(owner, TeacherSendMessageRequest(
+            audienceType = "INDIVIDUAL",
+            recipientId = colleague.id.toString(),
+            subject = null,
+            body = "",
+            relatedMaterialId = materialId,
+        ), null)
+        check(payload.relatedMaterialId == materialId)
+
+        val shared = learningService.materialDetail(colleague, materialId)
+        check(shared.title == "Shared algebra notes") { "the recipient must be able to open the shared material" }
+        check(!shared.content.isNullOrEmpty())
+
+        var denied = false
+        try { learningService.materialDetail(outsider, materialId) } catch (e: ApiException) { denied = true }
+        check(denied) { "a teacher who was not a recipient must not gain access" }
+    }
+
+    @Test
+    fun `a group share grants current group members access`() {
+        val schoolId = school("Grant Group School")
+        val owner = teacher("0744900121", schoolId)
+        val member = teacher("0744900122", schoolId)
+        val materialId = material(owner)
+        contentService.publishMaterial(owner, materialId, null)
+        val group = groups.save(ClassGroupEntity().apply {
+            teacherId = owner.id
+            teacherName = owner.name
+            name = "Grant group"
+            scope = "GRADE"
+            gradeLevel = "Grade 8"
+            audience = "TEACHERS"
+            this.schoolId = schoolId
+        })
+        groupMembers.save(ClassGroupMemberEntity().apply {
+            this.groupId = group.id
+            this.memberId = member.id
+            this.memberName = member.name
+            this.memberRole = "TEACHER"
+        })
+        materialShareGrants.grantToGroup(materialId, group.id, "grp_msg_1", "CLASS_MESSAGE")
+        val shared = learningService.materialDetail(member, materialId)
+        check(shared.title == "Shared algebra notes") { "a current group member must be able to open the shared material" }
     }
 
     @Test

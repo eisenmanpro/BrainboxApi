@@ -10,5 +10,7 @@ interface LearningViewRepository : JpaRepository<LearningViewEntity, UUID> {
 
     fun countByPostId(postId: UUID): Long
 
+    fun findAllByPostId(postId: UUID): List<LearningViewEntity>
+
     fun findAllByUserId(userId: UUID): List<LearningViewEntity>
 }

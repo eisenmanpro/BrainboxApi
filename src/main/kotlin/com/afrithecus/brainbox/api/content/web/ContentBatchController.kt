@@ -7,7 +7,11 @@ import com.afrithecus.brainbox.api.content.batch.CONTENT_BATCH_DEFAULT_STANDARD_
 import com.afrithecus.brainbox.api.content.batch.CONTENT_BATCH_DEFAULT_TASK_TYPES
 import com.afrithecus.brainbox.api.content.batch.ContentBatchCandidates
 import com.afrithecus.brainbox.api.content.batch.ContentBatchRequest
+import com.afrithecus.brainbox.api.content.AdminContentControlService
 import com.afrithecus.brainbox.api.content.batch.ContentBatchService
+import com.afrithecus.brainbox.api.identity.model.CurrentUser
+import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import org.springframework.security.core.annotation.AuthenticationPrincipal
 import com.afrithecus.brainbox.api.content.batch.ContentBatchSummary
 import org.springframework.security.access.prepost.PreAuthorize
 import org.springframework.web.bind.annotation.GetMapping
@@ -25,22 +29,21 @@ import org.springframework.web.bind.annotation.RestController
 @RestController
 @RequestMapping("/admin/content/batch")
 @PreAuthorize("hasRole('ADMIN')")
-class ContentBatchController(private val service: ContentBatchService) {
+class ContentBatchController(
+    private val control: AdminContentControlService,
+    private val service: ContentBatchService,
+    private val users: UserRepository,
+) {
 
     /** Enqueues one generation job per selected Tier 0 topic x task type. */
     @PostMapping
-    fun enqueue(@RequestBody request: BatchEnqueueRequest): ContentBatchSummary =
-        service.enqueueBatch(
-            ContentBatchRequest(
-                gradeLevel = request.gradeLevel.orEmpty(),
-                subject = request.subject,
-                taskTypes = request.taskTypes ?: CONTENT_BATCH_DEFAULT_TASK_TYPES,
-                language = request.language ?: CONTENT_BATCH_DEFAULT_LANGUAGE,
-                standardVersion = request.standardVersion ?: CONTENT_BATCH_DEFAULT_STANDARD_VERSION,
-                limit = request.limit ?: CONTENT_BATCH_DEFAULT_LIMIT,
-                practicePapers = request.practicePapers ?: CONTENT_BATCH_DEFAULT_PRACTICE_PAPERS,
-            )
-        )
+    fun enqueue(
+        @AuthenticationPrincipal current: CurrentUser,
+        @RequestBody request: BatchEnqueueRequest,
+    ): ContentBatchSummary = control.runBatch(
+        users.findById(current.userId).orElseThrow { com.afrithecus.brainbox.api.common.error.notFound("User not found") },
+        request,
+    )
 
     /** Sizes a run before it is enqueued. */
     @GetMapping("/candidates")

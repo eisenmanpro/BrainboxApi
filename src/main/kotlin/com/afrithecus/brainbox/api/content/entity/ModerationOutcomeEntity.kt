@@ -47,6 +47,14 @@ class ModerationOutcomeEntity : BaseEntity() {
     @Column(name = "reviewer_id")
     var reviewerId: UUID? = null
 
+    /** The human who published this version; null for unresolved or auto-published. */
+    @Column(name = "published_by")
+    var publishedBy: UUID? = null
+
+    /** AUTO or HUMAN; how this version became visible. */
+    @Column(name = "publish_mode", length = 16)
+    var publishMode: String? = null
+
     /** True when the confidence gate approved this version with no human decision. */
     @Column(name = "auto_approved", nullable = false)
     var autoApproved: Boolean = false

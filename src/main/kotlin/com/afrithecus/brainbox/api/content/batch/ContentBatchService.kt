@@ -82,7 +82,11 @@ class ContentBatchService(
      * `conceptsMatched` is the full candidate count (so a caller can size a limited
      * run); `truncated` is true when the limit hid candidates.
      */
-    fun enqueueBatch(request: ContentBatchRequest): ContentBatchSummary {
+    fun enqueueBatch(
+        request: ContentBatchRequest,
+        batchId: UUID? = null,
+        requestedBy: UUID? = null,
+    ): ContentBatchSummary {
         val gradeLevel = requiredGrade(request.gradeLevel)
         val subject = normalizedSubject(request.subject)
         val taskTypes = normalizedTaskTypes(request.taskTypes)
@@ -102,7 +106,7 @@ class ContentBatchService(
         selected.forEach { topic ->
             topicTaskTypes.forEach { taskType ->
                 slots += EnqueueSlot(
-                    request = buildRequest(topic, taskType, gradeLevel, language, standardVersion),
+                    request = buildRequest(topic, taskType, gradeLevel, language, standardVersion, request.scope),
                     topicId = topic.id,
                 )
             }
@@ -119,6 +123,7 @@ class ContentBatchService(
                             language = language,
                             standardVersion = standardVersion,
                             paperIndex = 1,
+                            scope = request.scope,
                         ),
                         topicId = null,
                     )
@@ -156,7 +161,12 @@ class ContentBatchService(
                 .findAllByGenerationKeyOrderByCreatedAtAsc(generationRequest.generationKey)
                 .isNotEmpty()
             try {
-                jobService.enqueue(generationRequest, GenerationJobSource.BATCH)
+                jobService.enqueue(
+                    generationRequest,
+                    GenerationJobSource.BATCH,
+                    requestedBy = requestedBy,
+                    batchId = batchId,
+                )
             } catch (blocked: ApiException) {
                 if (blocked.code != ApiErrorCode.TOO_MANY_REQUESTS) throw blocked
                 // H3 backpressure: one over-budget job must not fail a call that has
@@ -223,6 +233,7 @@ class ContentBatchService(
         gradeLevel: String,
         language: String,
         standardVersion: String,
+        scope: String = "GLOBAL",
     ): GenerationRequest = GenerationRequest(
         generationKey = generationKey(gradeLevel, topic.code, taskType, language, standardVersion),
         taskType = taskType,
@@ -237,6 +248,7 @@ class ContentBatchService(
         standardVersion = standardVersion,
         difficulty = null,
         notes = CONTENT_BATCH_INSTRUCTION,
+        scope = scope,
     )
 
     /**
@@ -253,6 +265,7 @@ class ContentBatchService(
         language: String,
         standardVersion: String,
         paperIndex: Int = 1,
+        scope: String = "GLOBAL",
     ): GenerationRequest {
         val normalizedType = taskType.trim().uppercase()
         val isPaper = normalizedType == SHELF_PRACTICE_PAPER
@@ -274,6 +287,7 @@ class ContentBatchService(
             standardVersion = standardVersion,
             difficulty = null,
             notes = if (isPaper) CONTENT_BATCH_PRACTICE_PAPER_INSTRUCTION else CONTENT_BATCH_STUDY_GUIDE_INSTRUCTION,
+            scope = scope,
         )
     }
 

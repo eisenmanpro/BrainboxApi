@@ -5,6 +5,7 @@ import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.LearningProgressService
 import com.afrithecus.brainbox.api.learning.LearningService
+import com.afrithecus.brainbox.api.learning.LearningSessionService
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.annotation.AuthenticationPrincipal
@@ -23,6 +24,7 @@ import org.springframework.web.bind.annotation.RestController
 class LearningController(
     private val service: LearningService,
     private val progressService: LearningProgressService,
+    private val sessionService: LearningSessionService,
     private val userRepository: UserRepository,
 ) {
     private fun user(current: CurrentUser) =
@@ -54,6 +56,13 @@ class LearningController(
         @PathVariable postId: String,
     ): LearningPostPayload = service.detail(user(currentUser), postId)
 
+    /** Read a shared material by its material id (message/group share path). */
+    @GetMapping("/material/{materialId}")
+    fun material(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+    ): LearningPostPayload = service.materialDetail(user(currentUser), materialId)
+
     /** Origin-cached (H1): ETag + `max-age=60, must-revalidate, private`. */
     @GetMapping("/post/{postId}/content")
     fun content(
@@ -72,6 +81,21 @@ class LearningController(
         service.recordView(user(currentUser), postId)
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
     }
+
+    /** Upsert one learner viewing session (periodic flushes are idempotent). */
+    @PostMapping("/post/{postId}/session")
+    fun recordSession(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable postId: String,
+        @Valid @RequestBody request: LearningSessionRequest,
+    ): LearningSessionPayload = sessionService.recordForPost(user(currentUser), postId, request)
+
+    @PostMapping("/material/{materialId}/session")
+    fun recordMaterialSession(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+        @Valid @RequestBody request: LearningSessionRequest,
+    ): LearningSessionPayload = sessionService.recordForMaterial(user(currentUser), materialId, request)
 
     @PostMapping("/progress")
     fun learningProgress(

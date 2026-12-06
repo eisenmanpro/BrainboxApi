@@ -505,6 +505,8 @@ class GeneratedContentServingTests(
             sizeBytes = 1024
             createdBy = users.findAll().first().id
             isActive = true
+            scope = com.afrithecus.brainbox.api.learning.model.LearningScope.GLOBAL
+            visibility = com.afrithecus.brainbox.api.learning.model.MaterialVisibility.GLOBAL
             gradeLevel = "Grade 4"
         }
         readables.save(authored)

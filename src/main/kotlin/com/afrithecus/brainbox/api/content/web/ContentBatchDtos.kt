@@ -17,4 +17,5 @@ data class BatchEnqueueRequest(
     val limit: Int? = null,
     /** Practice papers per subject x grade shelf for a shelf run (default 1, max 2). */
     val practicePapers: Int? = null,
+    val scope: String? = null,
 )

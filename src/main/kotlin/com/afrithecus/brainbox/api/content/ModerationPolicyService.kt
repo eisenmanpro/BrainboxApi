@@ -153,6 +153,17 @@ class ModerationPolicyService(
         }.getOrElse { fallback }
     }
 
+    /** Runtime claim size for one worker pass; falls back to the deployment default. */
+    fun contentWorkerBatchSize(fallback: Int): Int =
+        readInt(KEY_CONTENT_WORKER_BATCH_SIZE, fallback).coerceIn(1, 100)
+
+    /** Console write: changes the worker claim size without a redeploy. */
+    @Transactional
+    fun setContentWorkerBatchSize(size: Int) {
+        if (size < 1 || size > 100) throw invalidArgument("contentWorkerBatchSize must be between 1 and 100")
+        set(KEY_CONTENT_WORKER_BATCH_SIZE, mapper.writeValueAsString(size))
+    }
+
     /** Console write: pauses or resumes the generation worker. */
     @Transactional
     fun setContentWorkerPaused(paused: Boolean) {
@@ -372,6 +383,7 @@ class ModerationPolicyService(
         /** H2 operational keys; defaults live in AppContentProperties.worker. */
         const val KEY_CONTENT_WORKER_PAUSED = "content_worker_paused"
         const val KEY_CONTENT_WORKER_SOURCES = "content_worker_sources"
+        const val KEY_CONTENT_WORKER_BATCH_SIZE = "content_worker_batch_size"
 
         /** H3 daily generation budget keys; 0 (or a stored negative) means unlimited. */
         const val KEY_GENERATION_DAILY_JOB_BUDGET = "generation_daily_job_budget"

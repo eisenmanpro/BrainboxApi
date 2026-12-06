@@ -10,5 +10,7 @@ interface HomeworkSubmissionRepository : JpaRepository<HomeworkSubmissionEntity,
 
     fun findAllByHomeworkId(homeworkId: String): List<HomeworkSubmissionEntity>
 
+    fun findAllByHomeworkIdIn(homeworkIds: Collection<String>): List<HomeworkSubmissionEntity>
+
     fun findAllByStudentId(studentId: UUID): List<HomeworkSubmissionEntity>
 }

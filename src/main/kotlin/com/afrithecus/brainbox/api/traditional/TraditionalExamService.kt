@@ -17,6 +17,9 @@ import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.learning.CbcStrandResolver
+import com.afrithecus.brainbox.api.learning.StrandRef
+import com.afrithecus.brainbox.api.learning.StrandTaxonomy
 import com.afrithecus.brainbox.api.notification.NotificationService
 import com.afrithecus.brainbox.api.notification.model.NotificationPriority
 import com.afrithecus.brainbox.api.notification.model.NotificationType
@@ -67,6 +70,8 @@ import com.afrithecus.brainbox.api.traditional.web.PaperExamSnapshotDto
 import com.afrithecus.brainbox.api.traditional.web.PreFinalCheckSummaryDto
 import com.afrithecus.brainbox.api.traditional.web.StudentDto
 import com.afrithecus.brainbox.api.traditional.web.StudentGradeRowDto
+import com.afrithecus.brainbox.api.traditional.web.StudentStrandDto
+import com.afrithecus.brainbox.api.traditional.web.StudentStrandMasteryDto
 import com.afrithecus.brainbox.api.traditional.web.SubjectComponentDto
 import com.afrithecus.brainbox.api.traditional.web.SubjectComponentResultDto
 import com.afrithecus.brainbox.api.traditional.web.SubjectConfigDto
@@ -114,6 +119,7 @@ class TraditionalExamService(
     private val markRepository: TraditionalMarkRepository,
     private val subjectConfigRepository: TraditionalSubjectConfigRepository,
     private val gradingConfigService: TraditionalGradingConfigService,
+    private val strandResolver: CbcStrandResolver,
     private val confirmationRepository: TraditionalConfirmationRepository,
     private val captureLockRepository: TraditionalCaptureLockRepository,
     private val editRequestRepository: TraditionalEditRequestRepository,
@@ -1312,34 +1318,108 @@ class TraditionalExamService(
             StrugglingStudentDto(rank.studentId.toString(), names[rank.studentId] ?: "Unknown Student", rank.totalScore, rank.percentage, weak)
         }
         val subjectAverages = marks.groupBy { it.subjectId }.mapValues { (_, rows) -> rows.mapNotNull { it.percentage }.average() }
+
+        fun strandKey(ref: StrandRef): String = ref.taxonomy.name + ":" + ref.code.lowercase()
+        fun mergeSource(existing: String?, next: String): String = when {
+            existing == "MANUAL" || next == "MANUAL" -> "MANUAL"
+            existing == "AUTO" || next == "AUTO" -> "AUTO"
+            existing != null -> existing
+            else -> next
+        }
+
+        // Resolve strands once per subject: explicit hand-configuration wins, then
+        // the CBC catalogue, then an honest UNMAPPED marker. This is the single
+        // place paper-exam analytics decides where a strand came from.
+        val subjectStrandMap = LinkedHashMap<String, List<StrandRef>>()
+        val subjectSourceMap = LinkedHashMap<String, String>()
+        view.subjects.forEach { subject ->
+            val explicitRaw = parseStringArray(subject.cbcStrands).ifEmpty {
+                parseComponents(subject.components).flatMap { it.cbcStrands }.distinct()
+            }
+            val explicit = strandResolver.resolveMany(explicitRaw, subject.name, exam.gradeLevel)
+            val auto = if (explicit.isEmpty()) strandResolver.autoMapSubject(subject.name, exam.gradeLevel) else emptyList()
+            val chosen = explicit.ifEmpty { auto }
+            subjectStrandMap[subject.subjectId] = chosen
+            subjectSourceMap[subject.subjectId] = when {
+                explicit.isNotEmpty() && explicit.any { it.taxonomy == StrandTaxonomy.UNKNOWN } -> "UNKNOWN"
+                explicit.isNotEmpty() -> "MANUAL"
+                auto.isNotEmpty() -> "AUTO"
+                else -> "UNMAPPED"
+            }
+        }
+        val unmappedSubjects = view.subjects
+            .filter { subjectSourceMap[it.subjectId] == "UNMAPPED" }
+            .map { it.name }
+            .toSortedSet()
+        val autoMappedSubjects = view.subjects
+            .filter { subjectSourceMap[it.subjectId] == "AUTO" }
+            .map { it.name }
+            .toSortedSet()
+        val mappedSubjectCount = view.subjects.count { subjectSourceMap[it.subjectId] != "UNMAPPED" }
+
         val strandScores = linkedMapOf<String, MutableList<Double>>()
         val strandStudents = linkedMapOf<String, MutableSet<UUID>>()
         val strandSubjects = linkedMapOf<String, MutableSet<String>>()
-        val unmappedSubjects = linkedSetOf<String>()
+        val strandMeta = linkedMapOf<String, StrandRef>()
+        val strandSources = linkedMapOf<String, String>()
         marks.forEach { mark ->
             val subject = subjects[mark.subjectId] ?: return@forEach
-            val strands = parseStringArray(subject.cbcStrands).ifEmpty {
-                parseComponents(subject.components).flatMap { it.cbcStrands }.distinct()
-            }
-            if (strands.isEmpty()) {
-                unmappedSubjects += subject.name
-                return@forEach
-            }
+            val strands = subjectStrandMap[subject.subjectId].orEmpty()
+            if (strands.isEmpty()) return@forEach
             val pct = mark.percentage ?: percentage(mark.rawScore, subject.maxScore)
-            strands.forEach { strand ->
-                strandScores.getOrPut(strand) { mutableListOf() } += pct
-                strandSubjects.getOrPut(strand) { linkedSetOf() } += subject.name
-                if (pct < 50.0) strandStudents.getOrPut(strand) { linkedSetOf() } += mark.studentId
+            strands.forEach { ref ->
+                val key = strandKey(ref)
+                strandMeta[key] = ref
+                strandSources[key] = mergeSource(strandSources[key], subjectSourceMap[subject.subjectId] ?: "UNKNOWN")
+                strandScores.getOrPut(key) { mutableListOf() } += pct
+                strandSubjects.getOrPut(key) { linkedSetOf() } += subject.name
+                if (pct < 50.0) strandStudents.getOrPut(key) { linkedSetOf() } += mark.studentId
             }
         }
-        val weakStrands = strandScores.map { (strand, values) ->
+        val weakStrands = strandScores.map { (key, values) ->
+            val meta = strandMeta[key]
+            val mastery = round2(values.average())
             TraditionalStrandMasteryDto(
-                strand = strand,
-                mastery = round2(values.average()),
-                affectedStudents = strandStudents[strand]?.size ?: 0,
-                subjectNames = strandSubjects[strand]?.toList()?.sorted().orEmpty(),
+                strand = meta?.name ?: key,
+                mastery = mastery,
+                affectedStudents = strandStudents[key]?.size ?: 0,
+                subjectNames = strandSubjects[key]?.toList()?.sorted().orEmpty(),
+                strandCode = meta?.code,
+                source = strandSources[key] ?: "UNKNOWN",
+                isWeak = mastery < 50.0,
             )
-        }.sortedWith(compareBy<TraditionalStrandMasteryDto> { it.mastery }.thenBy { it.strand })
+        }.sortedWith(compareBy<TraditionalStrandMasteryDto> { !it.isWeak }.thenBy { it.mastery }.thenBy { it.strand })
+
+        val studentStrandMastery = byStudent.map { (studentId, rows) ->
+            val scores = linkedMapOf<String, MutableList<Double>>()
+            val subjectsByStrand = linkedMapOf<String, MutableSet<String>>()
+            val metaByStrand = linkedMapOf<String, StrandRef>()
+            rows.forEach { mark ->
+                val subject = subjects[mark.subjectId] ?: return@forEach
+                val pct = mark.percentage ?: percentage(mark.rawScore, subject.maxScore)
+                subjectStrandMap[subject.subjectId].orEmpty().forEach { ref ->
+                    val key = strandKey(ref)
+                    metaByStrand[key] = ref
+                    scores.getOrPut(key) { mutableListOf() } += pct
+                    subjectsByStrand.getOrPut(key) { linkedSetOf() } += subject.name
+                }
+            }
+            StudentStrandMasteryDto(
+                studentId = studentId.toString(),
+                studentName = names[studentId] ?: "Student",
+                strands = scores.map { (key, values) ->
+                    val mastery = round2(values.average())
+                    StudentStrandDto(
+                        strand = metaByStrand[key]?.name ?: key,
+                        strandCode = metaByStrand[key]?.code,
+                        mastery = mastery,
+                        isWeak = mastery < 50.0,
+                        subjectNames = subjectsByStrand[key]?.toList()?.sorted().orEmpty(),
+                    )
+                }.sortedWith(compareBy<StudentStrandDto> { !it.isWeak }.thenBy { it.mastery }.thenBy { it.strand }),
+            )
+        }.sortedBy { it.studentName }
+
         val gradeDistribution = marks.mapNotNull { it.gradeBand }.groupingBy { it }.eachCount()
         val classComparison = classComparison(exam, byStudent.keys, studentPercentages)
         val tally = confirmationTally(exam)
@@ -1363,7 +1443,12 @@ class TraditionalExamService(
             omittedStudents = view.omittedStudents,
             excludedSubjects = view.excludedSubjects,
             weakStrands = weakStrands,
-            unmappedSubjects = unmappedSubjects.toList().sorted(),
+            unmappedSubjects = unmappedSubjects.toList(),
+            autoMappedSubjects = autoMappedSubjects.toList(),
+            strandCoverage = if (view.subjects.isEmpty()) 0.0 else round2(mappedSubjectCount.toDouble() / view.subjects.size),
+            mappedSubjects = mappedSubjectCount,
+            totalSubjects = view.subjects.size,
+            studentStrandMastery = studentStrandMastery,
         )
     }
 
@@ -1968,8 +2053,13 @@ class TraditionalExamService(
         }
         // F7 owner decision: every grade must open with the correct CBC learning
         // areas already populated. A school config wins; otherwise return the
-        // researched grade-band defaults instead of null/empty.
-        if (rows.isEmpty()) return TraditionalCurriculum.subjectsFor(gradeLevel)
+        // researched grade-band defaults with catalogue-backed strand suggestions
+        // so a coordinator can save a complete mapping in one step.
+        if (rows.isEmpty()) {
+            return TraditionalCurriculum.subjectsFor(gradeLevel).map { subject ->
+                subject.copy(cbcStrands = strandResolver.autoMapSubject(subject.name, gradeLevel).map { it.name })
+            }
+        }
         return rows.map { subjectConfigDto(it) }
     }
 

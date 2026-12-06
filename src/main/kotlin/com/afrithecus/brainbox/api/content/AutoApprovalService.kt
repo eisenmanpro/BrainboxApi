@@ -56,6 +56,7 @@ import java.util.UUID
 @Service
 class AutoApprovalService(
     private val moderationPolicy: ModerationPolicyService,
+    private val reviewPolicies: ContentReviewPolicyService,
     private val validation: ContentValidationService,
     private val contentUnits: ContentUnitRepository,
     private val unitQuestions: ContentUnitQuestionRepository,
@@ -82,6 +83,11 @@ class AutoApprovalService(
 
         // A human decision wins: only an untouched unit may be machine-approved.
         val unit = contentUnits.findById(contentId).orElse(null) ?: return gateException(REASON_NOT_FOUND)
+        val policy = reviewPolicies.effective(unit.taskType, unit.subject, unit.gradeLevel)
+        if (policy.requireHumanReview || policy.publishAuthority != "AUTO") {
+            persistBlockedReason(unit, REASON_REVIEW_REQUIRED)
+            return gateException(REASON_REVIEW_REQUIRED)
+        }
         if (unit.reviewState != STATE_UNREVIEWED) {
             persistBlockedReason(unit, REASON_ALREADY_DECIDED)
             return gateException(REASON_HUMAN_DECISION)
@@ -92,7 +98,7 @@ class AutoApprovalService(
             persistBlockedReason(unit, firstBlockerCode(report))
             return gateException(reportReason(report, REASON_VALIDATOR_BLOCKER))
         }
-        if (report.score < moderationPolicy.autoApproveMinValidatorScore()) {
+        if (report.score < policy.minValidatorScore) {
             persistBlockedReason(unit, report.findings.firstOrNull()?.code ?: REASON_VALIDATOR_SCORE)
             return gateException(reportReason(report, REASON_VALIDATOR_SCORE))
         }
@@ -116,7 +122,7 @@ class AutoApprovalService(
             // An assessment is measured by its questions, so the floor is unconditional:
             // a unit whose disputed keys were all dropped (questionCount 0) must fail the
             // gate rather than skip it (Phase 7.5h).
-            if (questionCount < moderationPolicy.autoApproveMinQuestions()) {
+            if (questionCount < policy.minQuestions) {
                 persistBlockedReason(unit, REASON_ASSESSMENT_QUESTION_FLOOR)
                 return gateException(REASON_QUESTION_FLOOR)
             }
@@ -125,7 +131,7 @@ class AutoApprovalService(
                 persistBlockedReason(unit, REASON_CONFIDENCE_MISSING)
                 return gateException(REASON_CRITIC_CONFIDENCE)
             }
-            if (confidence < moderationPolicy.autoApproveMinCriticConfidence()) {
+            if (confidence < policy.minCriticConfidence) {
                 persistBlockedReason(unit, REASON_CONFIDENCE_LOW)
                 return gateException(REASON_CRITIC_CONFIDENCE)
             }
@@ -142,7 +148,7 @@ class AutoApprovalService(
                 persistBlockedReason(unit, REASON_ANSWER_KEY_UNVERIFIED)
                 return gateException(REASON_ANSWER_KEY_UNVERIFIED)
             }
-            if (agreement < moderationPolicy.answerKeyMinAgreement()) {
+            if (agreement < policy.answerKeyMinAgreement) {
                 persistBlockedReason(unit, REASON_ANSWER_KEY_DISAGREEMENT)
                 return gateException(REASON_ANSWER_KEY_AGREEMENT)
             }
@@ -154,7 +160,7 @@ class AutoApprovalService(
                 persistBlockedReason(unit, REASON_CONFIDENCE_MISSING)
                 return gateException(REASON_CRITIC_CONFIDENCE)
             }
-            if (confidence < moderationPolicy.autoApproveMinCriticConfidence()) {
+            if (confidence < policy.minCriticConfidence) {
                 persistBlockedReason(unit, REASON_CONFIDENCE_LOW)
                 return gateException(REASON_CRITIC_CONFIDENCE)
             }
@@ -173,13 +179,15 @@ class AutoApprovalService(
             }
         outcome.state = STATE_REVIEWED
         outcome.autoApproved = true
+        outcome.publishMode = "AUTO"
+        outcome.publishedBy = null
         outcome.confidenceScore = report.score
         outcome.reviewerId = null
-        outcome.quorumRequired = moderationPolicy.quorumRequired()
+        outcome.quorumRequired = policy.quorumRequired
         outcome.decidedAt = Instant.now()
         // O1 sampled audit: a stable content-id hash picks the sample, so the same
         // unit is always flagged or not, and the decision is reproducible across calls.
-        outcome.auditSample = AuditSampling.isSampled(contentId, moderationPolicy.autoApproveAuditSamplePercent())
+        outcome.auditSample = AuditSampling.isSampled(contentId, policy.auditSamplePercent)
         outcomes.save(outcome)
         metrics.recordAutoApproved()
         return true
@@ -238,6 +246,7 @@ class AutoApprovalService(
 
         // Persisted O1 exception reason codes; the stable contract the ops rollup reads.
         const val REASON_DISABLED = "DISABLED"
+        const val REASON_REVIEW_REQUIRED = "REVIEW_REQUIRED"
         const val REASON_ALREADY_DECIDED = "ALREADY_DECIDED"
         const val REASON_ASSESSMENT_QUESTION_FLOOR = "ASSESSMENT_QUESTION_FLOOR"
         const val REASON_CONFIDENCE_MISSING = "CONFIDENCE_MISSING"

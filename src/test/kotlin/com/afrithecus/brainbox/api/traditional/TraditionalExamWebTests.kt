@@ -320,6 +320,14 @@ class TraditionalExamWebTests(
         check(analytics.totalStudents == 2)
         check(analytics.topPerformers.first().studentId == bob.id.toString())
         check(analytics.subjectAverages.keys.containsAll(setOf("MATH", "ENG")))
+        // Subjects without a hand-configured strand list auto-map from the CBC
+        // catalogue, and every learner gets a strand breakdown.
+        check(analytics.autoMappedSubjects.containsAll(setOf("Mathematics", "English")))
+        check(analytics.strandCoverage == 1.0)
+        check(analytics.weakStrands.isNotEmpty())
+        check(analytics.weakStrands.any { it.strandCode != null && it.source == "AUTO" })
+        check(analytics.studentStrandMastery.size == 2)
+        check(analytics.studentStrandMastery.all { it.strands.isNotEmpty() })
 
         val ranking = objectMapper.readValue(
             mockMvc.perform(get("/traditional/exams/${exam.examId}/grade-wide-ranking").header("Authorization", auth(coordinatorToken)))

@@ -451,15 +451,44 @@ data class TraditionalExamAnalyticsDto(
     val omittedStudents: Int = 0,
     /** Subject columns skipped because capture coverage was under the 10% rule. */
     val excludedSubjects: List<String> = emptyList(),
-    /** CBC strand mastery derived from the mapped subjects/components. */
+    /** CBC strand mastery derived from explicit mapping or the subject catalogue. */
     val weakStrands: List<TraditionalStrandMasteryDto> = emptyList(),
+    /** Subject columns that have neither explicit nor catalogue strand mappings. */
     val unmappedSubjects: List<String> = emptyList(),
+    /** Subjects that were auto-mapped from the CBC catalogue (not hand-configured). */
+    val autoMappedSubjects: List<String> = emptyList(),
+    /** mappedSubjects / totalSubjects, 0..1. */
+    val strandCoverage: Double = 0.0,
+    val mappedSubjects: Int = 0,
+    val totalSubjects: Int = 0,
+    /** Per-learner strand evidence so a report can answer "who needs support?". */
+    val studentStrandMastery: List<StudentStrandMasteryDto> = emptyList(),
 )
 
 data class TraditionalStrandMasteryDto(
     val strand: String,
     val mastery: Double,
     val affectedStudents: Int,
+    val subjectNames: List<String> = emptyList(),
+    /** Stable catalogue code when the value resolved to one. */
+    val strandCode: String? = null,
+    /** MANUAL | AUTO | UNKNOWN. */
+    val source: String = "MANUAL",
+    /** True below the platform 50% support threshold. */
+    val isWeak: Boolean = true,
+)
+
+data class StudentStrandMasteryDto(
+    val studentId: String,
+    val studentName: String,
+    val strands: List<StudentStrandDto> = emptyList(),
+)
+
+data class StudentStrandDto(
+    val strand: String,
+    val strandCode: String? = null,
+    val mastery: Double,
+    val isWeak: Boolean = true,
     val subjectNames: List<String> = emptyList(),
 )
 

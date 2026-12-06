@@ -17,8 +17,8 @@ data class SendMessageRequest(
     val recipientId: String,
     @field:Size(max = 255)
     val subject: String? = null,
-    @field:NotBlank
-    val body: String,
+    @field:Size(max = 5000)
+    val body: String = "",
     val attachments: List<AttachmentPayload>? = null,
     /** The message being replied to (a message id), so the reply joins its conversation. */
     val parentMessageId: String? = null,
@@ -37,8 +37,8 @@ data class TeacherSendMessageRequest(
     val audienceId: String? = null,
     @field:Size(max = 255)
     val subject: String? = null,
-    @field:NotBlank
-    val body: String,
+    @field:Size(max = 5000)
+    val body: String = "",
     val attachments: List<AttachmentPayload>? = null,
     /** The message being replied to (a message id or conversation id), joins its thread. */
     val parentMessageId: String? = null,

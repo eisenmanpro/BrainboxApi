@@ -569,6 +569,7 @@ class ContentRouter(
         result: GenerationResult,
     ) {
         unit.generationKey = request.generationKey
+        unit.batchId = job.batchId
         // Phase 7.5 scope inheritance: the request selects the scope, but a
         // non-global scope needs the job's server-derived tenant, so an unscoped
         // job falls back to GLOBAL rather than writing a school row with no school.

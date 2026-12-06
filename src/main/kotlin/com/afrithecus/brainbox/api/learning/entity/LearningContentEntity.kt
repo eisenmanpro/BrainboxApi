@@ -47,4 +47,8 @@ class LearningContentEntity {
     /** QUIZ blocks keep their keyed question JSON here (server-side only). */
     @Column(columnDefinition = "text")
     var metadata: String? = null
+
+    /** Material this block was copied/derived from, when known. */
+    @Column(name = "source_material_id", length = 64)
+    var sourceMaterialId: String? = null
 }

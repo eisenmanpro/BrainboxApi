@@ -103,4 +103,6 @@ data class LearningPostPayload(
     /** UNREVIEWED | REVIEWED | REJECTED; the review gate's state for generated content. */
     val reviewState: String = "REVIEWED",
     val content: List<LearningContentPayload>? = null,
+    /** Series position and prerequisite guidance, filtered for this reader. */
+    val path: MaterialPathPayload? = null,
 )

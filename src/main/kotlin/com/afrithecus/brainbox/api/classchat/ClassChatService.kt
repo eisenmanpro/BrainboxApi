@@ -41,6 +41,7 @@ import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.MaterialReferenceService
+import com.afrithecus.brainbox.api.learning.MaterialShareGrantService
 import com.afrithecus.brainbox.api.live.web.LivePollPayload
 import com.afrithecus.brainbox.api.media.MediaService
 import com.afrithecus.brainbox.api.messaging.PlatformSender
@@ -93,6 +94,7 @@ class ClassChatService(
     private val mapper: ObjectMapper,
     private val clock: Clock,
     private val materialReferences: MaterialReferenceService,
+    private val materialShareGrants: MaterialShareGrantService,
 ) {
 
     // ------------------------------------------------------ teacher surface
@@ -328,6 +330,7 @@ class ClassChatService(
         // Repeat-safe: an offline delete replay of an already-deleted message is a no-op.
         val message = runCatching { ownedMessage(group, messageIdRaw) }.getOrNull() ?: return
         messageRepository.delete(message)
+        materialShareGrants.revokeSource(message.id.toString())
         socketHandler.broadcastDeleted(group.id, messageIdRaw)
     }
 
@@ -686,6 +689,9 @@ class ClassChatService(
             this.clientMessageId = stableId
             this.relatedMaterialId = relatedMaterialId
         })
+        if (relatedMaterialId != null) {
+            materialShareGrants.grantToGroup(relatedMaterialId, group.id, saved.id.toString(), "CLASS_MESSAGE")
+        }
         group.updatedAt = clock.instant()
         groupRepository.save(group)
         markReadFor(group, sender.id)

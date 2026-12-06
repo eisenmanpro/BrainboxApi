@@ -27,7 +27,7 @@ object ContentScope {
     ): Boolean = when (visibility ?: MaterialVisibility.fromScope(scope)) {
         MaterialVisibility.GLOBAL -> true
         MaterialVisibility.SCHOOL ->
-            sameSchool(schoolId, user)
+            sameSchool(schoolId, user) && gradeMatches(gradeLevel, user.gradeLevel)
         MaterialVisibility.GRADE ->
             sameSchool(schoolId, user) && gradeMatches(gradeLevel, user.gradeLevel)
         MaterialVisibility.PRIVATE ->

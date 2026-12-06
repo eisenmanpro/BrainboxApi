@@ -67,6 +67,10 @@ class GenerationJobEntity : BaseEntity() {
     @Column(name = "requested_by")
     var requestedBy: UUID? = null
 
+    /** Admin batch that produced this job, when one exists. */
+    @Column(name = "batch_id")
+    var batchId: UUID? = null
+
     /** Supervisor loop: completed generate/validate/revise iterations. */
     @Column(name = "loop_iterations", nullable = false)
     var loopIterations: Int = 0
