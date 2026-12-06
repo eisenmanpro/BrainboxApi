@@ -10,6 +10,7 @@ import com.afrithecus.brainbox.api.content.repository.ContentFeedbackRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitQuestionRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitStepRepository
+import com.afrithecus.brainbox.api.content.repository.GenerationJobRepository
 import com.afrithecus.brainbox.api.content.validation.ContentValidationService
 import com.afrithecus.brainbox.api.content.validation.ValidationReport
 import com.afrithecus.brainbox.api.content.web.ContentFeedbackPayload
@@ -25,6 +26,7 @@ import com.afrithecus.brainbox.api.content.web.SubmitFeedbackRequest
 import com.afrithecus.brainbox.api.content.web.ValidationFindingPayload
 import com.afrithecus.brainbox.api.content.web.ValidationReportPayload
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
+import com.afrithecus.brainbox.api.identity.model.Role
 import jakarta.persistence.EntityManager
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -47,10 +49,12 @@ class ReviewSurfaceService(
     private val questions: ContentUnitQuestionRepository,
     private val mapper: ObjectMapper,
     private val em: EntityManager,
+    private val generationJobs: GenerationJobRepository,
 ) {
 
     @Transactional(readOnly = true)
     fun queue(
+        actor: UserEntity,
         state: String?,
         subject: String?,
         grade: String?,
@@ -71,12 +75,35 @@ class ReviewSurfaceService(
         if (wantedSubject != null) jpql.append(" AND LOWER(u.subject) = LOWER(:subject)")
         if (wantedGrade != null) jpql.append(" AND u.gradeLevel = :grade")
         if (after != null) jpql.append(" AND u.createdAt > :after")
+        if (actor.role != Role.ADMIN) {
+            // Teachers may review global platform content (the review policy names
+            // TEACHER as a reviewer role), content scoped to their school, and
+            // units from their own generation requests. Another school's scoped
+            // content stays invisible.
+            if (actor.schoolId != null) {
+                jpql.append(
+                    " AND (u.scope = :globalScope OR u.schoolId = :actorSchool OR EXISTS (" +
+                        "SELECT j.id FROM GenerationJobEntity j " +
+                        "WHERE j.generationKey = u.generationKey AND j.requestedBy = :actorId))",
+                )
+            } else {
+                jpql.append(
+                    " AND (u.scope = :globalScope OR EXISTS (SELECT j.id FROM GenerationJobEntity j " +
+                        "WHERE j.generationKey = u.generationKey AND j.requestedBy = :actorId))",
+                )
+            }
+        }
         jpql.append(" ORDER BY u.createdAt ASC, u.id ASC")
         val query = em.createQuery(jpql.toString(), com.afrithecus.brainbox.api.content.entity.ContentUnitEntity::class.java)
         if (wantedState != null) query.setParameter("reviewState", wantedState)
         if (wantedSubject != null) query.setParameter("subject", wantedSubject)
         if (wantedGrade != null) query.setParameter("grade", wantedGrade)
         if (after != null) query.setParameter("after", after)
+        if (actor.role != Role.ADMIN) {
+            query.setParameter("globalScope", com.afrithecus.brainbox.api.learning.model.LearningScope.GLOBAL)
+            if (actor.schoolId != null) query.setParameter("actorSchool", actor.schoolId)
+            query.setParameter("actorId", actor.id)
+        }
         query.maxResults = capped + 1
         val rows = query.resultList
         val hasMore = rows.size > capped
@@ -88,9 +115,10 @@ class ReviewSurfaceService(
     }
 
     @Transactional(readOnly = true)
-    fun item(contentType: String, contentId: UUID, contentVersion: Int): ReviewItemPayload {
+    fun item(actor: UserEntity, contentType: String, contentId: UUID, contentVersion: Int): ReviewItemPayload {
         val normalized = requireUnit(contentType)
         val unit = units.findById(contentId).orElseThrow { notFound("content unit not found") }
+        if (!canReview(actor, unit)) throw notFound("content unit not found")
         val stepRows = steps.findAllByUnitIdOrderByOrderIndexAsc(unit.id)
         val stepIndex = stepRows.mapIndexed { index, step -> step.id to index }.toMap()
         val questionRows = questions.findAllByUnitIdOrderByOrderIndexAsc(unit.id)
@@ -158,8 +186,10 @@ class ReviewSurfaceService(
     }
 
     @Transactional(readOnly = true)
-    fun decisions(contentType: String, contentId: UUID, contentVersion: Int): List<ContentReviewPayload> {
+    fun decisions(actor: UserEntity, contentType: String, contentId: UUID, contentVersion: Int): List<ContentReviewPayload> {
         val normalized = requireUnit(contentType)
+        val unit = units.findById(contentId).orElseThrow { notFound("content unit not found") }
+        if (!canReview(actor, unit)) throw notFound("content unit not found")
         return reviews.listDecisions(normalized, contentId, contentVersion).map { it.toPayload() }
     }
 
@@ -171,6 +201,8 @@ class ReviewSurfaceService(
         request: ReviewDecisionRequest,
     ): ModerationOutcomePayload {
         val normalized = requireUnit(contentType)
+        val unit = units.findById(contentId).orElseThrow { notFound("content unit not found") }
+        if (!canReview(actor, unit)) throw notFound("content unit not found")
         val outcome = reviews.recordDecision(
             actor = actor,
             contentType = normalized,
@@ -221,6 +253,14 @@ class ReviewSurfaceService(
             throw invalidArgument("unsupported content type: " + contentType)
         }
         return normalized
+    }
+
+    private fun canReview(actor: UserEntity, unit: com.afrithecus.brainbox.api.content.entity.ContentUnitEntity): Boolean {
+        if (actor.role == Role.ADMIN) return true
+        if (unit.scope == com.afrithecus.brainbox.api.learning.model.LearningScope.GLOBAL) return true
+        if (unit.schoolId != null && actor.schoolId == unit.schoolId) return true
+        return generationJobs.findAllByGenerationKeyOrderByCreatedAtAsc(unit.generationKey)
+            .any { it.requestedBy == actor.id }
     }
 
     private fun parseCursor(cursor: String): Instant =

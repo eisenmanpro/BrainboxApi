@@ -98,9 +98,11 @@ class AdminContentController(
     /** Full review item: body, steps, questions, validation and provenance. */
     @GetMapping("/units/{unitId}/review-item")
     fun unitReviewItem(
+        @AuthenticationPrincipal current: CurrentUser,
         @PathVariable unitId: String,
         @RequestParam(required = false, defaultValue = "1") contentVersion: Int,
     ): ReviewItemPayload = review.item(
+        actor(current),
         "UNIT",
         runCatching { UUID.fromString(unitId) }.getOrNull() ?: throw invalidArgument("unitId is not a valid identifier"),
         contentVersion,

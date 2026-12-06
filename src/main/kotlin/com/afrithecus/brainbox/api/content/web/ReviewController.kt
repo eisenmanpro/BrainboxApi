@@ -31,19 +31,21 @@ class ReviewController(
 
     @GetMapping("/queue")
     fun queue(
+        @AuthenticationPrincipal currentUser: CurrentUser,
         @RequestParam(required = false) state: String?,
         @RequestParam(required = false) subject: String?,
         @RequestParam(required = false) grade: String?,
         @RequestParam(required = false, defaultValue = "20") limit: Int,
         @RequestParam(required = false) cursor: String?,
-    ): ReviewQueuePayload = service.queue(state, subject, grade, limit, cursor)
+    ): ReviewQueuePayload = service.queue(actor(currentUser), state, subject, grade, limit, cursor)
 
     @GetMapping("/{contentType}/{contentId}")
     fun item(
+        @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable contentType: String,
         @PathVariable contentId: String,
         @RequestParam(required = false, defaultValue = "1") contentVersion: Int,
-    ): ReviewItemPayload = service.item(contentType, uuid(contentId), contentVersion)
+    ): ReviewItemPayload = service.item(actor(currentUser), contentType, uuid(contentId), contentVersion)
 
     @PostMapping("/{contentType}/{contentId}/decision")
     fun decide(
@@ -55,10 +57,11 @@ class ReviewController(
 
     @GetMapping("/{contentType}/{contentId}/decisions")
     fun decisions(
+        @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable contentType: String,
         @PathVariable contentId: String,
         @RequestParam(required = false, defaultValue = "1") contentVersion: Int,
-    ): List<ContentReviewPayload> = service.decisions(contentType, uuid(contentId), contentVersion)
+    ): List<ContentReviewPayload> = service.decisions(actor(currentUser), contentType, uuid(contentId), contentVersion)
 
     private fun actor(currentUser: CurrentUser) =
         users.findById(currentUser.userId).orElseThrow { notFound("User not found") }

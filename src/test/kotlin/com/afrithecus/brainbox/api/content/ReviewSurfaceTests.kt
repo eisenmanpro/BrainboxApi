@@ -15,10 +15,13 @@ import com.afrithecus.brainbox.api.content.web.ContentReviewPayload
 import com.afrithecus.brainbox.api.content.web.ReviewItemPayload
 import com.afrithecus.brainbox.api.content.web.ReviewQueuePayload
 import com.afrithecus.brainbox.api.content.web.SubmitFeedbackRequest
+import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.LearningService
+import com.afrithecus.brainbox.api.learning.model.LearningScope
 import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import jakarta.persistence.EntityManager
 import org.junit.jupiter.api.Test
@@ -49,6 +52,7 @@ class ReviewSurfaceTests(
     @Autowired private val mockMvc: MockMvc,
     @Autowired private val objectMapper: ObjectMapper,
     @Autowired private val users: UserRepository,
+    @Autowired private val schools: SchoolRepository,
     @Autowired private val contentUnits: ContentUnitRepository,
     @Autowired private val unitSteps: ContentUnitStepRepository,
     @Autowired private val concepts: ConceptRepository,
@@ -62,6 +66,8 @@ class ReviewSurfaceTests(
     @Autowired private val entityManager: EntityManager,
 ) {
 
+    private val schoolId: UUID = UUID.fromString("37af75a3-2ef2-415d-b74b-eb26293de085")
+    private val otherSchoolId: UUID = UUID.fromString("47bf75a3-2ef2-415d-b74b-eb26293de086")
     @Test
     fun `queue filters by state and subject and returns a page`() {
         val teacher = teacher("0744600201")
@@ -143,6 +149,40 @@ class ReviewSurfaceTests(
         check(item.reviewState == "REVIEWED") { "expected REVIEWED, got " + item.reviewState }
         check(item.outcome?.state == "REVIEWED")
         check(item.outcome?.quorumRequired == 1)
+    }
+
+    @Test
+    fun `another school's scoped unit is not reviewable from the teacher queue`() {
+        val teacher = teacher("0744600210")
+        val token = token(teacher)
+        ensureOtherSchool()
+        val unit = contentUnits.save(unit("Other school", "Mathematics", "UNREVIEWED").apply {
+            schoolId = otherSchoolId
+            scope = LearningScope.SCHOOL
+        })
+
+        val page = read(
+            mockMvc.perform(
+                get("/teacher/review/queue")
+                    .param("state", "UNREVIEWED")
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(page.items.none { it.contentId == unit.id.toString() }) {
+            "platform/global content must stay with the admin review surface"
+        }
+
+        mockMvc.perform(
+            get("/teacher/review/UNIT/" + unit.id).header("Authorization", auth(token))
+        ).andExpect(status().isNotFound)
+
+        mockMvc.perform(
+            post("/teacher/review/UNIT/" + unit.id + "/decision")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"decision\":\"APPROVE\",\"reasonTags\":[],\"contentVersion\":1}")
+                .header("Authorization", auth(token))
+        ).andExpect(status().isNotFound)
     }
 
     @Test
@@ -275,6 +315,7 @@ class ReviewSurfaceTests(
 
     private fun unit(title: String, subject: String, state: String): ContentUnitEntity =
         ContentUnitEntity().apply {
+            ensureSchool()
             generationKey = "test:review-surface:" + UUID.randomUUID()
             taskType = "NOTES"
             this.title = title
@@ -285,7 +326,31 @@ class ReviewSurfaceTests(
             provenance = "GENERATED"
             reviewState = state
             status = "DRAFT"
+            this.schoolId = this@ReviewSurfaceTests.schoolId
+            scope = LearningScope.SCHOOL
         }
+
+    private fun ensureSchool() {
+        if (schools.findById(schoolId).isEmpty) {
+            schools.save(
+                SchoolEntity().apply {
+                    id = schoolId
+                    name = "Review Test School"
+                },
+            )
+        }
+    }
+
+    private fun ensureOtherSchool() {
+        if (schools.findById(otherSchoolId).isEmpty) {
+            schools.save(
+                SchoolEntity().apply {
+                    id = otherSchoolId
+                    name = "Other Review School"
+                },
+            )
+        }
+    }
 
     /**
      * A generated-looking unit whose only validation finding is a warning: it has a
@@ -331,11 +396,14 @@ class ReviewSurfaceTests(
     private fun seed(phone: String, role: Role, name: String): UserEntity =
         users.save(
             UserEntity().apply {
+                ensureSchool()
                 phoneNumber = phone
                 email = phone + "@review.test"
                 passwordHash = passwordEncoder.encode("password123") ?: error("encode")
                 this.name = name
                 this.role = role
+                this.schoolId = this@ReviewSurfaceTests.schoolId
+                this.gradeLevel = if (role == Role.STUDENT) "Grade 4" else null
                 isActive = true
                 isVerified = true
             }
