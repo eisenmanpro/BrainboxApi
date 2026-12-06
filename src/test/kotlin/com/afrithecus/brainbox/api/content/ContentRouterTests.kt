@@ -258,6 +258,18 @@ class ContentRouterTests(
     )
 
     @Test
+    fun `teacher standard version longer than sixteen characters persists`() {
+        val key = "ke:cbc:grade4:mat-num-frac:lesson:long-standard"
+        router.resolve(request(key).copy(standardVersion = "ke-cbc-content-v1"))
+
+        entityManager.flush()
+        entityManager.clear()
+
+        val stored = requireNotNull(contentUnits.findByGenerationKey(key))
+        check(stored.standardVersion == "ke-cbc-content-v1")
+    }
+
+    @Test
     fun `miss generates and persists the unit with steps and questions`() {
         val key = "ke:cbc:grade4:mat-num-frac:lesson:miss"
         router.resolve(request(key))

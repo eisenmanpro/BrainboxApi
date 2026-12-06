@@ -39,7 +39,7 @@ class ContentUnitEntity : BaseEntity() {
     @Column(nullable = false, length = 8)
     var language: String = "en"
 
-    @Column(name = "standard_version", nullable = false, length = 16)
+    @Column(name = "standard_version", nullable = false, length = 64)
     var standardVersion: String = "v1"
 
     @Column(name = "schema_version", nullable = false, length = 16)

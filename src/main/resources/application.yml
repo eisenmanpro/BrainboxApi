@@ -426,7 +426,7 @@ app:
       # set 2-3 to revise a unit the validators block before it escalates to the
       # human queue. max-cost-micros caps the accumulated provider spend per job
       # (0 disables the cost ceiling).
-      max-iterations: ${CONTENT_LOOP_MAX_ITERATIONS:1}
+      max-iterations: ${CONTENT_LOOP_MAX_ITERATIONS:2}
       max-cost-micros: ${CONTENT_LOOP_MAX_COST_MICROS:0}
   payments:
     # M-Pesa subscription payments relayed through IntaSend (doc 14 section 6).

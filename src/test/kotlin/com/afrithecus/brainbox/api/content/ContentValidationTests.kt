@@ -226,6 +226,24 @@ class ContentValidationTests(
     }
 
     @Test
+    fun `a strand-grounded unit without a concept is a warning, not a blocker`() {
+        val grounded = contentUnits.save(
+            unit(title = "Whole numbers quiz").apply {
+                cbcStrand = "MAT4-NUM-01"
+                cbcSubStrand = "MAT4-NUM-01-S1"
+            },
+        )
+        val report = validation.validate("UNIT", grounded.id)
+
+        check(!report.hasBlocker("CURRICULUM_CONCEPT_MISSING")) {
+            "a strand-grounded teacher unit must not be blocked for the missing concept"
+        }
+        check(report.findings.any { it.code == "CURRICULUM_STRAND_ONLY" }) {
+            "expected the strand-only warning"
+        }
+    }
+
+    @Test
     fun `curriculum validator blocks a missing concept and a missing mapping`() {
         val noConcept = contentUnits.save(unit(title = "No concept"))
         seedThreeSteps(noConcept.id)

@@ -591,7 +591,7 @@ class ContentRouter(
         // projected post has a human-readable heading.
         unit.title = request.conceptName?.takeIf { it.isNotBlank() }
             ?: request.taskTypeLabel?.takeIf { it.isNotBlank() }
-            ?: request.taskType
+            ?: derivedTitle(request)
         unit.conceptId = job.conceptId
         unit.cbcStrand = request.cbcStrand
         unit.cbcSubStrand = request.cbcSubStrand
@@ -665,7 +665,20 @@ class ContentRouter(
      * closed-vocabulary check in the provider, so this only builds elements; any
      * model text is escaped inside the renderer.
      */
-    private fun renderFigure(figure: JsonNode): String = DiagramRenderer.render(FigureSpecs.parse(figure))
+    private fun renderFigure(figure: JsonNode): String? {
+        val kind = figure.get("kind")?.asString()?.trim()?.uppercase().orEmpty()
+        if (kind.isEmpty() || kind !in FigureSpecs.KINDS) return null
+        return runCatching { DiagramRenderer.render(FigureSpecs.parse(figure)) }.getOrNull()
+    }
+
+    /** A human-readable title when the request has no concept name. */
+    private fun derivedTitle(request: GenerationRequest): String {
+        val task = request.taskType.trim().lowercase().replace('_', ' ')
+            .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+        val subject = request.subject.trim()
+        val grade = request.gradeLevel.trim()
+        return listOf(grade, subject, task).filter { it.isNotBlank() }.joinToString(" ")
+    }
 
     private fun finishRun(run: AgentRunEntity, result: GenerationResult) {
         run.status = "SUCCEEDED"
