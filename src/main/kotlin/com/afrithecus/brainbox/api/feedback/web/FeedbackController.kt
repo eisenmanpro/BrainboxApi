@@ -64,4 +64,11 @@ class FeedbackController(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @RequestBody feedbackList: List<TeacherFeedbackPayload>,
     ): List<TeacherFeedbackPayload> = service.submitBulk(teacher(currentUser), feedbackList)
+
+    /** Bulk send with per-learner overrides and a partial-failure report. */
+    @PostMapping("/bulk-v2")
+    fun submitBulkDetailed(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @RequestBody request: BulkFeedbackRequest,
+    ): BulkFeedbackResult = service.submitBulkDetailed(teacher(currentUser), request)
 }

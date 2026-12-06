@@ -1,6 +1,8 @@
 package com.afrithecus.brainbox.api.feedback
 
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
+import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
@@ -9,9 +11,13 @@ import com.afrithecus.brainbox.api.feedback.entity.FeedbackTemplateEntity
 import com.afrithecus.brainbox.api.feedback.entity.TeacherFeedbackEntity
 import com.afrithecus.brainbox.api.feedback.repository.FeedbackTemplateRepository
 import com.afrithecus.brainbox.api.feedback.repository.TeacherFeedbackRepository
+import com.afrithecus.brainbox.api.feedback.web.BulkFeedbackFailure
+import com.afrithecus.brainbox.api.feedback.web.BulkFeedbackRequest
+import com.afrithecus.brainbox.api.feedback.web.BulkFeedbackResult
 import com.afrithecus.brainbox.api.feedback.web.FeedbackTemplatePayload
 import com.afrithecus.brainbox.api.feedback.web.TeacherFeedbackPayload
 import com.afrithecus.brainbox.api.identity.LearnerAccess
+import com.afrithecus.brainbox.api.identity.model.AccountKind
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
@@ -33,6 +39,8 @@ class FeedbackService(
     private val userRepository: UserRepository,
     private val codec: QuestionCodec,
     private val notifications: NotificationService,
+    private val teacherClasses: TeacherClassRepository,
+    private val memberships: ClassMembershipRepository,
     private val clock: Clock,
 ) {
 
@@ -107,7 +115,15 @@ class FeedbackService(
         val studentId = parseUuid(request.studentId, "studentId")
         val student = userRepository.findById(studentId).orElse(null)
             ?: throw invalidArgument("studentId does not reference a learner")
-        LearnerAccess.requireFull(student, "feedback")
+        requireTeaches(teacher, student)
+        val hasText = !request.textFeedback.isNullOrBlank()
+        val hasRubric = request.rubricScores.values.any { it > 0 }
+        val hasAttachment = request.photoFeedbackUrls.any { it.isNotBlank() } || !request.voiceFeedbackUrl.isNullOrBlank()
+        if (!hasText && !hasRubric && !hasAttachment) {
+            throw invalidArgument("Feedback needs text, a rubric score or an attachment")
+        }
+        val rosterOnly = student.accountKind == AccountKind.ROSTER_ONLY
+        if (!rosterOnly) LearnerAccess.requireFull(student, "feedback")
         val isNew = existing == null
         entity.studentId = studentId
         entity.submissionId = request.submissionId.trim().takeIf { it.isNotEmpty() }
@@ -121,11 +137,11 @@ class FeedbackService(
         entity.sourceId = request.sourceId?.trim()?.takeIf { it.isNotEmpty() }
         entity.templateId = request.templateId?.trim()?.takeIf { it.isNotEmpty() }
         if (isNew) {
-            entity.deliveryState = "DELIVERED"
-            entity.deliveredAt = now
+            entity.deliveryState = if (rosterOnly) "STORED" else "DELIVERED"
+            entity.deliveredAt = if (rosterOnly) null else now
         }
         feedbackRepository.saveAndFlush(entity)
-        if (isNew) {
+        if (isNew && !rosterOnly) {
             notifications.notifyUser(
                 userId = student.id,
                 title = "New feedback from " + teacher.name,
@@ -146,6 +162,38 @@ class FeedbackService(
     @Transactional
     fun submitBulk(teacher: UserEntity, requests: List<TeacherFeedbackPayload>): List<TeacherFeedbackPayload> =
         requests.map { submit(teacher, it) }
+
+    /**
+     * Per-learner bulk send. A failure on one learner is reported in [BulkFeedbackResult.failed]
+     * without hiding the learners that succeeded.
+     */
+    @Transactional
+    fun submitBulkDetailed(teacher: UserEntity, request: BulkFeedbackRequest): BulkFeedbackResult {
+        requireTeacher(teacher)
+        val sent = mutableListOf<TeacherFeedbackPayload>()
+        val failed = mutableListOf<BulkFeedbackFailure>()
+        request.students.forEach { student ->
+            val text = student.textFeedback?.trim()?.takeIf { it.isNotEmpty() }
+                ?: request.textFeedback?.trim()?.takeIf { it.isNotEmpty() }
+            try {
+                sent += submit(
+                    teacher,
+                    TeacherFeedbackPayload(
+                        studentId = student.studentId,
+                        textFeedback = text,
+                        rubricScores = student.rubricScores,
+                        sourceKind = request.sourceKind,
+                        sourceId = request.sourceId,
+                    ),
+                )
+            } catch (e: ApiException) {
+                failed += BulkFeedbackFailure(student.studentId, e.message ?: "Failed")
+            } catch (e: Exception) {
+                failed += BulkFeedbackFailure(student.studentId, "Failed to send feedback")
+            }
+        }
+        return BulkFeedbackResult(sent = sent, failed = failed)
+    }
 
     // ------------------------------------------------------------ learner reads
 
@@ -254,6 +302,23 @@ class FeedbackService(
 
     private fun requireTeacher(user: UserEntity) {
         if (user.role != Role.TEACHER) throw forbidden("Teacher access only")
+    }
+
+    /**
+     * Feedback is a teacher-to-learner record. The teacher must actually teach the
+     * learner through one of their active classes; a roster-only learner is linked
+     * by provisioned_class_id, a full learner by class membership.
+     */
+    private fun requireTeaches(teacher: UserEntity, student: UserEntity) {
+        val classIds = teacherClasses
+            .findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(teacher.id)
+            .map { it.id }
+            .toSet()
+        if (classIds.isEmpty()) throw forbidden("You do not teach this learner")
+        if (student.provisionedClassId != null && classIds.contains(student.provisionedClassId)) return
+        val memberClassIds = memberships.findAllByStudentId(student.id).map { it.classId }.toSet()
+        if (memberClassIds.any { classIds.contains(it) }) return
+        throw forbidden("You do not teach this learner")
     }
 
     private fun forbidden(message: String) = ApiException(ApiErrorCode.FORBIDDEN, message)

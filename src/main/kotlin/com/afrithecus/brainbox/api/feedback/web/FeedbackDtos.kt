@@ -34,3 +34,30 @@ data class TeacherFeedbackPayload(
     val createdAt: Long = 0,
     val updatedAt: Long = 0,
 )
+
+
+/** One learner in a bulk send, with an optional per-learner override. */
+data class BulkFeedbackStudent(
+    val studentId: String = "",
+    val textFeedback: String? = null,
+    val rubricScores: Map<String, Int> = emptyMap(),
+)
+
+/** Bulk feedback request with a shared message and per-learner overrides. */
+data class BulkFeedbackRequest(
+    val classId: String? = null,
+    val textFeedback: String? = null,
+    val students: List<BulkFeedbackStudent> = emptyList(),
+    val sourceKind: String? = null,
+    val sourceId: String? = null,
+)
+
+data class BulkFeedbackFailure(
+    val studentId: String = "",
+    val message: String = "",
+)
+
+data class BulkFeedbackResult(
+    val sent: List<TeacherFeedbackPayload> = emptyList(),
+    val failed: List<BulkFeedbackFailure> = emptyList(),
+)

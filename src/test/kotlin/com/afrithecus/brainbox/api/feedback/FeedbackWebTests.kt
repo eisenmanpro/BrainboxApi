@@ -1,9 +1,17 @@
 package com.afrithecus.brainbox.api.feedback
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
+import com.afrithecus.brainbox.api.classes.entity.ClassMembershipEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
+import com.afrithecus.brainbox.api.feedback.web.BulkFeedbackRequest
+import com.afrithecus.brainbox.api.feedback.web.BulkFeedbackResult
+import com.afrithecus.brainbox.api.feedback.web.BulkFeedbackStudent
 import com.afrithecus.brainbox.api.feedback.web.FeedbackTemplatePayload
 import com.afrithecus.brainbox.api.feedback.web.TeacherFeedbackPayload
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
+import com.afrithecus.brainbox.api.identity.model.AccountKind
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import org.junit.jupiter.api.Test
@@ -30,17 +38,39 @@ class FeedbackWebTests(
     @Autowired private val mockMvc: MockMvc,
     @Autowired private val objectMapper: ObjectMapper,
     @Autowired private val userRepository: UserRepository,
+    @Autowired private val teacherClasses: TeacherClassRepository,
+    @Autowired private val memberships: ClassMembershipRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
-    private fun user(role: Role, name: String, phone: String): UserEntity = userRepository.save(UserEntity().apply {
+    private fun user(
+        role: Role,
+        name: String,
+        phone: String,
+        accountKind: AccountKind = AccountKind.FULL,
+    ): UserEntity = userRepository.save(UserEntity().apply {
         phoneNumber = phone
         email = phone + "@feedback.test"
         passwordHash = passwordEncoder.encode("password123") ?: error("encode")
         this.name = name
         this.role = role
+        this.accountKind = accountKind
         isActive = true
         isVerified = true
     })
+
+    private fun teach(teacher: UserEntity, student: UserEntity): TeacherClassEntity {
+        val clazz = teacherClasses.save(TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            name = "Feedback Test Class"
+            gradeLevel = "4"
+            subject = "Mathematics"
+        })
+        memberships.save(ClassMembershipEntity().apply {
+            classId = clazz.id
+            studentId = student.id
+        })
+        return clazz
+    }
 
     private fun token(user: UserEntity): String {
         val body = mockMvc.perform(
@@ -57,6 +87,7 @@ class FeedbackWebTests(
         val teacher = user(Role.TEACHER, "Class Teacher", "0755060001")
         val other = user(Role.TEACHER, "Other Teacher", "0755060002")
         val student = user(Role.STUDENT, "Alice Learner", "0755060003")
+        teach(teacher, student)
         val t = token(teacher)
 
         val template = FeedbackTemplatePayload(
@@ -171,4 +202,76 @@ class FeedbackWebTests(
         mockMvc.perform(delete("/teacher/feedback/templates/ft_1").header("Authorization", auth(t)))
             .andExpect(status().isNoContent)
     }
+
+    @Test
+    fun `roster-only learner is stored for print instead of failing delivery`() {
+        val teacher = user(Role.TEACHER, "Roster Teacher", "0755060010")
+        val learner = user(Role.STUDENT, "Roster Learner", "0755060011", AccountKind.ROSTER_ONLY)
+        val clazz = teach(teacher, learner)
+        learner.provisionedClassId = clazz.id
+        userRepository.save(learner)
+        val t = token(teacher)
+
+        val saved = objectMapper.readValue(
+            mockMvc.perform(post("/teacher/feedback").header("Authorization", auth(t))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(TeacherFeedbackPayload(
+                    id = "fb_roster_1",
+                    studentId = learner.id.toString(),
+                    textFeedback = "Print this for the learner's file.",
+                ))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TeacherFeedbackPayload::class.java,
+        )
+        check(saved.deliveryState == "STORED")
+        check(saved.deliveredAt == null)
+    }
+
+    @Test
+    fun `bulk v2 keeps successful learners and reports the rest`() {
+        val teacher = user(Role.TEACHER, "Bulk Teacher", "0755060020")
+        val first = user(Role.STUDENT, "First Learner", "0755060021")
+        val second = user(Role.STUDENT, "Second Learner", "0755060022")
+        val outsider = user(Role.STUDENT, "Outsider", "0755060023")
+        teach(teacher, first)
+        teach(teacher, second)
+        val t = token(teacher)
+
+        val request = BulkFeedbackRequest(
+            textFeedback = "Shared next step",
+            students = listOf(
+                BulkFeedbackStudent(first.id.toString()),
+                BulkFeedbackStudent(second.id.toString(), textFeedback = "Personal note for the second learner"),
+                BulkFeedbackStudent(outsider.id.toString()),
+            ),
+        )
+        val result = objectMapper.readValue(
+            mockMvc.perform(post("/teacher/feedback/bulk-v2").header("Authorization", auth(t))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            BulkFeedbackResult::class.java,
+        )
+        check(result.sent.size == 2)
+        check(result.failed.size == 1)
+        check(result.failed.single().studentId == outsider.id.toString())
+        check(result.sent.any { it.textFeedback == "Personal note for the second learner" })
+    }
+
+    @Test
+    fun `a teacher cannot send feedback to a learner they do not teach`() {
+        val teacher = user(Role.TEACHER, "No Class Teacher", "0755060030")
+        val learner = user(Role.STUDENT, "Unrelated Learner", "0755060031")
+        val t = token(teacher)
+
+        mockMvc.perform(post("/teacher/feedback").header("Authorization", auth(t))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(TeacherFeedbackPayload(
+                id = "fb_forbidden_1",
+                studentId = learner.id.toString(),
+                textFeedback = "Should not be stored",
+            ))))
+            .andExpect(status().isForbidden)
+    }
+
 }
