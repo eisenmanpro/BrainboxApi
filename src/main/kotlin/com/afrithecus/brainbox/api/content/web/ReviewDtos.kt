@@ -13,14 +13,63 @@ data class ReviewQueueItem(
     val subject: String,
     val grade: String,
     val conceptId: String?,
+    val taskType: String,
+    val scope: String,
+    val schoolId: String?,
+    val authorName: String?,
     val reviewState: String,
     val generated: Boolean,
     val createdAt: Long,
 )
 
+/** Filter values the queue can be narrowed by, independent of the current page. */
+data class ReviewQueueFacets(
+    val subjects: List<String> = emptyList(),
+    val grades: List<String> = emptyList(),
+    val taskTypes: List<String> = emptyList(),
+)
+
 data class ReviewQueuePayload(
     val items: List<ReviewQueueItem>,
     val nextCursor: String? = null,
+    val facets: ReviewQueueFacets = ReviewQueueFacets(),
+)
+
+/** Body of POST /teacher/review/{contentType}/{contentId}/regenerate. */
+data class ReviewRegenerateRequest(
+    val instructions: String? = null,
+)
+
+data class ReviewRegeneratePayload(
+    val jobId: String,
+    val generationKey: String,
+    val status: String,
+    val message: String,
+)
+
+/** One explicit review delegation grant, e.g. school B content to a teacher in school A. */
+data class ReviewDelegationPayload(
+    val id: String,
+    val delegateUserId: String,
+    val delegateName: String?,
+    val scope: String,
+    val schoolId: String?,
+    val subject: String?,
+    val gradeLevel: String?,
+    val grantedBy: String?,
+    val expiresAt: Long?,
+    val active: Boolean,
+    val createdAt: Long,
+)
+
+data class ReviewDelegationRequest(
+    val delegateUserId: String,
+    val scope: String = "SCHOOL",
+    val schoolId: String? = null,
+    val subject: String? = null,
+    val gradeLevel: String? = null,
+    /** Epoch millis; null means the delegation does not expire. */
+    val expiresAt: Long? = null,
 )
 
 data class ValidationFindingPayload(

@@ -2,14 +2,17 @@ package com.afrithecus.brainbox.api.content
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
 import com.afrithecus.brainbox.api.content.entity.ConceptEntity
+import com.afrithecus.brainbox.api.content.ai.GenerationRequest
 import com.afrithecus.brainbox.api.content.entity.ContentUnitEntity
 import com.afrithecus.brainbox.api.content.entity.ContentUnitStepEntity
+import com.afrithecus.brainbox.api.content.entity.GenerationJobEntity
 import com.afrithecus.brainbox.api.content.entity.CurriculumMapEntity
 import com.afrithecus.brainbox.api.content.repository.ConceptRepository
 import com.afrithecus.brainbox.api.content.repository.ContentReviewRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitStepRepository
 import com.afrithecus.brainbox.api.content.repository.CurriculumMapRepository
+import com.afrithecus.brainbox.api.content.repository.GenerationJobRepository
 import com.afrithecus.brainbox.api.content.web.ContentFeedbackPayload
 import com.afrithecus.brainbox.api.content.web.ContentReviewPayload
 import com.afrithecus.brainbox.api.content.web.ReviewItemPayload
@@ -64,6 +67,7 @@ class ReviewSurfaceTests(
     @Autowired private val reviewers: ContentReviewPolicyService,
     @Autowired private val passwordEncoder: PasswordEncoder,
     @Autowired private val entityManager: EntityManager,
+    @Autowired private val generationJobs: GenerationJobRepository,
 ) {
 
     private val schoolId: UUID = UUID.fromString("37af75a3-2ef2-415d-b74b-eb26293de085")
@@ -281,6 +285,165 @@ class ReviewSurfaceTests(
 
         val detail = learningService.detail(learner("0744600209"), unit.id.toString())
         check(detail.isPublished)
+    }
+
+
+    @Test
+    fun `queue filters by task type and searches title and author`() {
+        val teacher = teacher("0744600211")
+        val token = token(teacher)
+        contentUnits.save(unit("Equivalent fractions", "Mathematics", "UNREVIEWED").apply { taskType = "QUIZ" })
+        contentUnits.save(unit("Photosynthesis notes", "Biology", "UNREVIEWED").apply { taskType = "NOTES" })
+
+        val byType = read(
+            mockMvc.perform(
+                get("/teacher/review/queue").param("state", "UNREVIEWED").param("taskType", "quiz")
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(byType.items.isNotEmpty())
+        check(byType.items.all { it.taskType == "QUIZ" })
+        check(byType.facets.taskTypes.contains("NOTES")) { "facets must keep the other task types available" }
+
+        val bySearch = read(
+            mockMvc.perform(
+                get("/teacher/review/queue").param("state", "UNREVIEWED").param("search", "photosynthesis")
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(bySearch.items.size == 1)
+        check(bySearch.items.single().title == "Photosynthesis notes")
+    }
+
+    @Test
+    fun `a compound cursor walks rows created at the same instant without skips or duplicates`() {
+        val teacher = teacher("0744600212")
+        val token = token(teacher)
+        val first = contentUnits.save(unit("Cursor A", "Mathematics", "UNREVIEWED"))
+        val second = contentUnits.save(unit("Cursor B", "Mathematics", "UNREVIEWED"))
+        val third = contentUnits.save(unit("Cursor C", "Mathematics", "UNREVIEWED"))
+        entityManager.flush()
+        val shared = java.time.Instant.parse("2026-12-06T10:00:00Z")
+        for (unit in listOf(first, second, third)) {
+            entityManager.createNativeQuery("UPDATE content_units SET created_at = :ts WHERE id = :id")
+                .setParameter("ts", shared)
+                .setParameter("id", unit.id)
+                .executeUpdate()
+        }
+        entityManager.flush()
+        entityManager.clear()
+
+        val seen = mutableListOf<String>()
+        var cursor: String? = null
+        repeat(3) {
+            val body = mockMvc.perform(
+                get("/teacher/review/queue")
+                    .param("state", "UNREVIEWED")
+                    .param("subject", "Mathematics")
+                    .param("limit", "1")
+                    .let { builder -> cursor?.let { builder.param("cursor", it) } ?: builder }
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString
+            val page = objectMapper.readValue(body, ReviewQueuePayload::class.java)
+            if (page.items.isNotEmpty()) seen += page.items.single().contentId
+            cursor = page.nextCursor
+        }
+        check(seen.size == 3) { "expected three distinct rows, got " + seen }
+        check(seen.toSet().size == 3)
+    }
+
+    @Test
+    fun `an admin can delegate another school's review queue to a teacher`() {
+        ensureOtherSchool()
+        val admin = seed("0744600213", Role.ADMIN, "Platform Admin")
+        val delegate = teacher("0744600214")
+        val scoped = contentUnits.save(unit("Delegated unit", "Mathematics", "UNREVIEWED").apply {
+            schoolId = otherSchoolId
+            scope = LearningScope.SCHOOL
+        })
+
+        val before = read(
+            mockMvc.perform(
+                get("/teacher/review/queue").param("state", "UNREVIEWED")
+                    .header("Authorization", auth(token(delegate)))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(before.items.none { it.contentId == scoped.id.toString() })
+
+        mockMvc.perform(
+            post("/admin/content/review-delegations")
+                .header("Authorization", auth(token(admin)))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                    objectMapper.writeValueAsString(
+                        mapOf(
+                            "delegateUserId" to delegate.id.toString(),
+                            "scope" to "SCHOOL",
+                            "schoolId" to otherSchoolId.toString(),
+                        )
+                    )
+                )
+        ).andExpect(status().isOk)
+
+        val after = read(
+            mockMvc.perform(
+                get("/teacher/review/queue").param("state", "UNREVIEWED")
+                    .header("Authorization", auth(token(delegate)))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(after.items.any { it.contentId == scoped.id.toString() }) {
+            "a delegated school row must appear in the teacher queue"
+        }
+        decide(delegate, "APPROVE", scoped)
+    }
+
+    @Test
+    fun `regenerating a blocked unit queues the original request and clears stale decisions`() {
+        val teacher = teacher("0744600215")
+        val token = token(teacher)
+        val unit = contentUnits.save(unit("Blocked item", "Mathematics", "UNREVIEWED"))
+        val request = GenerationRequest(
+            generationKey = unit.generationKey,
+            taskType = "NOTES",
+            subject = "Mathematics",
+            gradeLevel = "Grade 4",
+            language = "en",
+            standardVersion = "ke-cbc-content-v1",
+        )
+        generationJobs.save(
+            GenerationJobEntity().apply {
+                generationKey = unit.generationKey
+                taskType = "NOTES"
+                gradeLevel = "Grade 4"
+                status = "SUCCEEDED"
+                source = "USER"
+                requestedBy = teacher.id
+                schoolId = this@ReviewSurfaceTests.schoolId
+                requestPayload = objectMapper.writeValueAsString(request)
+            }
+        )
+        decide(teacher, "APPROVE", unit)
+
+        val payload = read(
+            mockMvc.perform(
+                post("/teacher/review/UNIT/" + unit.id + "/regenerate")
+                    .header("Authorization", auth(token))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"instructions\":\"Add a worked example\"}")
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            com.afrithecus.brainbox.api.content.web.ReviewRegeneratePayload::class.java,
+        )
+        check(payload.status == "QUEUED")
+        val job = generationJobs.findById(UUID.fromString(payload.jobId)).orElseThrow()
+        check(job.regenerate)
+        check(job.requestPayload!!.contains("Add a worked example"))
+        check(reviews.findAllByContentTypeAndContentIdAndContentVersion("UNIT", unit.id, 1).isEmpty()) {
+            "stale approvals must not survive regeneration"
+        }
     }
 
     // ---------------------------------------------------------------- fixtures

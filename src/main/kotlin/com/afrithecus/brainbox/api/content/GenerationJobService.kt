@@ -54,12 +54,17 @@ class GenerationJobService(
         schoolId: UUID? = null,
         requestedBy: UUID? = null,
         batchId: UUID? = null,
+        forceRegenerate: Boolean = false,
     ): GenerationJobEntity {
         val requestedSource = GenerationJobSource.normalize(source)
         val existing = generationJobs
             .findAllByGenerationKeyOrderByCreatedAtAsc(request.generationKey)
             .lastOrNull()
-        if (existing != null && existing.status == STATUS_SUCCEEDED) return existing
+        if (existing != null && existing.status == STATUS_SUCCEEDED && !forceRegenerate) return existing
+        // Never reset a job another worker is already executing. The caller gets the
+        // live row and the UI simply waits for that regeneration instead of starting a
+        // second model call against the same unit.
+        if (existing != null && existing.status == STATUS_RUNNING && forceRegenerate) return existing
 
         // H3: idempotency before budget. Only a brand-new key spends budget.
         if (existing == null) budget.enforce(schoolId)
@@ -79,6 +84,7 @@ class GenerationJobService(
         job.lastError = null
         job.maxAttempts = properties.worker.maxAttempts
         job.requestPayload = mapper.writeValueAsString(request)
+        job.regenerate = forceRegenerate
         return generationJobs.save(job)
     }
 

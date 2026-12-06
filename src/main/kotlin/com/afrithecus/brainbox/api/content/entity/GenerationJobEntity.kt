@@ -82,4 +82,12 @@ class GenerationJobEntity : BaseEntity() {
     /** The validator findings the last revision was asked to fix. */
     @Column(name = "loop_feedback", columnDefinition = "text")
     var loopFeedback: String? = null
+
+    /**
+     * Set when a reviewer asks to regenerate a blocked unit. The worker bypasses
+     * the generation-key cache, revises the existing row in place, and clears the
+     * flag once the new content is written.
+     */
+    @Column(nullable = false)
+    var regenerate: Boolean = false
 }

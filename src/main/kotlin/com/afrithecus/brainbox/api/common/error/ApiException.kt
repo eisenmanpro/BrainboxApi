@@ -17,3 +17,5 @@ fun notFound(message: String) = ApiException(ApiErrorCode.NOT_FOUND, message)
 
 fun conflict(message: String, details: Map<String, Any?>? = null) =
     ApiException(ApiErrorCode.CONFLICT, message, details)
+
+fun forbidden(message: String) = ApiException(ApiErrorCode.FORBIDDEN, message)

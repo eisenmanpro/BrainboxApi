@@ -1,5 +1,6 @@
 package com.afrithecus.brainbox.api.content
 
+import com.afrithecus.brainbox.api.content.ai.GenerationRequest
 import com.afrithecus.brainbox.api.content.entity.ContentUnitEntity
 import com.afrithecus.brainbox.api.content.entity.GenerationJobEntity
 import com.afrithecus.brainbox.api.content.repository.AgentRunRepository
@@ -44,13 +45,35 @@ class ContentTaskLoop(
 
     fun run(jobId: UUID): ContentUnitEntity? {
         val job = jobs.findById(jobId).orElse(null) ?: return null
+        // A reviewer-triggered regeneration bypasses the generation-key cache and
+        // revises the existing unit in place. Clear the flag only after the model
+        // call succeeds so a failed attempt is retried as a regeneration, not as a
+        // cache hit on the old content.
+        if (job.regenerate) {
+            val request = jobService.decode(job) ?: return null
+            val revised = router.revise(job, request) ?: return router.runQueued(jobId)
+            job.regenerate = false
+            jobs.save(job)
+            val result = finishLoop(job, request, revised)
+            // The normal runQueued path completes the job; the regeneration branch
+            // bypasses it, so it must record completion itself or the row stays RUNNING
+            // forever and the worker never projects the new content.
+            jobService.complete(job.id)
+            return result
+        }
         // A cache hit is completed idempotently by the router; nothing to revise.
         if (units.findByGenerationKey(job.generationKey) != null) {
             return router.runQueued(jobId)
         }
 
-        var unit = router.runQueued(jobId) ?: return null
+        val unit = router.runQueued(jobId) ?: return null
         val request = jobService.decode(job) ?: return unit
+        return finishLoop(job, request, unit)
+    }
+
+    /** Validate, optionally revise within the iteration/cost budget, then persist loop state. */
+    private fun finishLoop(job: GenerationJobEntity, request: GenerationRequest, start: ContentUnitEntity): ContentUnitEntity {
+        var unit = start
         val maxIterations = properties.loop.maxIterations.coerceAtLeast(1)
         var iterations = 1
         var feedback = job.loopFeedback

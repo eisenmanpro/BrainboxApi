@@ -125,6 +125,19 @@ class AdminContentController(
         ),
     )
 
+    /** Platform-admin regeneration of a blocked unit from its original request. */
+    @PostMapping("/units/{unitId}/regenerate")
+    fun regenerateUnit(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable unitId: String,
+        @RequestBody(required = false) request: ReviewRegenerateRequest?,
+    ): ReviewRegeneratePayload = review.regenerate(
+        actor(current),
+        "UNIT",
+        runCatching { UUID.fromString(unitId) }.getOrNull() ?: throw invalidArgument("unitId is not a valid identifier"),
+        request?.instructions,
+    )
+
     @GetMapping("/schedules")
     fun schedules(): List<AdminSchedulePayload> = control.listSchedules()
 

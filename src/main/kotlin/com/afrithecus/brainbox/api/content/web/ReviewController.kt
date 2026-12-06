@@ -35,9 +35,11 @@ class ReviewController(
         @RequestParam(required = false) state: String?,
         @RequestParam(required = false) subject: String?,
         @RequestParam(required = false) grade: String?,
+        @RequestParam(required = false) taskType: String?,
+        @RequestParam(required = false) search: String?,
         @RequestParam(required = false, defaultValue = "20") limit: Int,
         @RequestParam(required = false) cursor: String?,
-    ): ReviewQueuePayload = service.queue(actor(currentUser), state, subject, grade, limit, cursor)
+    ): ReviewQueuePayload = service.queue(actor(currentUser), state, subject, grade, taskType, search, limit, cursor)
 
     @GetMapping("/{contentType}/{contentId}")
     fun item(
@@ -54,6 +56,19 @@ class ReviewController(
         @PathVariable contentId: String,
         @RequestBody request: ReviewDecisionRequest,
     ): ModerationOutcomePayload = service.decide(actor(currentUser), contentType, uuid(contentId), request)
+
+    @PostMapping("/{contentType}/{contentId}/regenerate")
+    fun regenerate(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable contentType: String,
+        @PathVariable contentId: String,
+        @RequestBody(required = false) request: ReviewRegenerateRequest?,
+    ): ReviewRegeneratePayload = service.regenerate(
+        actor(currentUser),
+        contentType,
+        uuid(contentId),
+        request?.instructions,
+    )
 
     @GetMapping("/{contentType}/{contentId}/decisions")
     fun decisions(
