@@ -15,6 +15,7 @@ import com.afrithecus.brainbox.api.identity.LearnerAccess
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.notification.NotificationService
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.time.Clock
@@ -31,13 +32,18 @@ class FeedbackService(
     private val templateRepository: FeedbackTemplateRepository,
     private val userRepository: UserRepository,
     private val codec: QuestionCodec,
+    private val notifications: NotificationService,
     private val clock: Clock,
 ) {
+
+    private val now: java.time.Instant get() = clock.instant()
 
     @Transactional(readOnly = true)
     fun templates(teacher: UserEntity): List<FeedbackTemplatePayload> {
         requireTeacher(teacher)
-        return templateRepository.findAllByTeacherIdOrderByCreatedAtDesc(teacher.id).map(::templatePayload)
+        return SYSTEM_TEMPLATES + templateRepository
+            .findAllByTeacherIdOrderByCreatedAtDesc(teacher.id)
+            .map(::templatePayload)
     }
 
     @Transactional
@@ -48,6 +54,9 @@ class FeedbackService(
         val content = request.content.trim()
         if (content.isEmpty()) throw invalidArgument("Template content is required")
         val clientId = request.id.trim().takeIf { it.isNotEmpty() } ?: "ft_" + UUID.randomUUID()
+        if (clientId.startsWith(SYSTEM_TEMPLATE_PREFIX)) {
+            throw invalidArgument("Built-in templates cannot be edited; copy one to your own templates")
+        }
         val existing = templateRepository.findByClientId(clientId)
         if (existing != null && existing.teacherId != teacher.id) throw forbidden("Not your template")
         val entity = existing ?: FeedbackTemplateEntity().apply {
@@ -64,6 +73,9 @@ class FeedbackService(
     @Transactional
     fun deleteTemplate(teacher: UserEntity, templateIdRaw: String) {
         requireTeacher(teacher)
+        if (templateIdRaw.startsWith(SYSTEM_TEMPLATE_PREFIX)) {
+            throw invalidArgument("Built-in templates cannot be deleted")
+        }
         val entity = resolveTemplate(teacher, templateIdRaw) ?: return
         templateRepository.delete(entity)
     }
@@ -96,6 +108,7 @@ class FeedbackService(
         val student = userRepository.findById(studentId).orElse(null)
             ?: throw invalidArgument("studentId does not reference a learner")
         LearnerAccess.requireFull(student, "feedback")
+        val isNew = existing == null
         entity.studentId = studentId
         entity.submissionId = request.submissionId.trim().takeIf { it.isNotEmpty() }
         entity.textFeedback = request.textFeedback?.trim()?.takeIf { it.isNotEmpty() }
@@ -104,13 +117,88 @@ class FeedbackService(
         entity.rubricScores = codec.toJson(
             request.rubricScores.filter { it.key.isNotBlank() }.mapValues { it.value.toString() },
         )
+        entity.sourceKind = request.sourceKind?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        entity.sourceId = request.sourceId?.trim()?.takeIf { it.isNotEmpty() }
+        entity.templateId = request.templateId?.trim()?.takeIf { it.isNotEmpty() }
+        if (isNew) {
+            entity.deliveryState = "DELIVERED"
+            entity.deliveredAt = now
+        }
         feedbackRepository.saveAndFlush(entity)
+        if (isNew) {
+            notifications.notifyUser(
+                userId = student.id,
+                title = "New feedback from " + teacher.name,
+                message = entity.textFeedback?.take(140) ?: "Open to read the feedback.",
+                actionRoute = "feedback_detail/" + clientId,
+                actionLabel = "Open feedback",
+                metadata = mapOf(
+                    "kind" to "teacher_feedback",
+                    "feedbackId" to clientId,
+                    "teacherId" to teacher.id.toString(),
+                ),
+                dedupeKey = "teacher_feedback:" + clientId,
+            )
+        }
         return feedbackPayload(entity)
     }
 
     @Transactional
     fun submitBulk(teacher: UserEntity, requests: List<TeacherFeedbackPayload>): List<TeacherFeedbackPayload> =
         requests.map { submit(teacher, it) }
+
+    // ------------------------------------------------------------ learner reads
+
+    @Transactional(readOnly = true)
+    fun inbox(student: UserEntity): List<TeacherFeedbackPayload> {
+        if (student.role != Role.STUDENT) throw forbidden("Student access only")
+        return feedbackRepository.findAllByStudentIdOrderByCreatedAtDesc(student.id).map(::feedbackPayload)
+    }
+
+    @Transactional(readOnly = true)
+    fun inboxForParent(parent: UserEntity, childIdRaw: String): List<TeacherFeedbackPayload> {
+        val childId = parseUuid(childIdRaw, "childId")
+        val child = userRepository.findById(childId).orElse(null) ?: throw notFound("Child not found")
+        if (parent.role != Role.ADMIN && child.parentUserId != parent.id && child.id != parent.id) {
+            throw forbidden("Not your linked child")
+        }
+        return feedbackRepository.findAllByStudentIdOrderByCreatedAtDesc(child.id).map(::feedbackPayload)
+    }
+
+    @Transactional(readOnly = true)
+    fun getForStudent(student: UserEntity, feedbackId: String): TeacherFeedbackPayload =
+        feedbackPayload(requireLearnerFeedback(student, feedbackId))
+
+    @Transactional
+    fun markRead(student: UserEntity, feedbackId: String): TeacherFeedbackPayload {
+        val entity = requireLearnerFeedback(student, feedbackId)
+        if (entity.readAt == null) {
+            entity.readAt = now
+            entity.deliveryState = if (entity.acknowledgedAt != null) "ACKNOWLEDGED" else "READ"
+            feedbackRepository.saveAndFlush(entity)
+        }
+        return feedbackPayload(entity)
+    }
+
+    @Transactional
+    fun acknowledge(student: UserEntity, feedbackId: String, note: String?): TeacherFeedbackPayload {
+        val entity = requireLearnerFeedback(student, feedbackId)
+        val cleanNote = note?.trim()?.takeIf { it.isNotEmpty() }?.take(1000)
+        entity.readAt = entity.readAt ?: now
+        entity.acknowledgedAt = now
+        entity.acknowledgementNote = cleanNote
+        entity.deliveryState = "ACKNOWLEDGED"
+        feedbackRepository.saveAndFlush(entity)
+        return feedbackPayload(entity)
+    }
+
+    private fun requireLearnerFeedback(student: UserEntity, feedbackId: String): TeacherFeedbackEntity {
+        if (student.role != Role.STUDENT) throw forbidden("Student access only")
+        val entity = feedbackRepository.findByClientId(feedbackId.trim())
+            ?: throw notFound("Feedback not found")
+        if (entity.studentId != student.id) throw notFound("Feedback not found")
+        return entity
+    }
 
     // ------------------------------------------------------------ internals
 
@@ -132,6 +220,7 @@ class FeedbackService(
         title = entity.title,
         content = entity.content,
         category = entity.category,
+        isSystem = false,
     )
 
     private fun feedbackPayload(entity: TeacherFeedbackEntity) = TeacherFeedbackPayload(
@@ -145,7 +234,18 @@ class FeedbackService(
         rubricScores = codec.parseMap(entity.rubricScores)
             ?.mapValues { it.value.toIntOrNull() ?: 0 }
             ?: emptyMap(),
+        deliveryState = entity.deliveryState,
+        deliveredAt = entity.deliveredAt?.toEpochMilli(),
+        readAt = entity.readAt?.toEpochMilli(),
+        acknowledgedAt = entity.acknowledgedAt?.toEpochMilli(),
+        acknowledgementNote = entity.acknowledgementNote,
+        sourceKind = entity.sourceKind,
+        sourceId = entity.sourceId,
+        templateId = entity.templateId,
+        teacherName = userRepository.findById(entity.teacherId).map { it.name }.orElse(null),
+        studentName = userRepository.findById(entity.studentId).map { it.name }.orElse(null),
         createdAt = entity.createdAt.toEpochMilli(),
+        updatedAt = entity.updatedAt.toEpochMilli(),
     )
 
     private fun parseUuid(raw: String, field: String): UUID =
@@ -157,4 +257,96 @@ class FeedbackService(
     }
 
     private fun forbidden(message: String) = ApiException(ApiErrorCode.FORBIDDEN, message)
+
+    private companion object {
+        const val SYSTEM_TEMPLATE_PREFIX = "sys_feedback_"
+
+        val SYSTEM_TEMPLATES = listOf(
+            FeedbackTemplatePayload(
+                id = "sys_feedback_strong_improvement",
+                title = "Strong improvement",
+                content = "You have made a clear improvement in this work. Keep using the same method and check your answers before submitting.",
+                category = "Encouragement",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_consistent_effort",
+                title = "Consistent effort",
+                content = "Your consistent effort is showing in the quality of your work. Keep the same weekly routine.",
+                category = "Encouragement",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_best_work",
+                title = "Best work",
+                content = "This is some of your best work. The structure is clear and the key ideas are well explained.",
+                category = "Encouragement",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_accuracy",
+                title = "Accuracy correction",
+                content = "Check the accuracy of your answers. Re-read the question, underline the key information and verify each step before finishing.",
+                category = "Technical",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_working",
+                title = "Show your working",
+                content = "Show every step of your working, including the formula, substitution and final unit. This makes your method easy to follow and earns method marks.",
+                category = "Technical",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_presentation",
+                title = "Presentation fix",
+                content = "Improve the presentation: use clear headings, leave a line between sections and keep your handwriting readable.",
+                category = "Technical",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_missing_prerequisite",
+                title = "Missing prerequisite",
+                content = "This work shows a gap in an earlier skill. Revise the prerequisite first, then attempt this task again.",
+                category = "Critical",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_incomplete",
+                title = "Incomplete work",
+                content = "The work is incomplete. Finish every part of the task and check that each question has an answer.",
+                category = "Critical",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_revision",
+                title = "Needs revision",
+                content = "Revise this topic before the next assessment. Focus on the examples and practise two similar questions.",
+                category = "Critical",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_homework_followup",
+                title = "Homework follow-up",
+                content = "Complete the missing homework and bring it to the next lesson. Ask for help if a question is unclear.",
+                category = "General",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_next_steps",
+                title = "Next steps",
+                content = "Next steps: correct the highlighted items, then complete the practice questions on the same topic.",
+                category = "General",
+                isSystem = true,
+            ),
+            FeedbackTemplatePayload(
+                id = "sys_feedback_reading",
+                title = "Reading habit",
+                content = "Read for at least fifteen minutes today and write down two new words with their meanings.",
+                category = "General",
+                isSystem = true,
+            ),
+        )
+    }
+
 }

@@ -73,8 +73,9 @@ class FeedbackWebTests(
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             Array<FeedbackTemplatePayload>::class.java,
         )
-        check(templates.size == 1)
-        check(templates.single().category == "Encouragement")
+        check(templates.count { !it.isSystem } == 1)
+        check(templates.single { !it.isSystem }.category == "Encouragement")
+        check(templates.any { it.isSystem }) { "the built-in template catalogue must be available" }
 
         val feedback = TeacherFeedbackPayload(
             id = "fb_1", submissionId = "sub_1", studentId = student.id.toString(),
@@ -122,6 +123,42 @@ class FeedbackWebTests(
             Array<TeacherFeedbackPayload>::class.java,
         )
         check(filtered.size == 3)
+
+        // Learner delivery, read and acknowledgement.
+        val studentToken = token(student)
+        val inbox = objectMapper.readValue(
+            mockMvc.perform(get("/student/feedback").header("Authorization", auth(studentToken)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<TeacherFeedbackPayload>::class.java,
+        )
+        check(inbox.size == 3)
+        check(inbox.all { it.deliveryState == "DELIVERED" })
+        val read = objectMapper.readValue(
+            mockMvc.perform(post("/student/feedback/fb_1/read").header("Authorization", auth(studentToken)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TeacherFeedbackPayload::class.java,
+        )
+        check(read.deliveryState == "READ")
+        check(read.readAt != null)
+        val ack = objectMapper.readValue(
+            mockMvc.perform(post("/student/feedback/fb_1/acknowledge")
+                .header("Authorization", auth(studentToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"note\":\"I will correct the working.\"}"))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TeacherFeedbackPayload::class.java,
+        )
+        check(ack.deliveryState == "ACKNOWLEDGED")
+        check(ack.acknowledgementNote == "I will correct the working.")
+
+        val otherStudent = user(Role.STUDENT, "Other Learner", "0755060004")
+        mockMvc.perform(get("/student/feedback/fb_1").header("Authorization", auth(token(otherStudent))))
+            .andExpect(status().isNotFound)
+
+        // A system template cannot be edited or deleted.
+        mockMvc.perform(delete("/teacher/feedback/templates/sys_feedback_strong_improvement")
+            .header("Authorization", auth(t)))
+            .andExpect(status().isBadRequest)
 
         // Ownership and role gates.
         mockMvc.perform(delete("/teacher/feedback/templates/ft_1").header("Authorization", auth(token(other))))

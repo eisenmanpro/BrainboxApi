@@ -4,6 +4,7 @@ import com.afrithecus.brainbox.api.common.jpa.BaseEntity
 import jakarta.persistence.Column
 import jakarta.persistence.Entity
 import jakarta.persistence.Table
+import java.time.Instant
 import java.util.UUID
 
 /** Feedback a teacher leaves for a submission (doc 04 section 7.2/7.3). */
@@ -36,4 +37,30 @@ class TeacherFeedbackEntity : BaseEntity() {
     /** JSON object string of criterion -> score. */
     @Column(name = "rubric_scores", columnDefinition = "text")
     var rubricScores: String? = null
+
+    /** STORED -> DELIVERED -> READ -> ACKNOWLEDGED. */
+    @Column(name = "delivery_state", nullable = false, length = 16)
+    var deliveryState: String = "DELIVERED"
+
+    @Column(name = "delivered_at")
+    var deliveredAt: Instant? = null
+
+    @Column(name = "read_at")
+    var readAt: Instant? = null
+
+    @Column(name = "acknowledged_at")
+    var acknowledgedAt: Instant? = null
+
+    @Column(name = "acknowledgement_note", columnDefinition = "text")
+    var acknowledgementNote: String? = null
+
+    /** HOMEWORK, QUIZ, EXAM, PAPER or GENERAL. */
+    @Column(name = "source_kind", length = 24)
+    var sourceKind: String? = null
+
+    @Column(name = "source_id", length = 120)
+    var sourceId: String? = null
+
+    @Column(name = "template_id", length = 80)
+    var templateId: String? = null
 }
