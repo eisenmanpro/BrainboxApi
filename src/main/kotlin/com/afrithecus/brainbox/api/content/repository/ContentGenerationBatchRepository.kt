@@ -18,7 +18,6 @@ interface ContentGenerationBatchRepository : JpaRepository<ContentGenerationBatc
             "(:source IS NULL OR b.source = :source) AND " +
             "(:gradeLevel IS NULL OR b.gradeLevel = :gradeLevel) AND " +
             "(:subject IS NULL OR LOWER(COALESCE(b.subject, '')) = LOWER(:subject)) AND " +
-            "(:createdBy IS NULL OR b.createdBy = :createdBy) AND " +
             "(:after IS NULL OR b.createdAt > :after) " +
             "ORDER BY b.createdAt DESC"
     )
@@ -27,7 +26,6 @@ interface ContentGenerationBatchRepository : JpaRepository<ContentGenerationBatc
         @Param("source") source: String?,
         @Param("gradeLevel") gradeLevel: String?,
         @Param("subject") subject: String?,
-        @Param("createdBy") createdBy: UUID?,
         @Param("after") after: Instant?,
         pageable: Pageable,
     ): List<ContentGenerationBatchEntity>

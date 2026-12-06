@@ -29,6 +29,7 @@ import com.afrithecus.brainbox.api.content.web.BatchEnqueueRequest
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.model.LearningScope
+import jakarta.persistence.EntityManager
 import org.springframework.data.domain.PageRequest
 import org.springframework.scheduling.support.CronExpression
 import org.springframework.stereotype.Service
@@ -58,6 +59,7 @@ class AdminContentControlService(
     private val queueAdmin: ContentQueueAdminService,
     private val mapper: ObjectMapper,
     private val clock: Clock,
+    private val em: EntityManager,
 ) {
 
     @Transactional(readOnly = true)
@@ -124,15 +126,24 @@ class AdminContentControlService(
 
     @Transactional(readOnly = true)
     fun listBatches(status: String?, source: String?, gradeLevel: String?, subject: String?, createdBy: String?, after: Long?, limit: Int): List<AdminBatchPayload> {
-        val rows = batches.search(
-            status?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            source?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            gradeLevel?.trim()?.takeIf { it.isNotEmpty() },
-            subject?.trim()?.takeIf { it.isNotEmpty() },
-            createdBy?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "createdBy") },
-            after?.let { Instant.ofEpochMilli(it) },
-            PageRequest.of(0, limit.coerceIn(1, 200)),
-        )
+        val creator = createdBy?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "createdBy") }
+        val jpql = StringBuilder("SELECT b FROM ContentGenerationBatchEntity b WHERE 1=1")
+        status?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND b.status = :status") }
+        source?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND b.source = :source") }
+        gradeLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND b.gradeLevel = :gradeLevel") }
+        subject?.trim()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND LOWER(COALESCE(b.subject, '')) = LOWER(:subject)") }
+        if (creator != null) jpql.append(" AND b.createdBy = :createdBy")
+        after?.let { jpql.append(" AND b.createdAt > :after") }
+        jpql.append(" ORDER BY b.createdAt DESC")
+        val query = em.createQuery(jpql.toString(), ContentGenerationBatchEntity::class.java)
+        status?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("status", it) }
+        source?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("source", it) }
+        gradeLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("gradeLevel", it) }
+        subject?.trim()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("subject", it) }
+        if (creator != null) query.setParameter("createdBy", creator)
+        after?.let { query.setParameter("after", Instant.ofEpochMilli(it)) }
+        query.maxResults = limit.coerceIn(1, 200)
+        val rows = query.resultList
         val names = userNameMap(rows.mapNotNull { it.createdBy })
         return rows.map { toPayload(it, names) }
     }
@@ -164,17 +175,30 @@ class AdminContentControlService(
         after: Long?,
         limit: Int,
     ): List<AdminJobPayload> {
-        val rows = jobs.search(
-            status?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            source?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            taskType?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            gradeLevel?.trim()?.takeIf { it.isNotEmpty() },
-            schoolId?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "schoolId") },
-            requestedBy?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "requestedBy") },
-            batchId?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "batchId") },
-            after?.let { Instant.ofEpochMilli(it) },
-            PageRequest.of(0, limit.coerceIn(1, 200)),
-        )
+        val school = schoolId?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "schoolId") }
+        val requester = requestedBy?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "requestedBy") }
+        val batch = batchId?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "batchId") }
+        val jpql = StringBuilder("SELECT j FROM GenerationJobEntity j WHERE 1=1")
+        status?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND j.status = :status") }
+        source?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND j.source = :source") }
+        taskType?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND j.taskType = :taskType") }
+        gradeLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND j.gradeLevel = :gradeLevel") }
+        if (school != null) jpql.append(" AND j.schoolId = :schoolId")
+        if (requester != null) jpql.append(" AND j.requestedBy = :requestedBy")
+        if (batch != null) jpql.append(" AND j.batchId = :batchId")
+        after?.let { jpql.append(" AND j.createdAt > :after") }
+        jpql.append(" ORDER BY j.createdAt DESC")
+        val query = em.createQuery(jpql.toString(), com.afrithecus.brainbox.api.content.entity.GenerationJobEntity::class.java)
+        status?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("status", it) }
+        source?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("source", it) }
+        taskType?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("taskType", it) }
+        gradeLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("gradeLevel", it) }
+        if (school != null) query.setParameter("schoolId", school)
+        if (requester != null) query.setParameter("requestedBy", requester)
+        if (batch != null) query.setParameter("batchId", batch)
+        after?.let { query.setParameter("after", Instant.ofEpochMilli(it)) }
+        query.maxResults = limit.coerceIn(1, 200)
+        val rows = query.resultList
         val names = userNameMap(rows.mapNotNull { it.requestedBy })
         return rows.map { toJobPayload(it, names) }
     }
@@ -203,17 +227,28 @@ class AdminContentControlService(
             runCatching { LearningScope.valueOf(it.uppercase()) }.getOrNull()
                 ?: throw invalidArgument("scope must be GLOBAL, SCHOOL or SCHOOL_GRADE_CLASS")
         }
-        return units.searchAdmin(
-            taskType?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            reviewState?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            subject?.trim()?.takeIf { it.isNotEmpty() },
-            grade?.trim()?.takeIf { it.isNotEmpty() },
-            scopeValue,
-            batchId?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "batchId") },
-            provenance?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
-            after?.let { Instant.ofEpochMilli(it) },
-            PageRequest.of(0, limit.coerceIn(1, 200)),
-        ).map(::toUnitPayload)
+        val batch = batchId?.trim()?.takeIf { it.isNotEmpty() }?.let { parseUuid(it, "batchId") }
+        val jpql = StringBuilder("SELECT u FROM ContentUnitEntity u WHERE 1=1")
+        taskType?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND u.taskType = :taskType") }
+        reviewState?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND u.reviewState = :reviewState") }
+        subject?.trim()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND LOWER(u.subject) = LOWER(:subject)") }
+        grade?.trim()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND u.gradeLevel = :grade") }
+        if (scopeValue != null) jpql.append(" AND u.scope = :scope")
+        if (batch != null) jpql.append(" AND u.batchId = :batchId")
+        provenance?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { jpql.append(" AND u.provenance = :provenance") }
+        after?.let { jpql.append(" AND u.createdAt > :after") }
+        jpql.append(" ORDER BY u.createdAt DESC")
+        val query = em.createQuery(jpql.toString(), com.afrithecus.brainbox.api.content.entity.ContentUnitEntity::class.java)
+        taskType?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("taskType", it) }
+        reviewState?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("reviewState", it) }
+        subject?.trim()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("subject", it) }
+        grade?.trim()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("grade", it) }
+        if (scopeValue != null) query.setParameter("scope", scopeValue)
+        if (batch != null) query.setParameter("batchId", batch)
+        provenance?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { query.setParameter("provenance", it) }
+        after?.let { query.setParameter("after", Instant.ofEpochMilli(it)) }
+        query.maxResults = limit.coerceIn(1, 200)
+        return query.resultList.map(::toUnitPayload)
     }
 
     @Transactional(readOnly = true)

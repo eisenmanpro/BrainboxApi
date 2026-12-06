@@ -175,7 +175,7 @@ class TeacherContentService(
                 title = post.title.ifBlank { primary.title ?: "Platform material" },
                 description = post.description.orEmpty(),
                 content = primary.content.orEmpty(),
-                subject = post.subject,
+                subject = post.customSubjectName?.takeIf { it.isNotBlank() } ?: post.subject,
                 gradeLevel = post.gradeLevel.orEmpty(),
                 topic = post.topic.orEmpty(),
                 cbcStrand = post.cbcStrand,

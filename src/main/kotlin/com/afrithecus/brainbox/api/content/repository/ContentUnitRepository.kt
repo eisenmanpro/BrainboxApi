@@ -65,7 +65,6 @@ interface ContentUnitRepository : JpaRepository<ContentUnitEntity, UUID> {
             "(:subject IS NULL OR LOWER(u.subject) = LOWER(:subject)) AND " +
             "(:grade IS NULL OR u.gradeLevel = :grade) AND " +
             "(:scope IS NULL OR u.scope = :scope) AND " +
-            "(:batchId IS NULL OR u.batchId = :batchId) AND " +
             "(:provenance IS NULL OR u.provenance = :provenance) AND " +
             "(:after IS NULL OR u.createdAt > :after) " +
             "ORDER BY u.createdAt DESC"
@@ -76,7 +75,6 @@ interface ContentUnitRepository : JpaRepository<ContentUnitEntity, UUID> {
         @Param("subject") subject: String?,
         @Param("grade") grade: String?,
         @Param("scope") scope: com.afrithecus.brainbox.api.learning.model.LearningScope?,
-        @Param("batchId") batchId: UUID?,
         @Param("provenance") provenance: String?,
         @Param("after") after: Instant?,
         pageable: Pageable,

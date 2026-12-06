@@ -79,9 +79,6 @@ interface GenerationJobRepository : JpaRepository<GenerationJobEntity, UUID> {
             "(:source IS NULL OR j.source = :source) AND " +
             "(:taskType IS NULL OR j.taskType = :taskType) AND " +
             "(:gradeLevel IS NULL OR j.gradeLevel = :gradeLevel) AND " +
-            "(:schoolId IS NULL OR j.schoolId = :schoolId) AND " +
-            "(:requestedBy IS NULL OR j.requestedBy = :requestedBy) AND " +
-            "(:batchId IS NULL OR j.batchId = :batchId) AND " +
             "(:after IS NULL OR j.createdAt > :after) " +
             "ORDER BY j.createdAt DESC"
     )
@@ -90,9 +87,6 @@ interface GenerationJobRepository : JpaRepository<GenerationJobEntity, UUID> {
         @Param("source") source: String?,
         @Param("taskType") taskType: String?,
         @Param("gradeLevel") gradeLevel: String?,
-        @Param("schoolId") schoolId: UUID?,
-        @Param("requestedBy") requestedBy: UUID?,
-        @Param("batchId") batchId: UUID?,
         @Param("after") after: Instant?,
         pageable: Pageable,
     ): List<GenerationJobEntity>
