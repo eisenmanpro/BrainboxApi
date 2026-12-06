@@ -42,11 +42,12 @@ class StudentClassChatController(private val service: ClassChatService) {
         @RequestParam(required = false) replyTo: String?,
         @RequestParam(defaultValue = "false") isAnnouncement: Boolean,
         @RequestParam(required = false) clientMessageId: String?,
+        @RequestParam(required = false) relatedMaterialId: String?,
         @RequestBody(required = false) attachments: List<MessageAttachmentPayload>?,
     ): ClassGroupMessagePayload = service.send(
         current,
         groupId,
-        SendMessageRequest(text = text, attachments = attachments),
+        SendMessageRequest(text = text, attachments = attachments, relatedMaterialId = relatedMaterialId),
         replyTo,
         isAnnouncement,
         clientMessageId,

@@ -16,4 +16,10 @@ interface ClassGroupMessageRepository : JpaRepository<ClassGroupMessageEntity, U
     fun findFirstByGroupIdOrderByCreatedAtDesc(groupId: UUID): ClassGroupMessageEntity?
 
     fun findByGroupIdAndClientMessageId(groupId: UUID, clientMessageId: String): ClassGroupMessageEntity?
+
+    /** Group messages that shared one material, used by the teacher usage panel. */
+    fun findAllByRelatedMaterialIdAndSenderIdOrderByCreatedAtDesc(
+        relatedMaterialId: String,
+        senderId: UUID,
+    ): List<ClassGroupMessageEntity>
 }

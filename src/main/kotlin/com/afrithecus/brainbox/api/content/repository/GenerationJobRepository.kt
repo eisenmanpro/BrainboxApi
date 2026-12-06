@@ -67,6 +67,8 @@ interface GenerationJobRepository : JpaRepository<GenerationJobEntity, UUID> {
     /** Router upsert lookup: the newest job row for a generation key. */
     fun findAllByGenerationKeyOrderByCreatedAtAsc(generationKey: String): List<GenerationJobEntity>
 
+    fun findAllByRequestedByOrderByCreatedAtDesc(requestedBy: UUID): List<GenerationJobEntity>
+
     /**
      * Phase 7.5a worker claim, extended by H2. The oldest QUEUED jobs whose retry
      * schedule has elapsed (a null next_attempt_at is immediately claimable) and

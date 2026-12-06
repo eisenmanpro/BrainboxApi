@@ -13,4 +13,8 @@ interface HomeworkRepository : JpaRepository<HomeworkEntity, String> {
     fun findAllByIsDraftFalseAndIsActiveTrue(): List<HomeworkEntity>
 
     fun findAllByClassIdOrderByDueDateDesc(classId: java.util.UUID): List<HomeworkEntity>
+
+    fun findAllByRelatedMaterialIdAndIsDraftFalseAndIsActiveTrue(relatedMaterialId: String): List<HomeworkEntity>
+
+    fun findAllByRelatedMaterialIdInAndIsDraftFalseAndIsActiveTrue(relatedMaterialIds: Collection<String>): List<HomeworkEntity>
 }

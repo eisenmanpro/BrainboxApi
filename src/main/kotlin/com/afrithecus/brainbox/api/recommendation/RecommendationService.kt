@@ -178,7 +178,7 @@ class RecommendationService(
 
     private fun visiblePosts(user: UserEntity): List<LearningPostEntity> =
         postRepository.findAllByIsPublishedTrue()
-            .filter { ContentScope.isVisible(it.scope, it.schoolId, it.gradeLevel, it.teacherId, user) }
+            .filter { ContentScope.isVisible(it.visibility, it.scope, it.schoolId, it.gradeLevel, it.teacherId, user) }
 
     private fun item(
         post: LearningPostEntity,

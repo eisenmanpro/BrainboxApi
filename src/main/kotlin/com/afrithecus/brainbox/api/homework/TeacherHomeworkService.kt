@@ -29,6 +29,9 @@ import com.afrithecus.brainbox.api.homework.web.SubmissionPayload
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
+import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import com.afrithecus.brainbox.api.notification.NotificationService
 import com.afrithecus.brainbox.api.notification.model.NotificationType
 import com.afrithecus.brainbox.api.notification.model.NotificationUrgency
@@ -54,6 +57,8 @@ class TeacherHomeworkService(
     private val submissionRepository: HomeworkSubmissionRepository,
     private val questionRepository: HomeworkQuestionRepository,
     private val classRepository: TeacherClassRepository,
+    private val contentRepository: LearningContentRepository,
+    private val postRepository: LearningPostRepository,
     private val userRepository: UserRepository,
     private val codec: QuestionCodec,
     private val mapper: ObjectMapper,
@@ -100,6 +105,7 @@ class TeacherHomeworkService(
                 }
             }
         }
+        validateRelatedMaterial(teacher, request.relatedMaterialId)
         val entity = existing ?: HomeworkEntity().apply { id = request.id }
         apply(entity, request, clazz, teacher, kind, targets, reason)
         // Drafts may be saved before the content is complete; publishing enforces it.
@@ -326,6 +332,26 @@ class TeacherHomeworkService(
         return clazz
     }
 
+    /**
+     * A homework may reference a material the teacher can read. A private material
+     * from another teacher is refused; public/school material is allowed.
+     */
+    private fun validateRelatedMaterial(teacher: UserEntity, raw: String?) {
+        val id = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val materialId = runCatching { UUID.fromString(id) }.getOrNull()
+            ?: throw invalidArgument("relatedMaterialId is not a valid identifier")
+        val content = contentRepository.findById(materialId).orElse(null)
+            ?: throw notFound("Learning material not found")
+        val post = postRepository.findById(content.postId).orElse(null)
+            ?: throw notFound("Learning material post not found")
+        if (post.visibility == MaterialVisibility.PRIVATE && post.createdBy != teacher.id) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "That private material belongs to another teacher")
+        }
+        if (post.visibility != MaterialVisibility.GLOBAL && post.schoolId != null && post.schoolId != teacher.schoolId) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "That material belongs to another school")
+        }
+    }
+
     private fun requireTeacher(user: UserEntity) {
         if (user.role != Role.TEACHER) throw ApiException(ApiErrorCode.FORBIDDEN, "Teacher access only")
     }
@@ -358,6 +384,10 @@ class TeacherHomeworkService(
         entity.isPracticePaperUnlocked = request.isPracticePaperUnlocked
         entity.relatedPaperCode = request.relatedPaperCode?.trim()?.takeIf { it.isNotEmpty() }
         entity.relatedDocumentId = request.relatedDocumentId?.trim()?.takeIf { it.isNotEmpty() }
+        // Null means an older client did not send the field; an empty string clears it.
+        if (request.relatedMaterialId != null) {
+            entity.relatedMaterialId = request.relatedMaterialId.trim().takeIf { it.isNotEmpty() }
+        }
         entity.cbcStrandTag = request.cbcStrandTag?.trim()?.takeIf { it.isNotEmpty() }
         entity.cbcSubStrandTag = request.cbcSubStrandTag?.trim()?.takeIf { it.isNotEmpty() }
         entity.assignedStudentIds = codec.toJson(assignedStudentIds)
@@ -414,6 +444,7 @@ class TeacherHomeworkService(
         isPracticePaperUnlocked = homework.isPracticePaperUnlocked,
         relatedPaperCode = homework.relatedPaperCode,
         relatedDocumentId = homework.relatedDocumentId,
+        relatedMaterialId = homework.relatedMaterialId,
         cbcStrandTag = homework.cbcStrandTag,
         cbcSubStrandTag = homework.cbcSubStrandTag,
         assignedStudentIds = codec.parseList(homework.assignedStudentIds),

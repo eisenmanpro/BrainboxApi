@@ -178,6 +178,17 @@ class ReviewSurfaceTests(
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val page = objectMapper.readValue(body, ReviewQueuePayload::class.java)
         check(page.items.any { it.contentId == unit.id.toString() }) { "a gated unit must remain in the exception queue" }
+
+        val detail = read(
+            mockMvc.perform(
+                get("/teacher/review/UNIT/" + unit.id).header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewItemPayload::class.java,
+        )
+        check(detail.body == "Body for Warning item") { "the reviewer must receive the unit body" }
+        check(detail.steps.size == 3) { "the reviewer must receive every step, got " + detail.steps.size }
+        check(detail.steps.first().title == "Step 0")
+        check(detail.steps.first().body == "Explanation for step 0")
     }
 
     @Test

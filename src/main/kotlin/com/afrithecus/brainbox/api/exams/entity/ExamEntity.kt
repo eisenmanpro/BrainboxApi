@@ -86,4 +86,8 @@ class ExamEntity : BaseEntity() {
     /** Owner of a PERSONAL practice paper; null for every shared catalog paper. */
     @Column(name = "owner_user_id")
     var ownerUserId: UUID? = null
+
+    /** Learning material block id assigned as reading/context for this exam. */
+    @Column(name = "related_material_id", length = 64)
+    var relatedMaterialId: String? = null
 }

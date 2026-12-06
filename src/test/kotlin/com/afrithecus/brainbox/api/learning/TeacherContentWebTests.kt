@@ -6,6 +6,7 @@ import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.web.ContentAnalyticsPayload
 import com.afrithecus.brainbox.api.learning.web.MaterialUpdateRequest
+import com.afrithecus.brainbox.api.learning.web.MaterialVersionPayload
 import com.afrithecus.brainbox.api.learning.web.PublicMaterialPayload
 import com.afrithecus.brainbox.api.learning.web.TeacherContentDraftPayload
 import com.afrithecus.brainbox.api.learning.web.TeacherContentPayload
@@ -323,6 +324,78 @@ class TeacherContentWebTests(
                 .file(MockMultipartFile("uploadId", null, "text/plain", pending.toString().toByteArray()))
                 .header("Authorization", auth(token))
         ).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun `published versions are server-backed and restore republishes a snapshot`() {
+        val teacher = teacher("0744000199")
+        val token = token(teacher)
+        val postId = UUID.randomUUID().toString()
+        val materialId = UUID.randomUUID().toString()
+        val post = TeacherPostPayload(
+            id = postId, title = "Versioned notes", subject = "MATHEMATICS",
+            gradeLevel = "8", description = "Version history coverage",
+            scope = "SCHOOL_GRADE_CLASS", visibility = "PRIVATE",
+        )
+        mockMvc.perform(
+            post("/teacher/content/post").header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(post))
+        ).andExpect(status().isOk)
+        fun update(body: String) {
+            val content = TeacherContentPayload(
+                id = materialId, postId = postId, type = "NOTES",
+                title = "Versioned notes", content = body, orderIndex = 0,
+            )
+            mockMvc.perform(
+                put("/teacher/content/material/" + materialId).header("Authorization", auth(token))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(MaterialUpdateRequest(post, content)))
+            ).andExpect(status().isOk)
+        }
+        fun publish() {
+            mockMvc.perform(
+                post("/teacher/content/material/" + materialId + "/publish").header("Authorization", auth(token))
+            ).andExpect(status().isOk)
+        }
+
+        update("First body")
+        publish()
+        val first = read(
+            mockMvc.perform(get("/teacher/content/material/" + materialId + "/versions").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<MaterialVersionPayload>::class.java,
+        )
+        check(first.size == 1) { "publish must record one version" }
+        check(first.single().blocks.single().content == "First body")
+
+        update("Second body")
+        publish()
+        val second = read(
+            mockMvc.perform(get("/teacher/content/material/" + materialId + "/versions").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<MaterialVersionPayload>::class.java,
+        )
+        check(second.size == 2)
+        check(second.first().version == 2)
+        check(second.first().blocks.single().content == "Second body")
+
+        mockMvc.perform(
+            post("/teacher/content/material/" + materialId + "/versions/" + first.single().id + "/restore")
+                .header("Authorization", auth(token))
+        ).andExpect(status().isOk)
+
+        val restored = read(
+            mockMvc.perform(get("/teacher/content").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<TeacherContentPayload>::class.java,
+        )
+        check(restored.single().content == "First body") { "restore must re-apply the snapshot block body" }
+        val after = read(
+            mockMvc.perform(get("/teacher/content/material/" + materialId + "/versions").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<MaterialVersionPayload>::class.java,
+        )
+        check(after.size == 3) { "restoring creates a new revision" }
     }
 
     @Test

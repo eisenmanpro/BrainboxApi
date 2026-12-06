@@ -26,6 +26,8 @@ data class SendMessageRequest(
     @field:Size(max = 24)
     val category: String? = null,
     val priority: Boolean = false,
+    /** Learning material to share with the message (sender must be able to read it). */
+    val relatedMaterialId: String? = null,
 )
 
 data class TeacherSendMessageRequest(
@@ -43,6 +45,7 @@ data class TeacherSendMessageRequest(
     @field:Size(max = 24)
     val category: String? = null,
     val priority: Boolean = false,
+    val relatedMaterialId: String? = null,
 )
 
 data class MessagePayload(
@@ -85,6 +88,8 @@ data class MessagePayload(
     /** Composer category and priority, persisted per copy (V38). */
     val category: String = "GENERAL",
     val isPriority: Boolean = false,
+    /** A learning material shared with this message, if any. */
+    val relatedMaterialId: String? = null,
 )
 
 /** Archive state for one message copy the caller owns. */

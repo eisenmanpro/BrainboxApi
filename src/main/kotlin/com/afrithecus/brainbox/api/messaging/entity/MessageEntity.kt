@@ -82,6 +82,10 @@ class MessageEntity {
     @Column(name = "is_priority", nullable = false)
     var isPriority: Boolean = false
 
+    /** Optional learning material shared with this message; validated at send time. */
+    @Column(name = "related_material_id", length = 36)
+    var relatedMaterialId: String? = null
+
     @Column(name = "created_at", nullable = false, updatable = false)
     var createdAt: Instant = Instant.now()
 }

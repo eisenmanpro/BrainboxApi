@@ -31,6 +31,7 @@ import com.afrithecus.brainbox.api.learning.entity.ReadableFileEntity
 import com.afrithecus.brainbox.api.learning.model.ContentType
 import com.afrithecus.brainbox.api.learning.model.FileType
 import com.afrithecus.brainbox.api.learning.model.LearningScope
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
 import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import com.afrithecus.brainbox.api.learning.repository.ReadableFileRepository
@@ -114,6 +115,13 @@ class ContentProjectionService(
         // Phase 7.5 scope inheritance: the unit's scope and tenant reach the row the
         // learner reads, so ContentScope.isVisible enforces it.
         post.scope = unit.scope
+        // A generated unit has no authoring teacher, so the old
+        // SCHOOL_GRADE_CLASS value means school + grade, not author-only.
+        post.visibility = if (unit.scope == LearningScope.SCHOOL_GRADE_CLASS) {
+            MaterialVisibility.GRADE
+        } else {
+            MaterialVisibility.fromScope(unit.scope)
+        }
         post.schoolId = unit.schoolId
         post.gradeLevel = unit.gradeLevel
         post.teacherId = null
@@ -200,6 +208,11 @@ class ContentProjectionService(
         file.sizeBytes = (unit.body?.toByteArray(StandardCharsets.UTF_8)?.size ?: 0).toLong()
         file.body = unit.body
         file.scope = unit.scope
+        file.visibility = if (unit.scope == LearningScope.SCHOOL_GRADE_CLASS) {
+            MaterialVisibility.GRADE
+        } else {
+            MaterialVisibility.fromScope(unit.scope)
+        }
         file.schoolId = unit.schoolId
         file.gradeLevel = unit.gradeLevel
         file.isActive = reviewed

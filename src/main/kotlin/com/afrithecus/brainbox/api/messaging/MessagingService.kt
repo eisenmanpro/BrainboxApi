@@ -11,6 +11,7 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.learning.MaterialReferenceService
 import com.afrithecus.brainbox.api.messaging.entity.MessageEntity
 import com.afrithecus.brainbox.api.messaging.model.AudienceType
 import com.afrithecus.brainbox.api.messaging.model.Folder
@@ -59,6 +60,7 @@ class MessagingService(
     private val schoolRepository: com.afrithecus.brainbox.api.identity.repository.SchoolRepository,
     private val mapper: ObjectMapper,
     private val clock: Clock,
+    private val materialReferences: MaterialReferenceService,
 ) {
     private companion object {
         val MESSAGE_CATEGORIES = setOf("GENERAL", "ACADEMIC", "ADMIN", "SUPPORT", "COUNSELING")
@@ -85,8 +87,9 @@ class MessagingService(
         replay(msgGroup, sender.id)?.let { return it }
         val threadId = resolveThreadId(msgGroup, request.parentMessageId)
         val category = normalizeCategory(request.category)
-        val sent = saveRow(msgGroup, sender.id, recipient.id, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = request.priority)
-        saveRow(msgGroup, sender.id, recipient.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = request.priority)
+        val relatedMaterialId = materialReferences.normalize(sender, request.relatedMaterialId)
+        val sent = saveRow(msgGroup, sender.id, recipient.id, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = request.priority, relatedMaterialId = relatedMaterialId)
+        saveRow(msgGroup, sender.id, recipient.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = request.priority, relatedMaterialId = relatedMaterialId)
         notifyRecipients(sender, listOf(recipient), threadId, sent.id, request.subject, request.body)
         return toPayload(sent, sender, recipient, statusOf(sent, emptyMap()))
     }
@@ -102,31 +105,32 @@ class MessagingService(
         val threadId = resolveThreadId(msgGroup, request.parentMessageId)
         val category = normalizeCategory(request.category)
         val priority = request.priority
+        val relatedMaterialId = materialReferences.normalize(teacher, request.relatedMaterialId)
 
         when (audience) {
             AudienceType.INDIVIDUAL -> {
                 val recipient = request.recipientId?.let { resolveUser(it, "recipientId") }
                     ?: throw invalidArgument("recipientId is required for INDIVIDUAL")
                 assertCanMessage(teacher, recipient)
-                val sent = saveRow(msgGroup, teacher.id, recipient.id, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority)
-                saveRow(msgGroup, teacher.id, recipient.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority)
+                val sent = saveRow(msgGroup, teacher.id, recipient.id, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
+                saveRow(msgGroup, teacher.id, recipient.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 notifyRecipients(teacher, listOf(recipient), threadId, sent.id, request.subject, request.body)
                 return toPayload(sent, teacher, recipient, statusOf(sent, emptyMap()))
             }
             AudienceType.CLASS -> {
                 val students = rosterOfOwnedClass(teacher, request.audienceId)
-                val sent = saveRow(msgGroup, teacher.id, null, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority)
+                val sent = saveRow(msgGroup, teacher.id, null, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 students.forEach { student ->
-                    saveRow(msgGroup, teacher.id, student.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority)
+                    saveRow(msgGroup, teacher.id, student.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 }
                 notifyRecipients(teacher, students, threadId, sent.id, request.subject, request.body)
                 return toPayload(sent, teacher, null, statusOf(sent, emptyMap()))
             }
             AudienceType.CLASS_PARENTS -> {
                 val students = rosterOfOwnedClass(teacher, request.audienceId)
-                val sent = saveRow(msgGroup, teacher.id, null, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority)
+                val sent = saveRow(msgGroup, teacher.id, null, request.subject, request.body, request.attachments, Folder.sent, threadId, request.parentMessageId, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 students.forEach { student ->
-                    saveRow(msgGroup, teacher.id, student.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, intendedForParent = true, category = category, priority = priority)
+                    saveRow(msgGroup, teacher.id, student.id, request.subject, request.body, request.attachments, Folder.inbox, threadId, request.parentMessageId, intendedForParent = true, category = category, priority = priority, relatedMaterialId = relatedMaterialId)
                 }
                 notifyRecipients(teacher, students, threadId, sent.id, request.subject, request.body)
                 return toPayload(sent, teacher, null, statusOf(sent, emptyMap()))
@@ -590,6 +594,7 @@ class MessagingService(
         intendedForParent: Boolean = false,
         category: String = "GENERAL",
         priority: Boolean = false,
+        relatedMaterialId: String? = null,
     ): MessageEntity {
         val row = MessageEntity().apply {
             this.msgGroup = msgGroup
@@ -605,6 +610,7 @@ class MessagingService(
             this.intendedForParent = intendedForParent
             this.category = category
             this.isPriority = priority
+            this.relatedMaterialId = relatedMaterialId
             createdAt = clock.instant()
         }
         messageRepository.save(row)
@@ -672,5 +678,6 @@ class MessagingService(
         isFlagged = row.isFlagged,
         category = row.category,
         isPriority = row.isPriority,
+        relatedMaterialId = row.relatedMaterialId,
     )
 }

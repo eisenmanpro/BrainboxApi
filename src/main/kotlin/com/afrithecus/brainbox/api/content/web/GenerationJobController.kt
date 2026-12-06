@@ -2,6 +2,9 @@ package com.afrithecus.brainbox.api.content.web
 
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
+import com.afrithecus.brainbox.api.common.error.conflict
+import com.afrithecus.brainbox.api.common.error.notFound
+import com.afrithecus.brainbox.api.content.GeneratedMaterialAdoptionService
 import com.afrithecus.brainbox.api.content.GenerationJobService
 import com.afrithecus.brainbox.api.content.GenerationJobSource
 import com.afrithecus.brainbox.api.content.ai.GenerationRequest
@@ -31,6 +34,7 @@ class GenerationJobController(
     private val service: GenerationJobService,
     private val contentUnits: ContentUnitRepository,
     private val users: UserRepository,
+    private val adoption: GeneratedMaterialAdoptionService,
 ) {
 
     /** Enqueues a generation request and returns the job in its current state. */
@@ -40,8 +44,40 @@ class GenerationJobController(
         @RequestBody request: GenerateContentRequest,
     ): GenerationJobPayload {
         val user = actor(currentUser)
-        val job = service.enqueue(request.toGenerationRequest(), GenerationJobSource.USER, user.schoolId)
+        val job = service.enqueue(
+            request.toGenerationRequest(),
+            GenerationJobSource.USER,
+            user.schoolId,
+            requestedBy = user.id,
+        )
         return payload(job)
+    }
+
+    @GetMapping("/jobs")
+    fun jobs(@AuthenticationPrincipal currentUser: CurrentUser): List<GenerationJobPayload> {
+        val user = actor(currentUser)
+        return service.listRequestedBy(user.id).map(::payload)
+    }
+
+    @PostMapping("/jobs/{jobId}/adopt")
+    fun adopt(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable jobId: String,
+    ): AdoptedMaterialPayload {
+        val user = actor(currentUser)
+        val id = runCatching { UUID.fromString(jobId) }
+            .getOrElse { throw invalidArgument("jobId is not a UUID: " + jobId) }
+        val job = service.find(id) ?: throw notFound("Generation job not found")
+        if (job.requestedBy != user.id) {
+            throw notFound("Generation job not found")
+        }
+        if (job.status != "SUCCEEDED") throw conflict("Only a completed generation can be adopted")
+        val adopted = adoption.adopt(user, job.generationKey)
+        return AdoptedMaterialPayload(
+            postId = adopted.postId.toString(),
+            materialId = adopted.materialId.toString(),
+            title = adopted.title,
+        )
     }
 
     /** Polls one generation job plus the unit it produced, when it exists. */

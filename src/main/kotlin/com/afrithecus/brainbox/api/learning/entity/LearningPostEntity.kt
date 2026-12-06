@@ -2,6 +2,7 @@ package com.afrithecus.brainbox.api.learning.entity
 
 import com.afrithecus.brainbox.api.common.jpa.BaseEntity
 import com.afrithecus.brainbox.api.learning.model.LearningScope
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
 import jakarta.persistence.Column
 import jakarta.persistence.Entity
 import jakarta.persistence.EnumType
@@ -46,6 +47,14 @@ class LearningPostEntity : BaseEntity() {
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 32)
     var scope: LearningScope = LearningScope.GLOBAL
+
+    /**
+     * Material-library visibility. PRIVATE stays author-only; class and learner
+     * distribution is granted through an assignment, never by this value.
+     */
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 24)
+    var visibility: MaterialVisibility = MaterialVisibility.PRIVATE
 
     @Column(name = "school_id")
     var schoolId: UUID? = null

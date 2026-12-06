@@ -4,6 +4,8 @@ import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.TeacherContentService
+import com.afrithecus.brainbox.api.learning.web.MaterialUsagePayload
+import com.afrithecus.brainbox.api.learning.web.MaterialVersionPayload
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.web.bind.annotation.DeleteMapping
@@ -72,6 +74,19 @@ class TeacherContentController(
         @PathVariable materialId: String,
         @RequestParam(required = false) publishDate: Long?,
     ): TeacherContentPayload = service.publishMaterial(teacher(currentUser), materialId, publishDate)
+
+    @GetMapping("/content/material/{materialId}/versions")
+    fun materialVersions(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+    ): List<MaterialVersionPayload> = service.materialVersions(teacher(currentUser), materialId)
+
+    @PostMapping("/content/material/{materialId}/versions/{versionId}/restore")
+    fun restoreMaterialVersion(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+        @PathVariable versionId: String,
+    ): TeacherContentPayload = service.restoreVersion(teacher(currentUser), materialId, versionId)
 
     @PostMapping("/content/material/{materialId}/archive")
     fun archiveMaterial(
@@ -163,6 +178,12 @@ class TeacherContentController(
         service.deleteDocument(teacher(currentUser), documentId)
         return ResponseEntity.noContent().build()
     }
+
+    @GetMapping("/content/{materialId}/usage")
+    fun usage(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+    ): MaterialUsagePayload = service.usage(teacher(currentUser), materialId)
 
     @GetMapping("/content/{contentId}/analytics")
     fun analytics(

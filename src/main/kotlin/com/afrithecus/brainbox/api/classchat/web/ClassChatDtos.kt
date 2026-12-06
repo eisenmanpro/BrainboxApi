@@ -119,6 +119,8 @@ data class ClassGroupMessagePayload(
     val attachments: List<MessageAttachmentPayload> = emptyList(),
     val replyToId: String? = null,
     val isAnnouncement: Boolean = false,
+    /** A learning material shared with this message, if any. */
+    val relatedMaterialId: String? = null,
 )
 
 /**
@@ -129,6 +131,8 @@ data class ClassGroupMessagePayload(
 data class SendMessageRequest(
     val text: String = "",
     val attachments: List<MessageAttachmentPayload>? = null,
+    /** Learning material to share; the sender must be able to read it. */
+    val relatedMaterialId: String? = null,
 )
 
 /** TeacherClass shape used by GET /teacher/class-groups/{id}/teachers. */

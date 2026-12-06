@@ -24,6 +24,9 @@ import com.afrithecus.brainbox.api.exams.web.TeacherQuestionPayload
 import com.afrithecus.brainbox.api.identity.SchoolTermService
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
+import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
@@ -46,6 +49,8 @@ class TeacherExamService(
     private val sectionRepository: ExamSectionRepository,
     private val bankRepository: TeacherQuestionBankRepository,
     private val classRepository: TeacherClassRepository,
+    private val contentRepository: LearningContentRepository,
+    private val postRepository: LearningPostRepository,
     private val codec: QuestionCodec,
     private val mapper: ObjectMapper,
     private val clock: Clock,
@@ -237,6 +242,7 @@ class TeacherExamService(
             createdAt = exam.createdAt.toEpochMilli(),
             scope = if (exam.classId != null) "SCHOOL_GRADE_CLASS" else "SCHOOL_GRADE",
             term = exam.term ?: defaultTerm(exam.schoolId),
+            relatedMaterialId = exam.relatedMaterialId,
         )
     }
 
@@ -308,6 +314,26 @@ class TeacherExamService(
         exam.term = normalizeTerm(request.term, exam.schoolId)
         exam.openAt = request.openDate?.let(Instant::ofEpochMilli)
         exam.closeAt = request.closeDate?.let(Instant::ofEpochMilli)
+        if (request.relatedMaterialId != null) {
+            validateRelatedMaterial(teacher, request.relatedMaterialId.trim())
+            exam.relatedMaterialId = request.relatedMaterialId.trim().takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun validateRelatedMaterial(teacher: UserEntity, raw: String) {
+        if (raw.isEmpty()) return
+        val materialId = runCatching { UUID.fromString(raw) }.getOrNull()
+            ?: throw invalidArgument("relatedMaterialId is not a valid identifier")
+        val content = contentRepository.findById(materialId).orElse(null)
+            ?: throw notFound("Learning material not found")
+        val post = postRepository.findById(content.postId).orElse(null)
+            ?: throw notFound("Learning material post not found")
+        if (post.visibility == MaterialVisibility.PRIVATE && post.createdBy != teacher.id) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "That private material belongs to another teacher")
+        }
+        if (post.visibility != MaterialVisibility.GLOBAL && post.schoolId != null && post.schoolId != teacher.schoolId) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "That material belongs to another school")
+        }
     }
 
     private fun replaceSections(exam: ExamEntity, request: TeacherExamPayload) {

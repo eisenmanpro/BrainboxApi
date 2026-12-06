@@ -7,7 +7,9 @@ import com.afrithecus.brainbox.api.content.entity.ContentReviewEntity
 import com.afrithecus.brainbox.api.content.entity.ContentUnitEntity
 import com.afrithecus.brainbox.api.content.entity.ModerationOutcomeEntity
 import com.afrithecus.brainbox.api.content.repository.ContentFeedbackRepository
+import com.afrithecus.brainbox.api.content.repository.ContentUnitQuestionRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitRepository
+import com.afrithecus.brainbox.api.content.repository.ContentUnitStepRepository
 import com.afrithecus.brainbox.api.content.validation.ContentValidationService
 import com.afrithecus.brainbox.api.content.validation.ValidationReport
 import com.afrithecus.brainbox.api.content.web.ContentFeedbackPayload
@@ -15,8 +17,10 @@ import com.afrithecus.brainbox.api.content.web.ContentReviewPayload
 import com.afrithecus.brainbox.api.content.web.ModerationOutcomePayload
 import com.afrithecus.brainbox.api.content.web.ReviewDecisionRequest
 import com.afrithecus.brainbox.api.content.web.ReviewItemPayload
+import com.afrithecus.brainbox.api.content.web.ReviewQuestionPayload
 import com.afrithecus.brainbox.api.content.web.ReviewQueueItem
 import com.afrithecus.brainbox.api.content.web.ReviewQueuePayload
+import com.afrithecus.brainbox.api.content.web.ReviewStepPayload
 import com.afrithecus.brainbox.api.content.web.SubmitFeedbackRequest
 import com.afrithecus.brainbox.api.content.web.ValidationFindingPayload
 import com.afrithecus.brainbox.api.content.web.ValidationReportPayload
@@ -39,6 +43,8 @@ class ReviewSurfaceService(
     private val reviews: ReviewService,
     private val validation: ContentValidationService,
     private val feedback: ContentFeedbackRepository,
+    private val steps: ContentUnitStepRepository,
+    private val questions: ContentUnitQuestionRepository,
     private val mapper: ObjectMapper,
 ) {
 
@@ -71,6 +77,9 @@ class ReviewSurfaceService(
     fun item(contentType: String, contentId: UUID, contentVersion: Int): ReviewItemPayload {
         val normalized = requireUnit(contentType)
         val unit = units.findById(contentId).orElseThrow { notFound("content unit not found") }
+        val stepRows = steps.findAllByUnitIdOrderByOrderIndexAsc(unit.id)
+        val stepIndex = stepRows.mapIndexed { index, step -> step.id to index }.toMap()
+        val questionRows = questions.findAllByUnitIdOrderByOrderIndexAsc(unit.id)
         return ReviewItemPayload(
             contentType = normalized,
             contentId = unit.id.toString(),
@@ -90,7 +99,48 @@ class ReviewSurfaceService(
             outcome = reviews.outcome(normalized, contentId, contentVersion)?.toPayload(),
             createdAt = unit.createdAt.toEpochMilli(),
             updatedAt = unit.updatedAt.toEpochMilli(),
+            body = unit.body,
+            steps = stepRows.mapIndexed { index, step ->
+                ReviewStepPayload(
+                    orderIndex = index,
+                    title = step.title,
+                    body = step.body,
+                    figureUrl = step.figureUrl,
+                    figureSvg = step.figureSvg,
+                    figureSpec = step.figureSpec,
+                )
+            },
+            questions = questionRows.mapIndexed { index, question ->
+                ReviewQuestionPayload(
+                    orderIndex = index,
+                    type = question.qType,
+                    text = question.text,
+                    options = parseStringList(question.options),
+                    correctAnswer = question.correctAnswer,
+                    explanation = question.explanation,
+                    points = question.points,
+                    difficulty = question.difficulty,
+                    matchingPairs = question.matchingPairs,
+                    stepIndex = question.stepId?.let { stepIndex[it] },
+                    figureSvg = question.figureSvg,
+                )
+            },
+            authorName = unit.authorName,
+            sourceUrls = parseStringList(unit.sourceUrls),
+            license = unit.license,
+            model = unit.model,
+            confidence = unit.confidence,
+            answerKeyAgreement = unit.answerKeyAgreement,
+            critiqueScore = unit.critiqueScore,
+            critiqueFindings = parseStringList(unit.critiqueFindings),
         )
+    }
+
+    private fun parseStringList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            mapper.readValue(raw, Array<String>::class.java).toList()
+        }.getOrElse { emptyList() }
     }
 
     @Transactional(readOnly = true)

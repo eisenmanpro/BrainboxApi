@@ -53,6 +53,9 @@ data class HomeworkUpsertRequest(
     val relatedPaperCode: String? = null,
     @field:Size(max = 64)
     val relatedDocumentId: String? = null,
+    /** Learning material block id assigned as reading/context. */
+    @field:Size(max = 64)
+    val relatedMaterialId: String? = null,
     val cbcStrandTag: String? = null,
     @field:Size(max = 60)
     val cbcSubStrandTag: String? = null,
@@ -88,6 +91,7 @@ data class HomeworkPayload(
     val isPracticePaperUnlocked: Boolean,
     val relatedPaperCode: String? = null,
     val relatedDocumentId: String? = null,
+    val relatedMaterialId: String? = null,
     val cbcStrandTag: String? = null,
     val cbcSubStrandTag: String? = null,
     val assignedStudentIds: List<String>? = null,
@@ -186,6 +190,7 @@ data class StudentHomeworkPayload(
     val feedback: String? = null,
     val type: String,
     val relatedDocumentId: String? = null,
+    val relatedMaterialId: String? = null,
     val relatedPaperCode: String? = null,
     val questionSetId: String? = null,
     val submissionText: String? = null,

@@ -5,6 +5,8 @@ import com.afrithecus.brainbox.api.content.ai.ContentGenerationProvider
 import com.afrithecus.brainbox.api.content.ai.GenerationRequest
 import com.afrithecus.brainbox.api.content.entity.ConceptEntity
 import com.afrithecus.brainbox.api.content.entity.ContentUnitEntity
+import com.afrithecus.brainbox.api.content.entity.ContentUnitStepEntity
+import com.afrithecus.brainbox.api.content.entity.GenerationJobEntity
 import com.afrithecus.brainbox.api.content.entity.CurriculumMapEntity
 import com.afrithecus.brainbox.api.content.repository.ConceptRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitQuestionRepository
@@ -330,6 +332,10 @@ class GenerationJobControllerTests(
     @Autowired private val users: UserRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
     @Autowired private val generationJobs: GenerationJobRepository,
+    @Autowired private val contentUnits: ContentUnitRepository,
+    @Autowired private val unitSteps: ContentUnitStepRepository,
+    @Autowired private val learningService: LearningService,
+    @Autowired private val posts: LearningPostRepository,
 ) {
 
     @Test
@@ -370,6 +376,82 @@ class GenerationJobControllerTests(
         check(polled.taskType == "LESSON")
         check(polled.createdAt > 0)
         check(polled.updatedAt > 0)
+    }
+
+    @Test
+    fun `jobs list is scoped to the submitting teacher and queued jobs cannot be adopted`() {
+        val owner = seed("0744600311", Role.TEACHER, "Generation Owner")
+        val other = seed("0744600312", Role.TEACHER, "Generation Other")
+        val submitted = read(
+            mockMvc.perform(
+                post("/teacher/content/generate")
+                    .header("Authorization", auth(token(owner)))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(validRequest().copy(generationKey = "ke:cbc:grade4:mat-num-frac:lesson:history")))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            GenerationJobPayload::class.java,
+        )
+
+        val ownerJobs = read(
+            mockMvc.perform(get("/teacher/content/jobs").header("Authorization", auth(token(owner))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<GenerationJobPayload>::class.java,
+        )
+        check(ownerJobs.any { it.id == submitted.id }) { "the submitting teacher must see the job" }
+
+        val otherJobs = read(
+            mockMvc.perform(get("/teacher/content/jobs").header("Authorization", auth(token(other))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<GenerationJobPayload>::class.java,
+        )
+        check(otherJobs.none { it.id == submitted.id }) { "another teacher must not see the job" }
+
+        mockMvc.perform(
+            post("/teacher/content/jobs/" + submitted.id + "/adopt").header("Authorization", auth(token(owner)))
+        ).andExpect(status().isConflict)
+    }
+
+    @Test
+    fun `a completed owned job can be adopted as a private draft material`() {
+        val teacher = seed("0744600313", Role.TEACHER, "Generation Adopter")
+        val token = token(teacher)
+        val unit = contentUnits.save(ContentUnitEntity().apply {
+            generationKey = "ke:cbc:grade4:mat-num-frac:lesson:adopt"
+            taskType = "NOTES"
+            title = "Adopted generated lesson"
+            subject = "Mathematics"
+            gradeLevel = "Grade 4"
+            language = "en"
+            body = "A generated lesson."
+            provenance = "GENERATED"
+            reviewState = "REVIEWED"
+            status = "PUBLISHED"
+        })
+        unitSteps.save(ContentUnitStepEntity().apply {
+            unitId = unit.id
+            orderIndex = 0
+            title = "Step 1"
+            body = "Generated step body"
+        })
+        val job = generationJobs.save(GenerationJobEntity().apply {
+            generationKey = unit.generationKey
+            taskType = "NOTES"
+            gradeLevel = "Grade 4"
+            status = "SUCCEEDED"
+            source = "USER"
+            requestedBy = teacher.id
+        })
+
+        val adopted = read(
+            mockMvc.perform(
+                post("/teacher/content/jobs/" + job.id + "/adopt").header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            com.afrithecus.brainbox.api.content.web.AdoptedMaterialPayload::class.java,
+        )
+        check(adopted.title == "Adopted generated lesson")
+        val post = posts.findById(java.util.UUID.fromString(adopted.postId)).orElseThrow()
+        check(post.createdBy == teacher.id) { "the adopted material must belong to the teacher" }
+        check(post.isPublished == false) { "adoption must start as a private draft" }
     }
 
     @Test

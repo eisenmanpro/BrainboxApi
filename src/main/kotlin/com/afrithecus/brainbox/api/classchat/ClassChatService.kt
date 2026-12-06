@@ -40,6 +40,7 @@ import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.learning.MaterialReferenceService
 import com.afrithecus.brainbox.api.live.web.LivePollPayload
 import com.afrithecus.brainbox.api.media.MediaService
 import com.afrithecus.brainbox.api.messaging.PlatformSender
@@ -91,6 +92,7 @@ class ClassChatService(
     private val socketHandler: ClassChatSocketHandler,
     private val mapper: ObjectMapper,
     private val clock: Clock,
+    private val materialReferences: MaterialReferenceService,
 ) {
 
     // ------------------------------------------------------ teacher surface
@@ -663,7 +665,10 @@ class ClassChatService(
         }
         val text = request.text.trim()
         val attachments = request.attachments.orEmpty()
-        if (text.isEmpty() && attachments.isEmpty()) throw invalidArgument("A message needs text or an attachment")
+        val relatedMaterialId = materialReferences.normalize(sender, request.relatedMaterialId)
+        if (text.isEmpty() && attachments.isEmpty() && relatedMaterialId == null) {
+            throw invalidArgument("A message needs text, an attachment or a shared material")
+        }
         val replyToId = replyTo?.takeIf { it.isNotBlank() }?.let { parseUuid(it, "replyTo") }
         if (replyToId != null) {
             val parent = messageRepository.findById(replyToId).orElse(null)
@@ -679,6 +684,7 @@ class ClassChatService(
             this.isAnnouncement = isAnnouncement
             this.attachments = mapper.writeValueAsString(attachments)
             this.clientMessageId = stableId
+            this.relatedMaterialId = relatedMaterialId
         })
         group.updatedAt = clock.instant()
         groupRepository.save(group)
@@ -851,6 +857,7 @@ class ClassChatService(
             attachments = parseAttachments(message.attachments),
             replyToId = message.replyToId?.toString(),
             isAnnouncement = message.isAnnouncement,
+            relatedMaterialId = message.relatedMaterialId,
         )
 
     private fun pollPayload(poll: ClassGroupPollEntity, viewerId: UUID): LivePollPayload {

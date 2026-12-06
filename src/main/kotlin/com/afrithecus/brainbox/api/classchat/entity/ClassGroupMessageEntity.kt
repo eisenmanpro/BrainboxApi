@@ -42,4 +42,8 @@ class ClassGroupMessageEntity : BaseEntity() {
     /** JSON array string of MessageAttachment. */
     @Column(columnDefinition = "text")
     var attachments: String? = null
+
+    /** Optional learning material shared with this group message. */
+    @Column(name = "related_material_id", length = 36)
+    var relatedMaterialId: String? = null
 }

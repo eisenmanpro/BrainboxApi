@@ -42,6 +42,7 @@ class LearningService(
     private val mapper: ObjectMapper,
     private val userRepository: UserRepository,
     private val provenanceService: ContentProvenanceService,
+    private val materialAccess: MaterialAccessService,
     private val clock: Clock,
 ) {
 
@@ -123,7 +124,7 @@ class LearningService(
 
     /** Content scope rules (doc 03 §1.2). */
     private fun isVisible(post: LearningPostEntity, user: UserEntity): Boolean =
-        ContentScope.isVisible(post.scope, post.schoolId, post.gradeLevel, post.teacherId, user)
+        materialAccess.canRead(post, user)
 
     private fun toPost(post: LearningPostEntity, trending: Boolean = false): LearningPostPayload {
         val canonical = CanonicalSubject.canonical(post.subject)

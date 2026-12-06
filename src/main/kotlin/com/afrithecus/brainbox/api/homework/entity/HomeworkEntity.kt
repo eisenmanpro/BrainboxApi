@@ -80,6 +80,10 @@ class HomeworkEntity {
     @Column(name = "related_document_id", length = 64)
     var relatedDocumentId: String? = null
 
+    /** Learning material block id assigned as reading/context for this homework. */
+    @Column(name = "related_material_id", length = 64)
+    var relatedMaterialId: String? = null
+
     @Column(name = "cbc_strand_tag", length = 64)
     var cbcStrandTag: String? = null
 

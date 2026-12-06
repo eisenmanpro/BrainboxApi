@@ -55,6 +55,29 @@ data class ModerationOutcomePayload(
     val confidenceScore: Double?,
 )
 
+data class ReviewStepPayload(
+    val orderIndex: Int,
+    val title: String? = null,
+    val body: String? = null,
+    val figureUrl: String? = null,
+    val figureSvg: String? = null,
+    val figureSpec: String? = null,
+)
+
+data class ReviewQuestionPayload(
+    val orderIndex: Int,
+    val type: String,
+    val text: String,
+    val options: List<String> = emptyList(),
+    val correctAnswer: String? = null,
+    val explanation: String? = null,
+    val points: Int = 1,
+    val difficulty: Int = 3,
+    val matchingPairs: String? = null,
+    val stepIndex: Int? = null,
+    val figureSvg: String? = null,
+)
+
 data class ReviewItemPayload(
     val contentType: String,
     val contentId: String,
@@ -74,6 +97,18 @@ data class ReviewItemPayload(
     val outcome: ModerationOutcomePayload? = null,
     val createdAt: Long,
     val updatedAt: Long,
+    /** Reviewer-only copy of the teachable content. Learners still get key-stripped reads. */
+    val body: String? = null,
+    val steps: List<ReviewStepPayload> = emptyList(),
+    val questions: List<ReviewQuestionPayload> = emptyList(),
+    val authorName: String? = null,
+    val sourceUrls: List<String> = emptyList(),
+    val license: String? = null,
+    val model: String? = null,
+    val confidence: Double? = null,
+    val answerKeyAgreement: Double? = null,
+    val critiqueScore: Double? = null,
+    val critiqueFindings: List<String> = emptyList(),
 )
 
 /** Body of POST /teacher/review/{contentType}/{contentId}/decision. */

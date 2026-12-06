@@ -50,4 +50,10 @@ interface MessageRepository : JpaRepository<MessageEntity, UUID> {
     fun findFirstByMsgGroupAndSenderIdOrderByCreatedAtAsc(msgGroup: String, senderId: UUID): MessageEntity?
 
     fun existsByMsgGroupAndSenderId(msgGroup: String, senderId: UUID): Boolean
+
+    /** Sent copies that shared one material, used by the teacher usage panel. */
+    fun findAllByRelatedMaterialIdAndSenderIdOrderByCreatedAtDesc(
+        relatedMaterialId: String,
+        senderId: UUID,
+    ): List<MessageEntity>
 }

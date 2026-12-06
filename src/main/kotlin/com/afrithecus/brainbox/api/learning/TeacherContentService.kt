@@ -14,8 +14,13 @@ import com.afrithecus.brainbox.api.learning.entity.LearningContentEntity
 import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
 import com.afrithecus.brainbox.api.learning.model.ContentType
 import com.afrithecus.brainbox.api.learning.model.LearningScope
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
+import com.afrithecus.brainbox.api.exams.repository.ExamRepository
+import com.afrithecus.brainbox.api.homework.repository.HomeworkRepository
 import com.afrithecus.brainbox.api.learning.repository.ContentDraftRepository
+import com.afrithecus.brainbox.api.learning.entity.MaterialVersionEntity
 import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
+import com.afrithecus.brainbox.api.learning.repository.MaterialVersionRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningProgressRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningViewRepository
@@ -29,6 +34,11 @@ import com.afrithecus.brainbox.api.media.MediaService
 import org.springframework.web.multipart.MultipartFile
 import com.afrithecus.brainbox.api.learning.web.ContentAnalyticsPayload
 import com.afrithecus.brainbox.api.learning.web.MaterialUpdateRequest
+import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMessageRepository
+import com.afrithecus.brainbox.api.learning.web.MaterialUsageItem
+import com.afrithecus.brainbox.api.messaging.repository.MessageRepository
+import com.afrithecus.brainbox.api.learning.web.MaterialUsagePayload
+import com.afrithecus.brainbox.api.learning.web.MaterialVersionPayload
 import com.afrithecus.brainbox.api.learning.web.PublicMaterialPayload
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.learning.web.StudentEngagementPayload
@@ -38,6 +48,7 @@ import com.afrithecus.brainbox.api.learning.web.TeacherPostPayload
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import tools.jackson.databind.ObjectMapper
 import java.time.Clock
 import java.time.Instant
 import java.util.UUID
@@ -61,6 +72,12 @@ class TeacherContentService(
     private val codec: QuestionCodec,
     private val provenanceService: ContentProvenanceService,
     private val schoolRepository: SchoolRepository,
+    private val homeworkRepository: HomeworkRepository,
+    private val examRepository: ExamRepository,
+    private val messageRepository: MessageRepository,
+    private val groupMessageRepository: ClassGroupMessageRepository,
+    private val versionRepository: MaterialVersionRepository,
+    private val mapper: ObjectMapper,
     private val clock: Clock,
 ) {
 
@@ -104,7 +121,7 @@ class TeacherContentService(
         val wantedGrade = gradeLevel?.trim()?.takeIf { it.isNotEmpty() }
         val needle = query?.trim()?.takeIf { it.isNotEmpty() }
         val posts = postRepository.findAllByIsPublishedTrue()
-            .filter { it.scope == LearningScope.GLOBAL && it.status == PUBLISHED }
+            .filter { it.visibility == MaterialVisibility.GLOBAL && it.status == PUBLISHED }
             .filter { it.createdBy != teacher.id }
             .filter { teacher.schoolId == null || it.schoolId == null || it.schoolId != teacher.schoolId }
             .filter { wantedSubject == null || it.subject.contains(wantedSubject, ignoreCase = true) }
@@ -201,6 +218,7 @@ class TeacherContentService(
         }
         post.updatedAt = now
         postRepository.save(post)
+        recordVersion(teacher, post)
         return contentPayload(content)
     }
 
@@ -286,6 +304,7 @@ class TeacherContentService(
         row.estimatedMinutes = payload.estimatedMinutes.coerceAtLeast(0)
         row.lastModified = if (payload.lastModified > 0) Instant.ofEpochMilli(payload.lastModified) else clock.instant()
         row.authorName = teacher.name
+        row.metadata = payload.metadata
         draftRepository.save(row)
         return draftPayload(row)
     }
@@ -361,6 +380,7 @@ class TeacherContentService(
         entity.docType = docType
         entity.fileType = if (docType == "PLAINTEXT") FileType.TXT else FileType.PDF
         entity.scope = LearningScope.SCHOOL
+        entity.visibility = MaterialVisibility.SCHOOL
         entity.schoolId = teacher.schoolId
         entity.isActive = true
         fileRepository.save(entity)
@@ -410,6 +430,160 @@ class TeacherContentService(
     // ---------------------------------------------------------------- analytics
 
     @Transactional(readOnly = true)
+    fun usage(teacher: UserEntity, materialIdRaw: String): MaterialUsagePayload {
+        requireTeacher(teacher)
+        val content = ownContent(teacher, materialIdRaw)
+        val rows = homeworkRepository.findAllByRelatedMaterialIdAndIsDraftFalseAndIsActiveTrue(content.id.toString())
+            .filter { it.teacherId == teacher.id }
+            .sortedByDescending { it.createdAt }
+        val examRows = examRepository.findAllByRelatedMaterialId(content.id.toString())
+            .filter { it.createdBy == teacher.id }
+            .sortedByDescending { it.createdAt }
+        val messageRows = messageRepository
+            .findAllByRelatedMaterialIdAndSenderIdOrderByCreatedAtDesc(content.id.toString(), teacher.id)
+        val groupMessageRows = groupMessageRepository
+            .findAllByRelatedMaterialIdAndSenderIdOrderByCreatedAtDesc(content.id.toString(), teacher.id)
+        val messageUsage = messageRows.map {
+            MaterialUsageItem(
+                id = it.id.toString(),
+                title = (it.subject ?: snippet(it.body)),
+                kind = "MESSAGE",
+                classId = it.recipientId?.toString().orEmpty(),
+                dueDate = it.createdAt.toEpochMilli(),
+                isDraft = false,
+                isActive = true,
+            )
+        } + groupMessageRows.map {
+            MaterialUsageItem(
+                id = it.id.toString(),
+                title = snippet(it.text),
+                kind = "CLASS_MESSAGE",
+                classId = it.groupId.toString(),
+                dueDate = it.createdAt.toEpochMilli(),
+                isDraft = false,
+                isActive = true,
+            )
+        }
+        return MaterialUsagePayload(
+            materialId = content.id.toString(),
+            homework = rows.map {
+                MaterialUsageItem(
+                    id = it.id,
+                    title = it.title,
+                    kind = it.kind.name,
+                    classId = it.classId.toString(),
+                    dueDate = it.dueDate.toEpochMilli(),
+                    isDraft = it.isDraft,
+                    isActive = it.isActive,
+                )
+            },
+            exams = examRows.map {
+                MaterialUsageItem(
+                    id = it.clientId ?: it.id.toString(),
+                    title = it.title,
+                    kind = it.examType.name,
+                    classId = it.classId?.toString().orEmpty(),
+                    dueDate = 0,
+                    isDraft = it.status == com.afrithecus.brainbox.api.exams.model.ExamStatus.DRAFT,
+                    isActive = it.status != com.afrithecus.brainbox.api.exams.model.ExamStatus.ARCHIVED,
+                )
+            },
+            messages = messageUsage,
+            total = rows.size + examRows.size + messageUsage.size,
+        )
+    }
+
+    // ---------------------------------------------------------------- versions
+
+    @Transactional(readOnly = true)
+    fun materialVersions(teacher: UserEntity, materialIdRaw: String): List<MaterialVersionPayload> {
+        requireTeacher(teacher)
+        val content = ownContent(teacher, materialIdRaw)
+        return versionRepository.findAllByMaterialIdOrderByVersionNoDesc(content.id).mapNotNull { version ->
+            runCatching {
+                val post = mapper.readValue(version.postSnapshot, TeacherPostPayload::class.java)
+                val blocks = mapper.readValue(version.blocksSnapshot, Array<TeacherContentPayload>::class.java).toList()
+                MaterialVersionPayload(
+                    id = version.id.toString(),
+                    materialId = version.materialId.toString(),
+                    postId = version.postId.toString(),
+                    version = version.versionNo,
+                    createdAt = version.createdAt.toEpochMilli(),
+                    createdBy = version.createdBy.toString(),
+                    post = post,
+                    blocks = blocks,
+                )
+            }.getOrNull()
+        }
+    }
+
+    /** Restores a snapshot and republishes it as a new revision. */
+    @Transactional
+    fun restoreVersion(teacher: UserEntity, materialIdRaw: String, versionIdRaw: String): TeacherContentPayload {
+        requireTeacher(teacher)
+        val content = ownContent(teacher, materialIdRaw)
+        val versionId = runCatching { UUID.fromString(versionIdRaw) }.getOrNull()
+            ?: throw invalidArgument("version id is not a valid identifier")
+        val version = versionRepository.findById(versionId).orElse(null)
+            ?: throw notFound("Version not found")
+        if (version.materialId != content.id || version.createdBy != teacher.id) {
+            throw notFound("Version not found")
+        }
+        val post = postRepository.findById(content.postId).orElseThrow { notFound("Post not found") }
+        val snapshot = mapper.readValue(version.postSnapshot, TeacherPostPayload::class.java)
+        val blocks = mapper.readValue(version.blocksSnapshot, Array<TeacherContentPayload>::class.java).toList()
+        if (blocks.isEmpty()) throw invalidArgument("The version snapshot has no content blocks")
+
+        applyPost(post, snapshot.copy(id = post.id.toString()), teacher)
+        post.status = PUBLISHED
+        post.publishAt = null
+        post.isPublished = true
+        post.updatedAt = clock.instant()
+        postRepository.save(post)
+
+        val keep = blocks.map { it.id }.toSet()
+        contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
+            .filter { it.id.toString() !in keep }
+            .forEach { contentRepository.delete(it) }
+        blocks.forEach { block ->
+            val blockId = runCatching { UUID.fromString(block.id) }.getOrNull()
+            val target = blockId?.let { contentRepository.findById(it).orElse(null) }
+                ?: LearningContentEntity().apply {
+                    id = blockId ?: UUID.randomUUID()
+                    this.postId = post.id
+                }
+            applyContent(target, block.copy(postId = post.id.toString()), post.id)
+            contentRepository.save(target)
+        }
+        recordVersion(teacher, post)
+        val restored = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id).first()
+            ?: throw notFound("Restored material has no content blocks")
+        return contentPayload(restored)
+    }
+
+    private fun recordVersion(teacher: UserEntity, post: LearningPostEntity) {
+        val blocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
+        if (blocks.isEmpty()) return
+        val materialId = blocks.first().id
+        val next = (versionRepository.findFirstByMaterialIdOrderByVersionNoDesc(materialId)?.versionNo ?: 0) + 1
+        versionRepository.save(MaterialVersionEntity().apply {
+            this.materialId = materialId
+            this.postId = post.id
+            this.createdBy = teacher.id
+            this.versionNo = next
+            this.postSnapshot = mapper.writeValueAsString(postPayload(post, teacher.name))
+            this.blocksSnapshot = mapper.writeValueAsString(blocks.map(::contentPayload))
+        })
+        val all = versionRepository.findAllByMaterialIdOrderByVersionNoDesc(materialId)
+        if (all.size > MAX_VERSIONS) versionRepository.deleteAll(all.drop(MAX_VERSIONS))
+    }
+
+    private fun snippet(raw: String?): String {
+        val text = raw.orEmpty().replace(Regex("\\s+"), " ").trim()
+        return if (text.length > 80) text.take(77) + "…" else text.ifEmpty { "Shared material" }
+    }
+
+    @Transactional(readOnly = true)
     fun analytics(teacher: UserEntity, contentIdRaw: String): ContentAnalyticsPayload {
         requireTeacher(teacher)
         val content = ownContent(teacher, contentIdRaw)
@@ -455,6 +629,8 @@ class TeacherContentService(
         entity.tags = codec.toJson(payload.tags.filter { it.isNotBlank() })
         entity.gradeLevel = payload.gradeLevel.takeIf { it.isNotBlank() }
         entity.scope = runCatching { LearningScope.valueOf(payload.scope.uppercase()) }.getOrDefault(LearningScope.SCHOOL_GRADE_CLASS)
+        entity.visibility = MaterialVisibility.from(payload.visibility)
+            ?: MaterialVisibility.fromScope(entity.scope)
         entity.schoolId = payload.schoolId?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: teacher.schoolId
         entity.teacherId = teacher.id
         entity.cbcStrand = payload.cbcStrand
@@ -501,6 +677,7 @@ class TeacherContentService(
         cbcSubStrand = entity.cbcSubStrand,
         authorName = authorName,
         scope = entity.scope.name,
+        visibility = entity.visibility.name,
         schoolId = entity.schoolId?.toString(),
         teacherId = entity.teacherId?.toString(),
         customSubjectName = entity.customSubjectName,
@@ -538,6 +715,7 @@ class TeacherContentService(
         estimatedMinutes = entity.estimatedMinutes,
         lastModified = entity.lastModified.toEpochMilli(),
         authorName = entity.authorName.orEmpty(),
+        metadata = entity.metadata,
     )
 
     private fun ownContent(teacher: UserEntity, raw: String): LearningContentEntity {
@@ -585,6 +763,7 @@ class TeacherContentService(
 
     private companion object {
         const val TRENDING_VIEWS = 100
+        const val MAX_VERSIONS = 20
         const val PUBLISHED = "PUBLISHED"
         const val SCHEDULED = "SCHEDULED"
         const val ARCHIVED = "ARCHIVED"

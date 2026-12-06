@@ -60,6 +60,8 @@ data class TeacherExamPayload(
     val createdAt: Long = 0,
     val scope: String = "SCHOOL_GRADE",
     val term: String = "",
+    /** Learning material block id assigned as reading/context for this exam. */
+    val relatedMaterialId: String? = null,
 )
 
 /** Body of POST teacher/exams/review/{submissionId}/{questionId}. */

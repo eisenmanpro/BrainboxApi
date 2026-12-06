@@ -63,6 +63,10 @@ class GenerationJobEntity : BaseEntity() {
     @Column(name = "school_id")
     var schoolId: UUID? = null
 
+    /** The teacher who submitted an interactive job; null for batch/proactive work. */
+    @Column(name = "requested_by")
+    var requestedBy: UUID? = null
+
     /** Supervisor loop: completed generate/validate/revise iterations. */
     @Column(name = "loop_iterations", nullable = false)
     var loopIterations: Int = 0

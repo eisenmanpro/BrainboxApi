@@ -27,6 +27,8 @@ data class TeacherPostPayload(
     val cbcSubStrand: String? = null,
     val authorName: String = "",
     val scope: String = "GLOBAL",
+    /** PRIVATE | SCHOOL | GRADE | GLOBAL; class/learner distribution is an assignment. */
+    val visibility: String? = null,
     val schoolId: String? = null,
     val teacherId: String? = null,
     val customSubjectName: String? = null,
@@ -65,6 +67,8 @@ data class TeacherContentDraftPayload(
     val estimatedMinutes: Int = 0,
     val lastModified: Long = 0,
     val authorName: String = "",
+    /** Multi-block lesson payload and editor metadata; the client treats it as opaque JSON. */
+    val metadata: String? = null,
 )
 
 data class StudentEngagementPayload(
@@ -112,4 +116,37 @@ data class PublicMaterialPayload(
 data class MaterialUpdateRequest(
     val post: TeacherPostPayload,
     val content: TeacherContentPayload,
+)
+
+/** One homework assignment that references a learning material. */
+data class MaterialUsageItem(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val classId: String,
+    val dueDate: Long,
+    val isDraft: Boolean,
+    val isActive: Boolean,
+)
+
+data class MaterialUsagePayload(
+    val materialId: String,
+    val homework: List<MaterialUsageItem> = emptyList(),
+    val exams: List<MaterialUsageItem> = emptyList(),
+    /** Direct messages and class-group messages that shared this material. */
+    val messages: List<MaterialUsageItem> = emptyList(),
+    val total: Int = 0,
+)
+
+
+/** One server-backed published revision of a material. */
+data class MaterialVersionPayload(
+    val id: String,
+    val materialId: String,
+    val postId: String,
+    val version: Int,
+    val createdAt: Long,
+    val createdBy: String,
+    val post: TeacherPostPayload,
+    val blocks: List<TeacherContentPayload> = emptyList(),
 )

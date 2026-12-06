@@ -52,6 +52,7 @@ class GenerationJobService(
         request: GenerationRequest,
         source: String = GenerationJobSource.USER,
         schoolId: UUID? = null,
+        requestedBy: UUID? = null,
     ): GenerationJobEntity {
         val requestedSource = GenerationJobSource.normalize(source)
         val existing = generationJobs
@@ -64,6 +65,7 @@ class GenerationJobService(
 
         val job = existing ?: GenerationJobEntity()
         if (schoolId != null) job.schoolId = schoolId
+        if (requestedBy != null) job.requestedBy = requestedBy
         job.generationKey = request.generationKey
         job.taskType = request.taskType
         job.conceptId = conceptId(request.conceptCode)
@@ -86,6 +88,10 @@ class GenerationJobService(
 
     /** Looks up one job for the poll surface; null when it does not exist. */
     fun find(jobId: UUID): GenerationJobEntity? = generationJobs.findById(jobId).orElse(null)
+
+    @Transactional(readOnly = true)
+    fun listRequestedBy(userId: UUID): List<GenerationJobEntity> =
+        generationJobs.findAllByRequestedByOrderByCreatedAtDesc(userId)
 
     /** Decodes the stored request; null on a blank or malformed payload. */
     fun decode(job: GenerationJobEntity): GenerationRequest? {

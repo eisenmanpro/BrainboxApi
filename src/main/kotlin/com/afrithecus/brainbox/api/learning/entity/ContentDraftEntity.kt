@@ -63,4 +63,8 @@ class ContentDraftEntity : BaseEntity() {
 
     @Column(name = "author_name", length = 160)
     var authorName: String? = null
+
+    /** Editor-only payload (multi-block lesson, checkpoint metadata, attachments). */
+    @Column(columnDefinition = "text")
+    var metadata: String? = null
 }

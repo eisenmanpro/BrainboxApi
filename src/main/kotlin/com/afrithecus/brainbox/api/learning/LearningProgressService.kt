@@ -25,6 +25,7 @@ import java.util.UUID
 class LearningProgressService(
     private val progressRepository: LearningProgressRepository,
     private val postRepository: LearningPostRepository,
+    private val materialAccess: MaterialAccessService,
     private val clock: Clock,
 ) {
 
@@ -123,7 +124,7 @@ class LearningProgressService(
 
     private fun visiblePosts(user: UserEntity): List<LearningPostEntity> {
         val visible = postRepository.findAllByIsPublishedTrue()
-            .filter { post -> ContentScope.isVisible(post.scope, post.schoolId, post.gradeLevel, post.teacherId, user) }
+            .filter { post -> materialAccess.canRead(post, user) }
         postsByIdentity.clear()
         visible.forEach { postsByIdentity[it.id] = it }
         return visible
@@ -132,7 +133,7 @@ class LearningProgressService(
     private fun visiblePostMap(user: UserEntity): Map<UUID, LearningPostEntity> {
         val map = LinkedHashMap<UUID, LearningPostEntity>()
         postRepository.findAllByIsPublishedTrue().forEach { post ->
-            if (ContentScope.isVisible(post.scope, post.schoolId, post.gradeLevel, post.teacherId, user)) {
+            if (materialAccess.canRead(post, user)) {
                 map[post.id] = post
             }
         }
@@ -143,7 +144,7 @@ class LearningProgressService(
         val id = runCatching { UUID.fromString(raw) }.getOrNull()
             ?: throw invalidArgument("post id is not a valid identifier")
         val post = postRepository.findById(id).orElse(null) ?: throw notFound("Post not found")
-        if (!post.isPublished || !ContentScope.isVisible(post.scope, post.schoolId, post.gradeLevel, post.teacherId, user)) {
+        if (!post.isPublished || !materialAccess.canRead(post, user)) {
             throw notFound("Post not found")
         }
         return post

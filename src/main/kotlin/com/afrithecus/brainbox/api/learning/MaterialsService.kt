@@ -180,14 +180,14 @@ class MaterialsService(
 
     private fun visible(user: UserEntity): List<ReadableFileEntity> =
         fileRepository.findAllByIsActiveTrue().filter { file ->
-            ContentScope.isVisible(file.scope, file.schoolId, file.gradeLevel, null, user)
+            ContentScope.isVisible(file.visibility, file.scope, file.schoolId, file.gradeLevel, file.createdBy, user)
         }
 
     private fun findVisible(user: UserEntity, raw: String): ReadableFileEntity {
         val id = runCatching { UUID.fromString(raw) }.getOrNull()
             ?: throw invalidArgument("file id is not a valid identifier")
         val file = fileRepository.findById(id).orElse(null) ?: throw notFound("File not found")
-        if (!file.isActive || !ContentScope.isVisible(file.scope, file.schoolId, file.gradeLevel, null, user)) {
+        if (!file.isActive || !ContentScope.isVisible(file.visibility, file.scope, file.schoolId, file.gradeLevel, file.createdBy, user)) {
             throw notFound("File not found")
         }
         return file

@@ -42,3 +42,11 @@ data class GenerationJobPayload(
     val createdAt: Long,
     val updatedAt: Long,
 )
+
+
+/** Result of adopting a completed generated job as a teacher-owned draft material. */
+data class AdoptedMaterialPayload(
+    val postId: String,
+    val materialId: String,
+    val title: String,
+)

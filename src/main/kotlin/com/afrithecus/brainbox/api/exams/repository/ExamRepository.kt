@@ -24,4 +24,8 @@ interface ExamRepository : JpaRepository<ExamEntity, UUID> {
         ownerUserId: UUID,
         scope: ExamScope,
     ): List<ExamEntity>
+
+    fun findAllByRelatedMaterialIdAndStatus(relatedMaterialId: String, status: ExamStatus): List<ExamEntity>
+
+    fun findAllByRelatedMaterialId(relatedMaterialId: String): List<ExamEntity>
 }

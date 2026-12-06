@@ -168,6 +168,7 @@ class StudentHomeworkService(
             feedback = if (visible) submission?.feedback else null,
             type = hw.submissionType.name,
             relatedDocumentId = hw.relatedDocumentId,
+            relatedMaterialId = hw.relatedMaterialId,
             relatedPaperCode = hw.relatedPaperCode,
             questionSetId = if (hw.submissionType == SubmissionType.EXAM_QUESTION_SET) hw.relatedDocumentId else null,
             submissionText = submission?.submissionText,
