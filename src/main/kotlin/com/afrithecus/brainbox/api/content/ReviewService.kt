@@ -23,11 +23,12 @@ import java.util.UUID
  * aggregates the moderation outcome, propagates the resolved state to the content
  * unit, and maintains the weight-only reviewer trust ladder.
  *
- * Quorum rule (locked in the Phase 7 architecture): a quorum needs at least
- * `quorumRequired` APPROVE decisions **and** at least two distinct approvers, so a
- * single high-weight expert can never approve content alone. Any REJECT resolves
+ * Quorum rule: a quorum needs at least `quorumRequired` APPROVE decisions from
+ * that many distinct approvers. The policy owns the number, so a configured
+ * quorum of 1 is a deliberate single-reviewer policy; the default remains 2 so a
+ * single high-weight expert cannot approve content alone. Any REJECT resolves
  * the version to REJECTED immediately. Weighted approvals are captured for the
- * policy/analytics layer; the distinct-human cap applies regardless.
+ * policy/analytics layer.
  *
  * Phase 7.5c: when a UNIT resolves, the resolved unit is re-projected so the human
  * decision actually reaches the learner reads: a REVIEWED unit flips learner-visible
@@ -132,7 +133,10 @@ class ReviewService(
             .effective(unitForPolicy?.taskType, unitForPolicy?.subject, unitForPolicy?.gradeLevel)
             .quorumRequired
 
-        val quorumMet = approvals.size >= quorumRequired && distinctApprovers >= MIN_DISTINCT_APPROVERS
+        // The policy owns the quorum. A configured quorum of 1 is a deliberate
+        // single-reviewer policy; a quorum of 2+ still requires distinct humans
+        // because approvals are upserted per reviewer.
+        val quorumMet = approvals.size >= quorumRequired && distinctApprovers >= quorumRequired
         val state = when {
             rejections > 0 -> STATE_REJECTED
             quorumMet -> STATE_REVIEWED
@@ -267,7 +271,6 @@ class ReviewService(
         const val STATE_REVIEWED = "REVIEWED"
         const val STATE_REJECTED = "REJECTED"
 
-        const val MIN_DISTINCT_APPROVERS = 2
         const val STAFF_WEIGHT = 1.0
         const val TIER_WEIGHT_STEP = 0.5
         const val MAX_REVIEWER_WEIGHT = 2.0

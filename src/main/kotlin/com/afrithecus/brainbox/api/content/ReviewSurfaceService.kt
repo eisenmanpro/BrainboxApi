@@ -25,7 +25,7 @@ import com.afrithecus.brainbox.api.content.web.SubmitFeedbackRequest
 import com.afrithecus.brainbox.api.content.web.ValidationFindingPayload
 import com.afrithecus.brainbox.api.content.web.ValidationReportPayload
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
-import org.springframework.data.domain.PageRequest
+import jakarta.persistence.EntityManager
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
@@ -46,6 +46,7 @@ class ReviewSurfaceService(
     private val steps: ContentUnitStepRepository,
     private val questions: ContentUnitQuestionRepository,
     private val mapper: ObjectMapper,
+    private val em: EntityManager,
 ) {
 
     @Transactional(readOnly = true)
@@ -58,13 +59,26 @@ class ReviewSurfaceService(
     ): ReviewQueuePayload {
         val capped = limit.coerceIn(1, MAX_LIMIT)
         val after = cursor?.trim()?.takeIf { it.isNotEmpty() }?.let(::parseCursor)
-        val rows = units.findForReview(
-            state?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(),
-            subject?.trim()?.takeIf { it.isNotEmpty() },
-            grade?.trim()?.takeIf { it.isNotEmpty() },
-            after,
-            PageRequest.of(0, capped + 1),
-        )
+        val wantedState = state?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
+        val wantedSubject = subject?.trim()?.takeIf { it.isNotEmpty() }
+        val wantedGrade = grade?.trim()?.takeIf { it.isNotEmpty() }
+        // Build the optional predicates dynamically. A JPQL `(:subject IS NULL OR ...)`
+        // reaches Postgres as an untyped null and fails with
+        // `function lower(bytea) does not exist`; omitting the clause keeps the
+        // parameter typed only when it is actually bound.
+        val jpql = StringBuilder("SELECT u FROM ContentUnitEntity u WHERE 1=1")
+        if (wantedState != null) jpql.append(" AND u.reviewState = :reviewState")
+        if (wantedSubject != null) jpql.append(" AND LOWER(u.subject) = LOWER(:subject)")
+        if (wantedGrade != null) jpql.append(" AND u.gradeLevel = :grade")
+        if (after != null) jpql.append(" AND u.createdAt > :after")
+        jpql.append(" ORDER BY u.createdAt ASC, u.id ASC")
+        val query = em.createQuery(jpql.toString(), com.afrithecus.brainbox.api.content.entity.ContentUnitEntity::class.java)
+        if (wantedState != null) query.setParameter("reviewState", wantedState)
+        if (wantedSubject != null) query.setParameter("subject", wantedSubject)
+        if (wantedGrade != null) query.setParameter("grade", wantedGrade)
+        if (after != null) query.setParameter("after", after)
+        query.maxResults = capped + 1
+        val rows = query.resultList
         val hasMore = rows.size > capped
         val items = rows.take(capped).map { it.toQueueItem() }
         return ReviewQueuePayload(

@@ -57,6 +57,7 @@ class ReviewSurfaceTests(
     @Autowired private val projection: ContentProjectionService,
     @Autowired private val posts: LearningPostRepository,
     @Autowired private val learningService: LearningService,
+    @Autowired private val reviewers: ContentReviewPolicyService,
     @Autowired private val passwordEncoder: PasswordEncoder,
     @Autowired private val entityManager: EntityManager,
 ) {
@@ -113,6 +114,35 @@ class ReviewSurfaceTests(
         check(rows.size == 2)
         check(rows.all { it.decision == "APPROVE" })
         check(reviews.findAllByContentTypeAndContentIdAndContentVersion("UNIT", unit.id, 1).size == 2)
+    }
+
+    @Test
+    fun `a single approval resolves when the policy quorum is one`() {
+        val reviewer = teacher("0744600209")
+        reviewers.upsert(
+            "GLOBAL",
+            "",
+            ContentReviewPolicyRequest(
+                requireHumanReview = true,
+                autoApproveEnabled = false,
+                quorumRequired = 1,
+                publishAuthority = "HUMAN",
+            ),
+            reviewer.id,
+        )
+        val unit = contentUnits.save(unit("Single reviewer", "Mathematics", "UNREVIEWED"))
+
+        decide(reviewer, "APPROVE", unit)
+
+        val item = read(
+            mockMvc.perform(
+                get("/teacher/review/UNIT/" + unit.id).header("Authorization", auth(token(reviewer)))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewItemPayload::class.java,
+        )
+        check(item.reviewState == "REVIEWED") { "expected REVIEWED, got " + item.reviewState }
+        check(item.outcome?.state == "REVIEWED")
+        check(item.outcome?.quorumRequired == 1)
     }
 
     @Test

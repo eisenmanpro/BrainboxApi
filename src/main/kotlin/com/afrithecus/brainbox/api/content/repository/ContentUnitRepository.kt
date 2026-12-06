@@ -40,23 +40,6 @@ interface ContentUnitRepository : JpaRepository<ContentUnitEntity, UUID> {
         reviewState: String,
     ): List<ContentUnitEntity>
 
-    /** Review queue: newest-first by creation, optional state/subject/grade filters and a cursor. */
-    @Query(
-        "SELECT u FROM ContentUnitEntity u WHERE " +
-            "(:reviewState IS NULL OR u.reviewState = :reviewState) AND " +
-            "(:subject IS NULL OR LOWER(u.subject) = LOWER(:subject)) AND " +
-            "(:grade IS NULL OR u.gradeLevel = :grade) AND " +
-            "(:after IS NULL OR u.createdAt > :after) " +
-            "ORDER BY u.createdAt ASC"
-    )
-    fun findForReview(
-        @Param("reviewState") reviewState: String?,
-        @Param("subject") subject: String?,
-        @Param("grade") grade: String?,
-        @Param("after") after: Instant?,
-        pageable: Pageable,
-    ): List<ContentUnitEntity>
-
     /** Admin generation query: units filtered by content type, review state, scope and batch. */
     @Query(
         "SELECT u FROM ContentUnitEntity u WHERE " +
