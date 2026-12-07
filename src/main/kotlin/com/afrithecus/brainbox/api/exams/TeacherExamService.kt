@@ -115,6 +115,7 @@ class TeacherExamService(
             throw conflict("Cannot publish an exam without questions")
         }
         exam.status = ExamStatus.PUBLISHED
+        if (exam.scope == ExamScope.GLOBAL) exam.reviewState = "UNREVIEWED"
         examRepository.saveAndFlush(exam)
         return toPayload(exam)
     }
@@ -311,6 +312,7 @@ class TeacherExamService(
             else -> ExamScope.GLOBAL
         }
         exam.status = if (request.isPublished) ExamStatus.PUBLISHED else ExamStatus.DRAFT
+        exam.reviewState = if (exam.scope == ExamScope.GLOBAL && exam.status == ExamStatus.PUBLISHED) "UNREVIEWED" else "REVIEWED"
         exam.term = normalizeTerm(request.term, exam.schoolId)
         exam.openAt = request.openDate?.let(Instant::ofEpochMilli)
         exam.closeAt = request.closeDate?.let(Instant::ofEpochMilli)

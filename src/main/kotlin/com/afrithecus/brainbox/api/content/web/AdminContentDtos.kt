@@ -171,4 +171,5 @@ data class AdminUnitDecisionRequest(
     val decision: String,
     val comment: String? = null,
     val reasonTags: List<String> = emptyList(),
+    val expectedUpdatedAt: Long? = null,
 )

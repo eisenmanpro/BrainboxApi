@@ -166,6 +166,12 @@ data class ReviewDecisionRequest(
     val comment: String? = null,
     val reasonTags: List<String> = emptyList(),
     val contentVersion: Int? = null,
+    /**
+     * Optimistic content token: the item's `updatedAt` epoch millis as the reviewer
+     * loaded it. A decision against a newer row is rejected with 409 instead of
+     * silently overwriting a concurrent edit or regeneration.
+     */
+    val expectedUpdatedAt: Long? = null,
 )
 
 /** Body of POST /teacher/content/feedback. */

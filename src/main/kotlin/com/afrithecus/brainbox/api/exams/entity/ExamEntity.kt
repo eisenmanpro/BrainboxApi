@@ -47,6 +47,10 @@ class ExamEntity : BaseEntity() {
     @Column(nullable = false, length = 16)
     var status: ExamStatus = ExamStatus.DRAFT
 
+    /** Multi-type moderation state for GLOBAL exams; existing rows are REVIEWED. */
+    @Column(name = "review_state", nullable = false, length = 16)
+    var reviewState: String = "REVIEWED"
+
     @Column(name = "exam_year")
     var examYear: Int? = null
 

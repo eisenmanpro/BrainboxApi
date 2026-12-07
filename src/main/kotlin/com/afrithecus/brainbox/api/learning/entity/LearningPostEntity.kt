@@ -84,6 +84,14 @@ class LearningPostEntity : BaseEntity() {
     @Column(nullable = false, length = 16)
     var status: String = "PUBLISHED"
 
+    /**
+     * Multi-type moderation state for community/GLOBAL shares. Existing rows are
+     * REVIEWED; a new GLOBAL publish enters the exception queue as UNREVIEWED and
+     * a rejection hides the post again.
+     */
+    @Column(name = "review_state", nullable = false, length = 16)
+    var reviewState: String = "REVIEWED"
+
     /** When a SCHEDULED post becomes visible; null otherwise. */
     @Column(name = "publish_at")
     var publishAt: Instant? = null

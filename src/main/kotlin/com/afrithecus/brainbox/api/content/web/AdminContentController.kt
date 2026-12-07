@@ -122,6 +122,7 @@ class AdminContentController(
             decision = request.decision,
             comment = request.comment,
             reasonTags = request.reasonTags,
+            expectedUpdatedAt = request.expectedUpdatedAt,
         ),
     )
 

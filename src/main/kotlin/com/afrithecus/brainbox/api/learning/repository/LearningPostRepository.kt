@@ -7,6 +7,9 @@ import java.util.UUID
 
 interface LearningPostRepository : JpaRepository<LearningPostEntity, UUID> {
 
+    fun findAllByReviewStateOrderByCreatedAtAsc(reviewState: String): List<LearningPostEntity>
+
+
     fun findAllByIsPublishedTrue(): List<LearningPostEntity>
 
     fun findAllByCreatedByOrderByCreatedAtDesc(createdBy: UUID): List<LearningPostEntity>

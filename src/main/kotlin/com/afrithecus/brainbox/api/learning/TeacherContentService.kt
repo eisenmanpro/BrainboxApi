@@ -356,6 +356,9 @@ class TeacherContentService(
             post.publishAt = null
             post.isPublished = true
         }
+        if (post.visibility == MaterialVisibility.GLOBAL && post.status == PUBLISHED) {
+            post.reviewState = REVIEW_UNREVIEWED
+        }
         post.updatedAt = now
         postRepository.save(post)
         recordVersion(teacher, post)
@@ -385,6 +388,7 @@ class TeacherContentService(
         post.status = PUBLISHED
         post.publishAt = null
         post.isPublished = true
+        if (post.visibility == MaterialVisibility.GLOBAL) post.reviewState = REVIEW_UNREVIEWED
         post.updatedAt = clock.instant()
         postRepository.save(post)
         return contentPayload(content)
@@ -399,6 +403,7 @@ class TeacherContentService(
                 post.status = PUBLISHED
                 post.isPublished = true
                 post.publishAt = null
+                if (post.visibility == MaterialVisibility.GLOBAL) post.reviewState = REVIEW_UNREVIEWED
                 post.updatedAt = clock.instant()
                 postRepository.save(post)
             }
@@ -852,6 +857,13 @@ class TeacherContentService(
         entity.status = status
         entity.isPublished = status == PUBLISHED
         if (status != SCHEDULED) entity.publishAt = null
+        // A community-wide share enters the multi-type moderation queue. School
+        // and private materials never need platform review.
+        entity.reviewState = if (entity.visibility == MaterialVisibility.GLOBAL && status == PUBLISHED) {
+            REVIEW_UNREVIEWED
+        } else {
+            REVIEW_REVIEWED
+        }
         entity.updatedAt = clock.instant()
     }
 
@@ -982,6 +994,8 @@ class TeacherContentService(
     }
 
     private companion object {
+        const val REVIEW_UNREVIEWED = "UNREVIEWED"
+        const val REVIEW_REVIEWED = "REVIEWED"
         const val TRENDING_VIEWS = 100
         const val MAX_VERSIONS = 20
         const val PUBLISHED = "PUBLISHED"

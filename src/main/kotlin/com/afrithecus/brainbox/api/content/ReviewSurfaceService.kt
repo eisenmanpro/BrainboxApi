@@ -31,8 +31,18 @@ import com.afrithecus.brainbox.api.content.web.ReviewStepPayload
 import com.afrithecus.brainbox.api.content.web.SubmitFeedbackRequest
 import com.afrithecus.brainbox.api.content.web.ValidationFindingPayload
 import com.afrithecus.brainbox.api.content.web.ValidationReportPayload
+import com.afrithecus.brainbox.api.exams.entity.ExamEntity
+import com.afrithecus.brainbox.api.exams.model.ExamScope
+import com.afrithecus.brainbox.api.exams.repository.ExamQuestionRepository
+import com.afrithecus.brainbox.api.exams.repository.ExamRepository
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
+import com.afrithecus.brainbox.api.learning.model.LearningScope
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
+import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import jakarta.persistence.EntityManager
 import jakarta.persistence.Tuple
 import org.springframework.stereotype.Service
@@ -61,6 +71,11 @@ class ReviewSurfaceService(
     private val delegationService: ReviewDelegationService,
     private val reviewRows: ContentReviewRepository,
     private val outcomes: ModerationOutcomeRepository,
+    private val posts: LearningPostRepository,
+    private val postContents: LearningContentRepository,
+    private val exams: ExamRepository,
+    private val examQuestions: ExamQuestionRepository,
+    private val users: UserRepository,
 ) {
 
     @Transactional(readOnly = true)
@@ -81,99 +96,71 @@ class ReviewSurfaceService(
         val wantedGrade = grade?.trim()?.takeIf { it.isNotEmpty() }
         val wantedTaskType = taskType?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
         val wantedSearch = search?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
-        // Build the optional predicates dynamically. A JPQL `(:subject IS NULL OR ...)`
-        // reaches Postgres as an untyped null and fails with
-        // `function lower(bytea) does not exist`; omitting the clause keeps the
-        // parameter typed only when it is actually bound.
-        val jpql = StringBuilder("SELECT u FROM ContentUnitEntity u WHERE 1=1")
-        val bindings = linkedMapOf<String, Any>()
-        if (wantedState != null) {
-            jpql.append(" AND u.reviewState = :reviewState")
-            bindings["reviewState"] = wantedState
+
+        val rows = mutableListOf<ReviewQueueItem>()
+        rows += unitsForQueue(actor, wantedState, wantedSubject, wantedGrade, wantedTaskType, wantedSearch)
+            .map { it.toQueueItem() }
+
+        // Materials and exams only enter the pending/rejected exception history.
+        // A REVIEWED state would otherwise list every legacy teacher material,
+        // because their pre-migration default is REVIEWED.
+        if (wantedState == STATE_UNREVIEWED || wantedState == STATE_REJECTED) {
+            posts.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
+                .filter { allowedMaterial(actor, it, wantedSubject, wantedGrade, wantedTaskType, wantedSearch) }
+                .forEach { rows += it.toQueueItem() }
+            exams.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
+                .filter { allowedExam(actor, it, wantedSubject, wantedGrade, wantedTaskType, wantedSearch) }
+                .forEach { rows += it.toQueueItem() }
         }
-        if (wantedSubject != null) {
-            jpql.append(" AND LOWER(u.subject) = LOWER(:subject)")
-            bindings["subject"] = wantedSubject
+
+        val facetRows = mutableListOf<ReviewQueueItem>()
+        facetRows += unitsForQueue(actor, wantedState, null, null, null, null).map { it.toQueueItem() }
+        if (wantedState == STATE_UNREVIEWED || wantedState == STATE_REJECTED) {
+            posts.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
+                .filter { allowedMaterial(actor, it, null, null, null, null) }
+                .forEach { facetRows += it.toQueueItem() }
+            exams.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
+                .filter { allowedExam(actor, it, null, null, null, null) }
+                .forEach { facetRows += it.toQueueItem() }
         }
-        if (wantedGrade != null) {
-            jpql.append(" AND u.gradeLevel = :grade")
-            bindings["grade"] = wantedGrade
-        }
-        if (wantedTaskType != null) {
-            jpql.append(" AND UPPER(u.taskType) = :taskType")
-            bindings["taskType"] = wantedTaskType
-        }
-        if (wantedSearch != null) {
-            jpql.append(
-                " AND (LOWER(COALESCE(u.title, '')) LIKE :search" +
-                    " OR LOWER(u.subject) LIKE :search" +
-                    " OR LOWER(u.taskType) LIKE :search" +
-                    " OR LOWER(COALESCE(u.authorName, '')) LIKE :search)",
-            )
-            bindings["search"] = "%" + wantedSearch + "%"
-        }
-        if (after != null) {
-            if (after.id != null) {
-                jpql.append(" AND (u.createdAt > :after OR (u.createdAt = :after AND u.id > :afterId))")
-                bindings["afterId"] = after.id
-            } else {
-                jpql.append(" AND u.createdAt > :after")
+        val facets = ReviewQueueFacets(
+            subjects = facetRows.map { it.subject }.filter { it.isNotBlank() }.distinct().sorted(),
+            grades = facetRows.map { it.grade }.filter { it.isNotBlank() }.distinct().sorted(),
+            taskTypes = facetRows.map { it.taskType }.filter { it.isNotBlank() }.distinct().sorted(),
+        )
+        val sorted = rows
+            .distinctBy { it.contentType + ":" + it.contentId }
+            .sortedWith(compareBy({ it.createdAt }, { it.contentId }))
+        val remaining = if (after == null) {
+            sorted
+        } else {
+            sorted.filter { row ->
+                val created = row.createdAt
+                val cursorMillis = after.createdAt.toEpochMilli()
+                if (created != cursorMillis) created > cursorMillis
+                else after.id == null || row.contentId > after.id.toString()
             }
-            bindings["after"] = after.createdAt
         }
-        appendScope(jpql, actor, bindings)
-        jpql.append(" ORDER BY u.createdAt ASC, u.id ASC")
-        val query = em.createQuery(jpql.toString(), ContentUnitEntity::class.java)
-        bindings.forEach(query::setParameter)
-        query.maxResults = capped + 1
-        val rows = query.resultList
-        val hasMore = rows.size > capped
-        val items = rows.take(capped).map { it.toQueueItem() }
+        val page = remaining.take(capped)
         return ReviewQueuePayload(
-            items = items,
-            nextCursor = if (hasMore) items.lastOrNull()?.let { it.createdAt.toString() + ":" + it.contentId } else null,
-            facets = facets(actor, wantedState),
+            items = page,
+            nextCursor = if (remaining.size > capped && page.isNotEmpty()) {
+                page.last().createdAt.toString() + ":" + page.last().contentId
+            } else {
+                null
+            },
+            facets = facets,
         )
     }
 
     /**
-     * Values the current reviewer can filter by, independent of the current page.
-     * It deliberately ignores subject/grade/task/search so selecting one filter does
-     * not hide the other choices.
-     */
-    private fun facets(actor: UserEntity, state: String?): ReviewQueueFacets {
-        val jpql = StringBuilder(
-            "SELECT DISTINCT u.subject AS subject, u.gradeLevel AS gradeLevel, u.taskType AS taskType " +
-                "FROM ContentUnitEntity u WHERE 1=1",
-        )
-        val bindings = linkedMapOf<String, Any>()
-        if (state != null) {
-            jpql.append(" AND u.reviewState = :reviewState")
-            bindings["reviewState"] = state
-        }
-        appendScope(jpql, actor, bindings)
-        val query = em.createQuery(jpql.toString(), Tuple::class.java)
-        bindings.forEach(query::setParameter)
-        val subjects = sortedSetOf<String>()
-        val grades = sortedSetOf<String>()
-        val taskTypes = sortedSetOf<String>()
-        for (row in query.resultList) {
-            subjects += row.get("subject", String::class.java) ?: continue
-            grades += row.get("gradeLevel", String::class.java) ?: continue
-            taskTypes += row.get("taskType", String::class.java) ?: continue
-        }
-        return ReviewQueueFacets(subjects.toList(), grades.toList(), taskTypes.toList())
-    }
-
-    /**
-     * Appends the reviewer's visible scope: platform-global units, their own
-     * school's units, units they generated, and any explicit active delegation.
-     * A delegated non-global scope is why a teacher can see another school's row.
+     * Appends the reviewer's visible unit scope: platform-global units, their own
+     * school, units they generated, and explicit delegations.
      */
     private fun appendScope(jpql: StringBuilder, actor: UserEntity, bindings: MutableMap<String, Any>) {
         if (actor.role == Role.ADMIN) return
         jpql.append(" AND (u.scope = :globalScope")
-        bindings["globalScope"] = com.afrithecus.brainbox.api.learning.model.LearningScope.GLOBAL
+        bindings["globalScope"] = LearningScope.GLOBAL
         if (actor.schoolId != null) {
             jpql.append(" OR u.schoolId = :actorSchool")
             bindings["actorSchool"] = actor.schoolId!!
@@ -190,34 +177,141 @@ class ReviewSurfaceService(
             val schoolParam = "delegatedSchool" + index
             jpql.append(" OR (u.schoolId = :").append(schoolParam)
             bindings[schoolParam] = schoolId
-            appendDelegationNarrowing(jpql, bindings, delegation, index)
+            if (!delegation.subject.isNullOrBlank()) {
+                val param = "delegatedSubject" + index
+                jpql.append(" AND LOWER(u.subject) = LOWER(:").append(param).append(")")
+                bindings[param] = delegation.subject!!
+            }
+            if (!delegation.gradeLevel.isNullOrBlank()) {
+                val param = "delegatedGrade" + index
+                jpql.append(" AND u.gradeLevel = :").append(param)
+                bindings[param] = delegation.gradeLevel!!
+            }
             jpql.append(")")
             index++
         }
         jpql.append(")")
     }
 
-    private fun appendDelegationNarrowing(
-        jpql: StringBuilder,
-        bindings: MutableMap<String, Any>,
-        delegation: ContentReviewDelegationEntity,
-        index: Int,
-    ) {
-        if (!delegation.subject.isNullOrBlank()) {
-            val param = "delegatedSubject" + index
-            jpql.append(" AND LOWER(u.subject) = LOWER(:").append(param).append(")")
-            bindings[param] = delegation.subject!!
+    /** Unit rows for the queue, without cursor paging; the merged queue applies it. */
+    private fun unitsForQueue(
+        actor: UserEntity,
+        state: String?,
+        subject: String?,
+        grade: String?,
+        taskType: String?,
+        search: String?,
+    ): List<ContentUnitEntity> {
+        val jpql = StringBuilder("SELECT u FROM ContentUnitEntity u WHERE 1=1")
+        val bindings = linkedMapOf<String, Any>()
+        if (state != null) {
+            jpql.append(" AND u.reviewState = :reviewState")
+            bindings["reviewState"] = state
         }
-        if (!delegation.gradeLevel.isNullOrBlank()) {
-            val param = "delegatedGrade" + index
-            jpql.append(" AND u.gradeLevel = :").append(param)
-            bindings[param] = delegation.gradeLevel!!
+        if (subject != null) {
+            jpql.append(" AND LOWER(u.subject) = LOWER(:subject)")
+            bindings["subject"] = subject
         }
+        if (grade != null) {
+            jpql.append(" AND u.gradeLevel = :grade")
+            bindings["grade"] = grade
+        }
+        if (taskType != null && taskType != CONTENT_TYPE_MATERIAL && taskType != CONTENT_TYPE_EXAM) {
+            jpql.append(" AND UPPER(u.taskType) = :taskType")
+            bindings["taskType"] = taskType
+        }
+        if (taskType == CONTENT_TYPE_MATERIAL || taskType == CONTENT_TYPE_EXAM) {
+            // A unit queue filtered to MATERIAL/EXAM is empty by definition.
+            return emptyList()
+        }
+        if (search != null) {
+            jpql.append(
+                " AND (LOWER(COALESCE(u.title, '')) LIKE :search" +
+                    " OR LOWER(u.subject) LIKE :search" +
+                    " OR LOWER(u.taskType) LIKE :search" +
+                    " OR LOWER(COALESCE(u.authorName, '')) LIKE :search)",
+            )
+            bindings["search"] = "%" + search + "%"
+        }
+        appendScope(jpql, actor, bindings)
+        jpql.append(" ORDER BY u.createdAt ASC, u.id ASC")
+        val query = em.createQuery(jpql.toString(), ContentUnitEntity::class.java)
+        bindings.forEach(query::setParameter)
+        query.maxResults = MAX_MERGE_ROWS
+        return query.resultList
+    }
+
+    private fun allowedMaterial(
+        actor: UserEntity,
+        post: LearningPostEntity,
+        subject: String?,
+        grade: String?,
+        taskType: String?,
+        search: String?,
+    ): Boolean {
+        if (post.teacherId == null) return false
+        if (post.visibility != MaterialVisibility.GLOBAL) return false
+        if (taskType != null && taskType != CONTENT_TYPE_MATERIAL) return false
+        if (subject != null && !post.subject.equals(subject, ignoreCase = true)) return false
+        if (grade != null && !gradeMatches(post.gradeLevel, grade)) return false
+        if (search != null) {
+            val haystack = listOf(post.title, post.subject, post.gradeLevel.orEmpty(), "MATERIAL").joinToString(" ").lowercase()
+            if (!haystack.contains(search)) return false
+        }
+        if (actor.role == Role.ADMIN) return true
+        if (post.scope == LearningScope.GLOBAL) return true
+        if (post.schoolId != null && actor.schoolId == post.schoolId) return true
+        if (post.createdBy == actor.id) return true
+        return delegationService.activeFor(actor).any {
+            delegationService.appliesTo(it, post.scope.name, post.schoolId, post.subject, post.gradeLevel)
+        }
+    }
+
+    private fun allowedExam(
+        actor: UserEntity,
+        exam: ExamEntity,
+        subject: String?,
+        grade: String?,
+        taskType: String?,
+        search: String?,
+    ): Boolean {
+        if (taskType != null && taskType != CONTENT_TYPE_EXAM) return false
+        if (subject != null && !exam.subject.equals(subject, ignoreCase = true)) return false
+        val examGrade = exam.gradeLevel?.let { "Grade " + it } ?: ""
+        if (grade != null && !gradeMatches(examGrade, grade)) return false
+        if (search != null) {
+            val haystack = listOf(exam.title, exam.subject, examGrade, "EXAM").joinToString(" ").lowercase()
+            if (!haystack.contains(search)) return false
+        }
+        if (actor.role == Role.ADMIN) return true
+        if (exam.scope == ExamScope.GLOBAL) return true
+        if (exam.schoolId != null && actor.schoolId == exam.schoolId) return true
+        if (exam.createdBy == actor.id) return true
+        return delegationService.activeFor(actor).any {
+            delegationService.appliesTo(it, exam.scope.name, exam.schoolId, exam.subject, examGrade)
+        }
+    }
+
+    private fun gradeMatches(raw: String?, wanted: String): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val rawDigits = Regex("\\d+").find(raw)?.value
+        val wantedDigits = Regex("\\d+").find(wanted)?.value
+        return if (rawDigits != null && wantedDigits != null) rawDigits == wantedDigits
+        else raw.equals(wanted, ignoreCase = true)
     }
 
     @Transactional(readOnly = true)
     fun item(actor: UserEntity, contentType: String, contentId: UUID, contentVersion: Int): ReviewItemPayload {
-        val normalized = requireUnit(contentType)
+        return when (val normalized = normalizeType(contentType)) {
+            CONTENT_TYPE_UNIT -> unitItem(actor, contentId, contentVersion)
+            CONTENT_TYPE_MATERIAL -> materialItem(actor, contentId, contentVersion)
+            CONTENT_TYPE_EXAM -> examItem(actor, contentId, contentVersion)
+            else -> throw invalidArgument("unsupported content type: " + contentType)
+        }
+    }
+
+    private fun unitItem(actor: UserEntity, contentId: UUID, contentVersion: Int): ReviewItemPayload {
+        val normalized = CONTENT_TYPE_UNIT
         val unit = units.findById(contentId).orElseThrow { notFound("content unit not found") }
         if (!canReview(actor, unit)) throw notFound("content unit not found")
         val stepRows = steps.findAllByUnitIdOrderByOrderIndexAsc(unit.id)
@@ -279,6 +373,114 @@ class ReviewSurfaceService(
         )
     }
 
+    private fun materialItem(actor: UserEntity, contentId: UUID, contentVersion: Int): ReviewItemPayload {
+        val post = posts.findById(contentId).orElseThrow { notFound("material not found") }
+        if (!canReview(actor, post)) throw notFound("material not found")
+        val blocks = postContents.findAllByPostIdOrderByOrderIndexAsc(post.id)
+        val author = users.findById(post.createdBy).orElse(null)?.name
+        return ReviewItemPayload(
+            contentType = CONTENT_TYPE_MATERIAL,
+            contentId = post.id.toString(),
+            contentVersion = contentVersion,
+            title = post.title,
+            subject = post.customSubjectName?.takeIf { it.isNotBlank() } ?: post.subject,
+            grade = post.gradeLevel.orEmpty(),
+            conceptId = null,
+            taskType = CONTENT_TYPE_MATERIAL,
+            provenance = "UPLOADED",
+            reviewState = post.reviewState,
+            status = post.status,
+            language = "en",
+            generated = false,
+            validation = manualValidation(),
+            reviews = reviews.listDecisions(CONTENT_TYPE_MATERIAL, contentId, contentVersion).map { it.toPayload() },
+            outcome = reviews.outcome(CONTENT_TYPE_MATERIAL, contentId, contentVersion)?.toPayload(),
+            createdAt = post.createdAt.toEpochMilli(),
+            updatedAt = post.updatedAt.toEpochMilli(),
+            body = post.description,
+            steps = blocks.mapIndexed { index, block ->
+                ReviewStepPayload(
+                    orderIndex = index,
+                    title = block.title ?: block.contentTypeLabel ?: block.contentType.name,
+                    body = block.content,
+                )
+            },
+            questions = emptyList(),
+            authorName = author,
+            sourceUrls = emptyList(),
+            license = null,
+            model = null,
+            confidence = null,
+            answerKeyAgreement = null,
+            critiqueScore = null,
+            critiqueFindings = emptyList(),
+        )
+    }
+
+    private fun examItem(actor: UserEntity, contentId: UUID, contentVersion: Int): ReviewItemPayload {
+        val exam = exams.findById(contentId).orElseThrow { notFound("exam not found") }
+        if (!canReview(actor, exam)) throw notFound("exam not found")
+        val author = users.findById(exam.createdBy).orElse(null)?.name
+        val rows = examQuestions.findAllByExamIdOrderByOrderIndexAsc(exam.id)
+        return ReviewItemPayload(
+            contentType = CONTENT_TYPE_EXAM,
+            contentId = exam.id.toString(),
+            contentVersion = contentVersion,
+            title = exam.title,
+            subject = exam.subject,
+            grade = exam.gradeLevel?.let { "Grade " + it } ?: "",
+            conceptId = null,
+            taskType = CONTENT_TYPE_EXAM,
+            provenance = "UPLOADED",
+            reviewState = exam.reviewState,
+            status = exam.status.name,
+            language = "en",
+            generated = false,
+            validation = manualValidation(),
+            reviews = reviews.listDecisions(CONTENT_TYPE_EXAM, contentId, contentVersion).map { it.toPayload() },
+            outcome = reviews.outcome(CONTENT_TYPE_EXAM, contentId, contentVersion)?.toPayload(),
+            createdAt = exam.createdAt.toEpochMilli(),
+            updatedAt = exam.updatedAt.toEpochMilli(),
+            body = null,
+            steps = emptyList(),
+            questions = rows.mapIndexed { index, question ->
+                ReviewQuestionPayload(
+                    orderIndex = index,
+                    type = question.qType.name,
+                    text = question.text,
+                    options = parseStringList(question.options),
+                    correctAnswer = question.correctAnswer,
+                    explanation = question.explanation,
+                    points = question.points,
+                    difficulty = question.difficulty,
+                    matchingPairs = question.matchingPairs,
+                    stepIndex = null,
+                    figureSvg = question.figureSvg,
+                )
+            },
+            authorName = author,
+            sourceUrls = emptyList(),
+            license = null,
+            model = null,
+            confidence = null,
+            answerKeyAgreement = null,
+            critiqueScore = null,
+            critiqueFindings = emptyList(),
+        )
+    }
+
+    private fun manualValidation(): ValidationReportPayload = ValidationReportPayload(
+        score = 1.0,
+        blockers = false,
+        findings = listOf(
+            ValidationFindingPayload(
+                severity = "INFO",
+                code = "MANUAL_REVIEW",
+                message = "This shared content type has no automated validator; a human decision is authoritative.",
+            ),
+        ),
+    )
+
     private fun parseStringList(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching {
@@ -288,9 +490,8 @@ class ReviewSurfaceService(
 
     @Transactional(readOnly = true)
     fun decisions(actor: UserEntity, contentType: String, contentId: UUID, contentVersion: Int): List<ContentReviewPayload> {
-        val normalized = requireUnit(contentType)
-        val unit = units.findById(contentId).orElseThrow { notFound("content unit not found") }
-        if (!canReview(actor, unit)) throw notFound("content unit not found")
+        val normalized = normalizeType(contentType)
+        if (!canReviewTarget(actor, normalized, contentId)) throw notFound("review item not found")
         return reviews.listDecisions(normalized, contentId, contentVersion).map { it.toPayload() }
     }
 
@@ -301,9 +502,13 @@ class ReviewSurfaceService(
         contentId: UUID,
         request: ReviewDecisionRequest,
     ): ModerationOutcomePayload {
-        val normalized = requireUnit(contentType)
-        val unit = units.findById(contentId).orElseThrow { notFound("content unit not found") }
-        if (!canReview(actor, unit)) throw notFound("content unit not found")
+        val normalized = normalizeType(contentType)
+        val updatedAt = reviewTargetUpdatedAt(normalized, contentId) ?: throw notFound("review item not found")
+        if (!canReviewTarget(actor, normalized, contentId)) throw notFound("review item not found")
+        val expected = request.expectedUpdatedAt
+        if (expected != null && expected != updatedAt) {
+            throw conflict("This content changed after you opened it. Refresh the queue and review the current version.")
+        }
         val outcome = reviews.recordDecision(
             actor = actor,
             contentType = normalized,
@@ -394,12 +599,32 @@ class ReviewSurfaceService(
 
     // --------------------------------------------------------------- helpers
 
-    private fun requireUnit(contentType: String): String {
+    private fun normalizeType(contentType: String): String {
         val normalized = contentType.trim().uppercase()
-        if (normalized != ContentValidationService.CONTENT_TYPE_UNIT) {
+        if (normalized !in setOf(CONTENT_TYPE_UNIT, CONTENT_TYPE_MATERIAL, CONTENT_TYPE_EXAM)) {
             throw invalidArgument("unsupported content type: " + contentType)
         }
         return normalized
+    }
+
+    private fun requireUnit(contentType: String): String {
+        val normalized = normalizeType(contentType)
+        if (normalized != CONTENT_TYPE_UNIT) throw invalidArgument("unsupported content type: " + contentType)
+        return normalized
+    }
+
+    private fun reviewTargetUpdatedAt(type: String, contentId: UUID): Long? = when (type) {
+        CONTENT_TYPE_UNIT -> units.findById(contentId).orElse(null)?.updatedAt?.toEpochMilli()
+        CONTENT_TYPE_MATERIAL -> posts.findById(contentId).orElse(null)?.updatedAt?.toEpochMilli()
+        CONTENT_TYPE_EXAM -> exams.findById(contentId).orElse(null)?.updatedAt?.toEpochMilli()
+        else -> null
+    }
+
+    private fun canReviewTarget(actor: UserEntity, type: String, contentId: UUID): Boolean = when (type) {
+        CONTENT_TYPE_UNIT -> units.findById(contentId).orElse(null)?.let { canReview(actor, it) } ?: false
+        CONTENT_TYPE_MATERIAL -> posts.findById(contentId).orElse(null)?.let { canReview(actor, it) } ?: false
+        CONTENT_TYPE_EXAM -> exams.findById(contentId).orElse(null)?.let { canReview(actor, it) } ?: false
+        else -> false
     }
 
     private fun canReview(actor: UserEntity, unit: ContentUnitEntity): Boolean {
@@ -410,6 +635,29 @@ class ReviewSurfaceService(
                 .any { it.requestedBy == actor.id }
         ) return true
         return delegationService.matching(actor, unit).isNotEmpty()
+    }
+
+    private fun canReview(actor: UserEntity, post: LearningPostEntity): Boolean {
+        if (post.teacherId == null) return false
+        if (post.visibility != MaterialVisibility.GLOBAL) return false
+        if (actor.role == Role.ADMIN) return true
+        if (post.scope == LearningScope.GLOBAL) return true
+        if (post.schoolId != null && actor.schoolId == post.schoolId) return true
+        if (post.createdBy == actor.id) return true
+        return delegationService.activeFor(actor).any {
+            delegationService.appliesTo(it, post.scope.name, post.schoolId, post.subject, post.gradeLevel)
+        }
+    }
+
+    private fun canReview(actor: UserEntity, exam: ExamEntity): Boolean {
+        if (actor.role == Role.ADMIN) return true
+        if (exam.scope == ExamScope.GLOBAL) return true
+        if (exam.schoolId != null && actor.schoolId == exam.schoolId) return true
+        if (exam.createdBy == actor.id) return true
+        val grade = exam.gradeLevel?.let { "Grade " + it } ?: ""
+        return delegationService.activeFor(actor).any {
+            delegationService.appliesTo(it, exam.scope.name, exam.schoolId, exam.subject, grade)
+        }
     }
 
     /**
@@ -437,6 +685,38 @@ class ReviewSurfaceService(
         runCatching { UUID.fromString(raw.trim()) }.getOrElse {
             throw invalidArgument("contentId is not a UUID: " + raw)
         }
+
+    private fun LearningPostEntity.toQueueItem() = ReviewQueueItem(
+        contentType = CONTENT_TYPE_MATERIAL,
+        contentId = id.toString(),
+        title = title,
+        subject = customSubjectName?.takeIf { it.isNotBlank() } ?: subject,
+        grade = gradeLevel.orEmpty(),
+        conceptId = null,
+        taskType = CONTENT_TYPE_MATERIAL,
+        scope = scope.name,
+        schoolId = schoolId?.toString(),
+        authorName = users.findById(createdBy).orElse(null)?.name,
+        reviewState = reviewState,
+        generated = false,
+        createdAt = createdAt.toEpochMilli(),
+    )
+
+    private fun ExamEntity.toQueueItem() = ReviewQueueItem(
+        contentType = CONTENT_TYPE_EXAM,
+        contentId = id.toString(),
+        title = title,
+        subject = subject,
+        grade = gradeLevel?.let { "Grade " + it } ?: "",
+        conceptId = null,
+        taskType = CONTENT_TYPE_EXAM,
+        scope = scope.name,
+        schoolId = schoolId?.toString(),
+        authorName = users.findById(createdBy).orElse(null)?.name,
+        reviewState = reviewState,
+        generated = false,
+        createdAt = createdAt.toEpochMilli(),
+    )
 
     private fun ContentUnitEntity.toQueueItem() = ReviewQueueItem(
         contentType = ContentValidationService.CONTENT_TYPE_UNIT,
@@ -503,8 +783,14 @@ class ReviewSurfaceService(
 
     private companion object {
         const val DEFAULT_VERSION = 1
-        const val PROVENANCE_GENERATED = "GENERATED"
+        const val CONTENT_TYPE_UNIT = "UNIT"
+        const val CONTENT_TYPE_MATERIAL = "MATERIAL"
+        const val CONTENT_TYPE_EXAM = "EXAM"
+        const val STATE_UNREVIEWED = "UNREVIEWED"
         const val STATE_REVIEWED = "REVIEWED"
+        const val STATE_REJECTED = "REJECTED"
+        const val MAX_MERGE_ROWS = 5000
+        const val PROVENANCE_GENERATED = "GENERATED"
         const val MAX_INSTRUCTION_CHARS = 1200
         const val MAX_LIMIT = 100
         const val MIN_SCORE = 1

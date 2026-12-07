@@ -8,10 +8,15 @@ import com.afrithecus.brainbox.api.content.repository.ContentReviewRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitRepository
 import com.afrithecus.brainbox.api.content.repository.ModerationOutcomeRepository
 import com.afrithecus.brainbox.api.content.repository.ReviewerTrustRepository
+import com.afrithecus.brainbox.api.exams.entity.ExamEntity
+import com.afrithecus.brainbox.api.exams.model.ExamStatus
+import com.afrithecus.brainbox.api.exams.repository.ExamRepository
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
+import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
@@ -49,6 +54,8 @@ class ReviewService(
     private val reviewPolicies: ContentReviewPolicyService,
     private val mapper: ObjectMapper,
     private val contentProjection: ContentProjectionService,
+    private val posts: LearningPostRepository,
+    private val exams: ExamRepository,
 ) {
 
     /**
@@ -166,18 +173,37 @@ class ReviewService(
         outcome.publishedBy = if (state == STATE_REVIEWED) actorId else null
         outcomes.save(outcome)
 
-        if (contentType == CONTENT_TYPE_UNIT) {
-            contentUnits.findById(contentId).ifPresent { unit ->
-                unit.reviewState = state
-                contentUnits.save(unit)
+        when (contentType) {
+            CONTENT_TYPE_UNIT -> {
+                contentUnits.findById(contentId).ifPresent { unit ->
+                    unit.reviewState = state
+                    contentUnits.save(unit)
+                }
+                // A human decision must actually reach the learner reads. A unit that
+                // failed a gate was projected hidden, so re-project a resolved REVIEWED
+                // unit visible; a REJECTED unit (for example a sampled auto-approval a
+                // human then rejects) must likewise be re-projected hidden so it stops
+                // serving. Machine approval skips non-UNREVIEWED units, so this
+                // re-projection cannot overwrite the human attribution above.
+                if (isResolved(state)) contentProjection.project(contentId)
             }
-            // A human decision must actually reach the learner reads. A unit that
-            // failed a gate was projected hidden, so re-project a resolved REVIEWED
-            // unit visible; a REJECTED unit (for example a sampled auto-approval a
-            // human then rejects) must likewise be re-projected hidden so it stops
-            // serving. Machine approval skips non-UNREVIEWED units, so this
-            // re-projection cannot overwrite the human attribution above.
-            if (isResolved(state)) contentProjection.project(contentId)
+            CONTENT_TYPE_MATERIAL -> posts.findById(contentId).ifPresent { post ->
+                post.reviewState = state
+                if (state == STATE_REVIEWED) {
+                    post.status = "PUBLISHED"
+                    post.isPublished = true
+                } else if (state == STATE_REJECTED) {
+                    post.status = "ARCHIVED"
+                    post.isPublished = false
+                }
+                posts.save(post)
+            }
+            CONTENT_TYPE_EXAM -> exams.findById(contentId).ifPresent { exam ->
+                exam.reviewState = state
+                if (state == STATE_REVIEWED) exam.status = ExamStatus.PUBLISHED
+                if (state == STATE_REJECTED) exam.status = ExamStatus.DRAFT
+                exams.save(exam)
+            }
         }
 
         updateTrust(all, state, previousState, created, actorId, actorIsStaff)
@@ -262,6 +288,8 @@ class ReviewService(
 
     private companion object {
         const val CONTENT_TYPE_UNIT = "UNIT"
+        const val CONTENT_TYPE_MATERIAL = "MATERIAL"
+        const val CONTENT_TYPE_EXAM = "EXAM"
         const val DECISION_APPROVE = "APPROVE"
         const val DECISION_REJECT = "REJECT"
         const val DECISION_REQUEST_CHANGES = "REQUEST_CHANGES"

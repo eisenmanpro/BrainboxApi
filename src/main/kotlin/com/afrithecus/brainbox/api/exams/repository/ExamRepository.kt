@@ -8,6 +8,9 @@ import java.util.UUID
 
 interface ExamRepository : JpaRepository<ExamEntity, UUID> {
 
+    fun findAllByReviewStateOrderByCreatedAtAsc(reviewState: String): List<ExamEntity>
+
+
     fun findAllByStatus(status: ExamStatus): List<ExamEntity>
 
     fun findAllByStatusAndSubjectIgnoreCase(status: ExamStatus, subject: String): List<ExamEntity>

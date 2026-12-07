@@ -13,6 +13,12 @@ import com.afrithecus.brainbox.api.content.repository.ContentUnitRepository
 import com.afrithecus.brainbox.api.content.repository.ContentUnitStepRepository
 import com.afrithecus.brainbox.api.content.repository.CurriculumMapRepository
 import com.afrithecus.brainbox.api.content.repository.GenerationJobRepository
+import com.afrithecus.brainbox.api.exams.entity.ExamEntity
+import com.afrithecus.brainbox.api.exams.model.ExamScope
+import com.afrithecus.brainbox.api.exams.model.ExamStatus
+import com.afrithecus.brainbox.api.exams.repository.ExamRepository
+import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
 import com.afrithecus.brainbox.api.content.web.ContentFeedbackPayload
 import com.afrithecus.brainbox.api.content.web.ContentReviewPayload
 import com.afrithecus.brainbox.api.content.web.ReviewItemPayload
@@ -68,6 +74,7 @@ class ReviewSurfaceTests(
     @Autowired private val passwordEncoder: PasswordEncoder,
     @Autowired private val entityManager: EntityManager,
     @Autowired private val generationJobs: GenerationJobRepository,
+    @Autowired private val exams: ExamRepository,
 ) {
 
     private val schoolId: UUID = UUID.fromString("37af75a3-2ef2-415d-b74b-eb26293de085")
@@ -402,6 +409,40 @@ class ReviewSurfaceTests(
     }
 
     @Test
+    fun `a decision against a stale content token returns conflict`() {
+        val teacher = teacher("0744600216")
+        val token = token(teacher)
+        val unit = contentUnits.save(unit("Stale decision", "Mathematics", "UNREVIEWED"))
+        val current = contentUnits.findById(unit.id).orElseThrow()
+        mockMvc.perform(
+            post("/teacher/review/UNIT/" + unit.id + "/decision")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                    objectMapper.writeValueAsString(
+                        mapOf(
+                            "decision" to "APPROVE",
+                            "expectedUpdatedAt" to current.updatedAt.toEpochMilli() - 1000,
+                        )
+                    )
+                )
+        ).andExpect(status().isConflict)
+        mockMvc.perform(
+            post("/teacher/review/UNIT/" + unit.id + "/decision")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                    objectMapper.writeValueAsString(
+                        mapOf(
+                            "decision" to "APPROVE",
+                            "expectedUpdatedAt" to current.updatedAt.toEpochMilli(),
+                        )
+                    )
+                )
+        ).andExpect(status().isOk)
+    }
+
+    @Test
     fun `regenerating a blocked unit queues the original request and clears stale decisions`() {
         val teacher = teacher("0744600215")
         val token = token(teacher)
@@ -444,6 +485,109 @@ class ReviewSurfaceTests(
         check(reviews.findAllByContentTypeAndContentIdAndContentVersion("UNIT", unit.id, 1).isEmpty()) {
             "stale approvals must not survive regeneration"
         }
+    }
+
+
+    @Test
+    fun `a community material enters the queue and a rejection hides it`() {
+        val teacher = teacher("0744600217")
+        val token = token(teacher)
+        val post = posts.save(
+            LearningPostEntity().apply {
+                title = "Community fractions share"
+                subject = "Mathematics"
+                gradeLevel = "Grade 4"
+                scope = LearningScope.GLOBAL
+                visibility = MaterialVisibility.GLOBAL
+                status = "PUBLISHED"
+                isPublished = true
+                reviewState = "UNREVIEWED"
+                createdBy = teacher.id
+                teacherId = teacher.id
+                schoolId = schoolId
+            }
+        )
+        val queue = read(
+            mockMvc.perform(
+                get("/teacher/review/queue").param("state", "UNREVIEWED").param("search", "Community fractions")
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(queue.items.any { it.contentType == "MATERIAL" && it.contentId == post.id.toString() }) {
+            "a community material must appear in the review queue"
+        }
+        val detail = read(
+            mockMvc.perform(
+                get("/teacher/review/MATERIAL/" + post.id).header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewItemPayload::class.java,
+        )
+        check(detail.contentType == "MATERIAL")
+        check(detail.validation.findings.any { it.code == "MANUAL_REVIEW" })
+
+        mockMvc.perform(
+            post("/teacher/review/MATERIAL/" + post.id + "/decision")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(mapOf("decision" to "REJECT")))
+        ).andExpect(status().isOk)
+
+        entityManager.flush()
+        entityManager.clear()
+        val stored = posts.findById(post.id).orElseThrow()
+        check(stored.reviewState == "REJECTED")
+        check(!stored.isPublished)
+        check(stored.status == "ARCHIVED")
+    }
+
+    @Test
+    fun `a global exam enters the queue and a rejection returns it to draft`() {
+        val teacher = teacher("0744600218")
+        val token = token(teacher)
+        val exam = exams.save(
+            ExamEntity().apply {
+                title = "Community geometry exam"
+                subject = "Mathematics"
+                scope = ExamScope.GLOBAL
+                status = ExamStatus.PUBLISHED
+                reviewState = "UNREVIEWED"
+                gradeLevel = 4
+                createdBy = teacher.id
+                schoolId = schoolId
+            }
+        )
+        val queue = read(
+            mockMvc.perform(
+                get("/teacher/review/queue").param("state", "UNREVIEWED").param("search", "Community geometry")
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(queue.items.any { it.contentType == "EXAM" && it.contentId == exam.id.toString() }) {
+            "a global exam must appear in the review queue"
+        }
+        val detail = read(
+            mockMvc.perform(
+                get("/teacher/review/EXAM/" + exam.id).header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewItemPayload::class.java,
+        )
+        check(detail.contentType == "EXAM")
+        check(detail.subject == "Mathematics")
+
+        mockMvc.perform(
+            post("/teacher/review/EXAM/" + exam.id + "/decision")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(mapOf("decision" to "REJECT")))
+        ).andExpect(status().isOk)
+
+        entityManager.flush()
+        entityManager.clear()
+        val stored = exams.findById(exam.id).orElseThrow()
+        check(stored.reviewState == "REJECTED")
+        check(stored.status == ExamStatus.DRAFT)
     }
 
     // ---------------------------------------------------------------- fixtures
