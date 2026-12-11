@@ -9,4 +9,6 @@ interface SubjectRepository : JpaRepository<SubjectEntity, UUID> {
     fun findAllByIsActiveTrueOrderBySortOrderAscNameAsc(): List<SubjectEntity>
 
     fun findByNameIgnoreCase(name: String): SubjectEntity?
+
+    fun findByCodeIgnoreCase(code: String): SubjectEntity?
 }

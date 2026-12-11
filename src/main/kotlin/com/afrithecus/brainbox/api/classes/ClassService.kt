@@ -133,7 +133,16 @@ class ClassService(
     fun removeStudent(teacher: UserEntity, classIdRaw: String, studentIdRaw: String) {
         requireTeacher(teacher)
         val clazz = ownClass(teacher, classIdRaw)
-        membershipRepository.deleteByClassIdAndStudentId(clazz.id, parseUuid(studentIdRaw, "studentId"))
+        val studentId = parseUuid(studentIdRaw, "studentId")
+        membershipRepository.deleteByClassIdAndStudentId(clazz.id, studentId)
+        // A learner with no remaining class has no class-teacher link to carry forward.
+        if (membershipRepository.findAllByStudentId(studentId).isEmpty()) {
+            userRepository.findById(studentId).orElse(null)?.let { student ->
+                student.joinedTeacherId = null
+                student.referredByTeacherCode = null
+                userRepository.save(student)
+            }
+        }
     }
 
     // ------------------------------------------------------------- student

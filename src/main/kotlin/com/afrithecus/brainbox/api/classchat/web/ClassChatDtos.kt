@@ -51,6 +51,15 @@ data class ClassGroupPayload(
     val messageCount: Int = 0,
 )
 
+/**
+ * Aggregate unread state for the caller's visible groups. The topbar renders one
+ * Groups badge, while the group list uses `byGroup` for its tiles.
+ */
+data class GroupUnreadSummaryPayload(
+    val total: Int = 0,
+    val byGroup: Map<String, Int> = emptyMap(),
+)
+
 /** One class a teacher may create a group for. */
 data class GroupClassOptionPayload(
     val id: String,
@@ -121,6 +130,8 @@ data class ClassGroupMessagePayload(
     val isAnnouncement: Boolean = false,
     /** A learning material shared with this message, if any. */
     val relatedMaterialId: String? = null,
+    /** Epoch millis of the author's last edit; null when never edited. */
+    val editedAt: Long? = null,
 )
 
 /**

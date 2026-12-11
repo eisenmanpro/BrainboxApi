@@ -2,6 +2,7 @@ package com.afrithecus.brainbox.api.identity.repository
 
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.AccountKind
+import com.afrithecus.brainbox.api.identity.model.AccountStatus
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubRole
 import jakarta.persistence.LockModeType
@@ -75,6 +76,13 @@ interface UserRepository : JpaRepository<UserEntity, UUID> {
 
     /** Whether the school already has an active account in a given sub-role (e.g. its ICT admin). */
     fun existsBySchoolIdAndSubRoleAndIsActiveTrue(schoolId: UUID, subRole: SubRole): Boolean
+
+    /** The approval gate: a school may accept teachers only after one ICT admin is VERIFIED. */
+    fun existsBySchoolIdAndSubRoleAndVerificationStatus(
+        schoolId: UUID,
+        subRole: SubRole,
+        verificationStatus: AccountStatus,
+    ): Boolean
 
     /** Active accounts in a sub-role (the one-coordinator-per-grade rule reads this list). */
     fun findAllBySchoolIdAndSubRoleAndIsActiveTrue(schoolId: UUID, subRole: SubRole): List<UserEntity>

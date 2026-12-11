@@ -4,7 +4,6 @@ import com.afrithecus.brainbox.api.common.config.HttpCachingConfig
 import com.afrithecus.brainbox.api.exams.PracticePaperService
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import jakarta.validation.Valid
-import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.web.bind.annotation.GetMapping
@@ -33,7 +32,11 @@ class PracticePapersController(private val service: PracticePaperService) {
         @RequestParam q: String,
     ): List<DocumentItem> = service.search(currentUser.userId, q)
 
-    /** Origin-cached (H1): ETag + `max-age=60, must-revalidate, private`. */
+    /**
+     * Learner-facing paper content. Keys and the answer marking scheme are never
+     * included here; they are available through the teacher endpoint or after a
+     * server-graded attempt.
+     */
     @GetMapping("/{examId}/content")
     fun content(
         @AuthenticationPrincipal currentUser: CurrentUser,
@@ -48,8 +51,5 @@ class PracticePapersController(private val service: PracticePaperService) {
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable examId: String,
         @Valid @RequestBody request: PracticePaperAttemptRequest,
-    ): ResponseEntity<Void> {
-        service.recordAttempt(currentUser.userId, examId, request)
-        return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
-    }
+    ): ExamResultPayload = service.recordAttempt(currentUser.userId, examId, request)
 }

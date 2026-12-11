@@ -57,6 +57,7 @@ class UserPayloadFactory(
             lastLogin = user.lastLogin?.toEpochMilli(),
             verificationStatus = user.verificationStatus.name,
             phoneVerified = user.phoneVerifiedAt != null,
+            mustChangeCredential = user.mustChangeCredential,
         )
         if (user.role != Role.TEACHER) return base
         return base.copy(
@@ -73,7 +74,9 @@ class UserPayloadFactory(
             tscNumber = teacherSettingsRepository.findByTeacherId(user.id)?.tscNumber,
             gradeAssignments = teachingClasses(user.id).map { it.name }.ifEmpty { null },
             gradeLevelAssignments = teachingGrades(user.id),
-            onboardingCompleted = teacherCodeRepository.existsByTeacherUserId(user.id) && user.schoolId != null,
+            // Signup completion is about the account/school, not whether a CTC exists: a normal
+            // teacher has no code but must still land on the normal teacher dashboard.
+            onboardingCompleted = user.schoolId != null,
         )
     }
 

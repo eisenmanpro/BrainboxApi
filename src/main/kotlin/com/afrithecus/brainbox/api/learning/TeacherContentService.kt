@@ -3,9 +3,13 @@ package com.afrithecus.brainbox.api.learning
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.content.ContentProvenanceService
+import com.afrithecus.brainbox.api.content.ContentProjectionService
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.exams.QuestionCodec
+import com.afrithecus.brainbox.api.exams.model.ExamScope
+import com.afrithecus.brainbox.api.exams.model.ExamStatus
+import com.afrithecus.brainbox.api.exams.model.ExamType
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
@@ -86,6 +90,7 @@ class TeacherContentService(
     private val groupMessageRepository: ClassGroupMessageRepository,
     private val versionRepository: MaterialVersionRepository,
     private val materialInsightService: MaterialInsightService,
+    private val materialAccess: MaterialAccessService,
     private val mapper: ObjectMapper,
     private val clock: Clock,
 ) {
@@ -144,7 +149,13 @@ class TeacherContentService(
                 (it.description ?: "").contains(needle, ignoreCase = true) ||
                 (it.topic ?: "").contains(needle, ignoreCase = true) ||
                 it.subject.contains(needle, ignoreCase = true) }
-        if (posts.isEmpty()) return emptyList()
+        if (posts.isEmpty()) {
+            return if (wantedType == null || wantedType == "PRACTICE_PAPER") {
+                publicPracticePapers(teacher, wantedSubject, wantedGrade, needle, wantedOrigin)
+            } else {
+                emptyList()
+            }
+        }
         val postById = posts.associateBy { it.id }
         val allBlocks = contentRepository.findAllByPostIdIn(posts.map { it.id })
         val primaryByPost = allBlocks.groupBy { it.postId }.mapValues { (_, rows) -> rows.minByOrNull { it.orderIndex } }
@@ -184,7 +195,7 @@ class TeacherContentService(
                 thumbnailUrl = primary.thumbnailUrl ?: post.imageUrl,
                 metadata = primary.metadata,
                 schoolName = post.schoolId?.let { schoolNames[it] }.orEmpty(),
-                authorName = if (rowOrigin == "PLATFORM") "BrainBox Study Team" else authorNames[post.createdBy].orEmpty(),
+                authorName = if (rowOrigin == "PLATFORM") ContentProjectionService.SYSTEM_AUTHOR_NAME else authorNames[post.createdBy].orEmpty(),
                 createdAt = post.createdAt.toEpochMilli(),
                 origin = rowOrigin,
                 generated = provenance.generated,
@@ -192,9 +203,207 @@ class TeacherContentService(
                 blockCount = blockCounts[post.id] ?: 1,
                 adopted = adopted != null,
                 adoptedMaterialId = adopted?.id?.toString(),
+                scope = post.scope.name,
+                status = post.status,
+                adoptable = true,
             )
-        }.sortedWith(compareByDescending<PublicMaterialPayload> { it.origin == "PLATFORM" }.thenByDescending { it.createdAt })
-        return rows
+        }
+        // Generated practice papers are projected as exams, not learning posts, so
+        // they never enter the post query above. Surface published GLOBAL papers
+        // here as preview-only rows so the public library shows every generated
+        // content type.
+        val paperRows = if (wantedType == null || wantedType == "PRACTICE_PAPER") {
+            publicPracticePapers(teacher, wantedSubject, wantedGrade, needle, wantedOrigin)
+        } else {
+            emptyList()
+        }
+        return (rows + paperRows)
+            .sortedWith(compareByDescending<PublicMaterialPayload> { it.origin == "PLATFORM" }.thenByDescending { it.createdAt })
+    }
+
+    /**
+     * Published GLOBAL generated practice papers as public-library rows. They are
+     * preview-only: adopting a paper is an Exam Builder action, not a material copy.
+     */
+    private fun publicPracticePapers(
+        teacher: UserEntity,
+        wantedSubject: String?,
+        wantedGrade: String?,
+        needle: String?,
+        wantedOrigin: String?,
+    ): List<PublicMaterialPayload> {
+        if (wantedOrigin != null && wantedOrigin != "ALL" && wantedOrigin != "PLATFORM") return emptyList()
+        return examRepository.findAllByStatus(ExamStatus.PUBLISHED)
+            .filter { it.examType == ExamType.PRACTICE_PAPER }
+            .filter { it.scope == ExamScope.GLOBAL }
+            .filter { it.createdBy == ContentProjectionService.SYSTEM_AUTHOR_ID }
+            .filter { wantedSubject == null || it.subject.contains(wantedSubject, ignoreCase = true) }
+            .filter { wantedGrade == null || gradeMatches(it.gradeLevel?.let { g -> "Grade $g" }, wantedGrade) }
+            .filter {
+                needle == null || it.title.contains(needle, ignoreCase = true) ||
+                    it.subject.contains(needle, ignoreCase = true)
+            }
+            .map { exam ->
+                PublicMaterialPayload(
+                    materialId = exam.id.toString(),
+                    postId = "",
+                    type = "PRACTICE_PAPER",
+                    title = exam.title,
+                    description = "Generated practice paper · ${exam.questionCount} questions",
+                    subject = exam.subject,
+                    gradeLevel = exam.gradeLevel?.let { "Grade $it" }.orEmpty(),
+                    durationMinutes = exam.durationMinutes,
+                    authorName = ContentProjectionService.SYSTEM_AUTHOR_NAME,
+                    createdAt = exam.createdAt.toEpochMilli(),
+                    origin = "PLATFORM",
+                    generated = true,
+                    reviewState = exam.reviewState,
+                    blockCount = exam.questionCount,
+                    scope = exam.scope.name,
+                    status = exam.status.name,
+                    paperId = exam.id.toString(),
+                    adoptable = false,
+                )
+            }
+    }
+
+    /**
+     * Generated materials visible to the caller by scope, excluding the caller's
+     * adopted working copies. This backs the Content Studio "Generated" tab so
+     * SCHOOL/GRADE-generated rows are findable without pretending they are the
+     * teacher's own posts.
+     */
+    @Transactional(readOnly = true)
+    fun generatedMaterials(
+        teacher: UserEntity,
+        type: String?,
+        subject: String?,
+        gradeLevel: String?,
+        query: String?,
+        scope: String?,
+    ): List<PublicMaterialPayload> {
+        requireTeacher(teacher)
+        val wantedType = type?.takeIf { it.isNotBlank() }?.let { materialType(it) }
+        val wantedSubject = subject?.trim()?.takeIf { it.isNotEmpty() }
+        val wantedGrade = gradeLevel?.trim()?.takeIf { it.isNotEmpty() }
+        val needle = query?.trim()?.takeIf { it.isNotEmpty() }
+        val wantedScope = scope?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        if (wantedScope != null && wantedScope !in setOf("GLOBAL", "SCHOOL", "SCHOOL_GRADE_CLASS", "ALL")) {
+            throw invalidArgument("scope must be GLOBAL, SCHOOL, SCHOOL_GRADE_CLASS or ALL")
+        }
+
+        val posts = postRepository.findAllByIsPublishedTrue()
+            .filter { it.status == PUBLISHED }
+            .filter { it.teacherId == null }
+            .filter { it.createdBy == ContentProjectionService.SYSTEM_AUTHOR_ID }
+            .filter { materialAccess.canRead(it, teacher) }
+            .filter { wantedScope == null || wantedScope == "ALL" || it.scope.name == wantedScope }
+            .filter { wantedSubject == null || it.subject.contains(wantedSubject, ignoreCase = true) }
+            .filter { wantedGrade == null || gradeMatches(it.gradeLevel, wantedGrade) }
+            .filter {
+                needle == null || it.title.contains(needle, ignoreCase = true) ||
+                    (it.description ?: "").contains(needle, ignoreCase = true) ||
+                    (it.topic ?: "").contains(needle, ignoreCase = true) ||
+                    it.subject.contains(needle, ignoreCase = true)
+            }
+        val postById = posts.associateBy { it.id }
+        val allBlocks = if (postById.isEmpty()) emptyList() else contentRepository.findAllByPostIdIn(postById.keys)
+        val primaryByPost = allBlocks.groupBy { it.postId }.mapValues { (_, rows) -> rows.minByOrNull { it.orderIndex } }
+        val blockCounts = allBlocks.groupingBy { it.postId }.eachCount()
+        val schoolNames = schoolRepository.findAllById(posts.mapNotNull { it.schoolId }.distinct()).associate { it.id to it.name }
+        val ownContent = contentRepository.findAllByPostIdIn(
+            postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id).map { it.id }
+        )
+        val adoptedBySource = ownContent
+            .mapNotNull { block -> block.sourceMaterialId?.takeIf { it.isNotBlank() }?.let { it to block } }
+            .toMap()
+        val rows = posts.mapNotNull { post ->
+            val primary = primaryByPost[post.id] ?: return@mapNotNull null
+            if (wantedType != null && (primary.contentTypeLabel ?: primary.contentType.name) != wantedType) return@mapNotNull null
+            val adopted = adoptedBySource[primary.id.toString()]
+            PublicMaterialPayload(
+                materialId = primary.id.toString(),
+                postId = post.id.toString(),
+                type = primary.contentTypeLabel ?: primary.contentType.name,
+                title = post.title.ifBlank { primary.title ?: "Generated material" },
+                description = post.description.orEmpty(),
+                content = primary.content.orEmpty(),
+                subject = post.customSubjectName?.takeIf { it.isNotBlank() } ?: post.subject,
+                gradeLevel = post.gradeLevel.orEmpty(),
+                topic = post.topic.orEmpty(),
+                cbcStrand = post.cbcStrand,
+                cbcSubStrand = post.cbcSubStrand,
+                durationMinutes = primary.durationMinutes,
+                thumbnailUrl = primary.thumbnailUrl ?: post.imageUrl,
+                metadata = primary.metadata,
+                schoolName = post.schoolId?.let { schoolNames[it] }.orEmpty(),
+                authorName = ContentProjectionService.SYSTEM_AUTHOR_NAME,
+                createdAt = post.createdAt.toEpochMilli(),
+                origin = "PLATFORM",
+                generated = true,
+                reviewState = post.reviewState,
+                blockCount = blockCounts[post.id] ?: 1,
+                adopted = adopted != null,
+                adoptedMaterialId = adopted?.id?.toString(),
+                scope = post.scope.name,
+                status = post.status,
+                adoptable = true,
+            )
+        }
+        val paperRows = if (wantedType == null || wantedType == "PRACTICE_PAPER") {
+            examRepository.findAllByStatus(ExamStatus.PUBLISHED)
+                .filter { it.examType == ExamType.PRACTICE_PAPER }
+                .filter { it.createdBy == ContentProjectionService.SYSTEM_AUTHOR_ID }
+                .filter { examVisibleToTeacher(it, teacher) }
+                .filter { wantedScope == null || wantedScope == "ALL" || it.scope.name == wantedScope }
+                .filter { wantedSubject == null || it.subject.contains(wantedSubject, ignoreCase = true) }
+                .filter { wantedGrade == null || gradeMatches(it.gradeLevel?.let { g -> "Grade $g" }, wantedGrade) }
+                .filter {
+                    needle == null || it.title.contains(needle, ignoreCase = true) ||
+                        it.subject.contains(needle, ignoreCase = true)
+                }
+                .map { exam ->
+                    PublicMaterialPayload(
+                        materialId = exam.id.toString(),
+                        postId = "",
+                        type = "PRACTICE_PAPER",
+                        title = exam.title,
+                        description = "Generated practice paper · ${exam.questionCount} questions",
+                        subject = exam.subject,
+                        gradeLevel = exam.gradeLevel?.let { "Grade $it" }.orEmpty(),
+                        durationMinutes = exam.durationMinutes,
+                        authorName = ContentProjectionService.SYSTEM_AUTHOR_NAME,
+                        createdAt = exam.createdAt.toEpochMilli(),
+                        origin = "PLATFORM",
+                        generated = true,
+                        reviewState = exam.reviewState,
+                        blockCount = exam.questionCount,
+                        scope = exam.scope.name,
+                        status = exam.status.name,
+                        paperId = exam.id.toString(),
+                        adoptable = false,
+                    )
+                }
+        } else {
+            emptyList()
+        }
+        return (rows + paperRows).sortedByDescending { it.createdAt }
+    }
+
+    private fun examVisibleToTeacher(exam: com.afrithecus.brainbox.api.exams.entity.ExamEntity, teacher: UserEntity): Boolean =
+        when (exam.scope) {
+            ExamScope.GLOBAL -> true
+            ExamScope.SCHOOL -> teacher.schoolId != null && teacher.schoolId == exam.schoolId
+            ExamScope.SCHOOL_GRADE_CLASS ->
+                teacher.schoolId != null && teacher.schoolId == exam.schoolId && teachesGrade(teacher, exam.gradeLevel)
+            ExamScope.PERSONAL -> false
+        }
+
+    private fun teachesGrade(teacher: UserEntity, grade: Int?): Boolean {
+        if (grade == null) return true
+        val raw = teacher.gradeLevel ?: return false
+        val digits = Regex("\\d+").find(raw)?.value?.toIntOrNull() ?: return false
+        return digits == grade
     }
 
     /**
@@ -203,7 +412,37 @@ class TeacherContentService(
      * and records lineage through source_material_id. Idempotent per teacher.
      */
     @Transactional
-    fun adoptPublicMaterial(teacher: UserEntity, materialIdRaw: String): AdoptedPublicMaterialPayload {
+    fun adoptPublicMaterial(teacher: UserEntity, materialIdRaw: String): AdoptedPublicMaterialPayload =
+        copyMaterial(teacher, materialIdRaw, requireGlobal = true)
+
+    /**
+     * Copies a generated material the caller can already see by scope (public,
+     * own school or own grade). This is the Generated-tab adoption path; a
+     * non-generated readable row is refused so this cannot become a generic
+     * copy-any-material endpoint.
+     */
+    @Transactional
+    fun adoptGeneratedMaterial(teacher: UserEntity, materialIdRaw: String): AdoptedPublicMaterialPayload {
+        val materialId = runCatching { UUID.fromString(materialIdRaw.trim()) }.getOrNull()
+            ?: throw invalidArgument("material id is not a valid identifier")
+        val sourceBlock = contentRepository.findById(materialId).orElse(null)
+            ?: throw notFound("Material not found")
+        val sourcePost = postRepository.findById(sourceBlock.postId).orElse(null)
+            ?: throw notFound("Material not found")
+        if (!provenanceService.of(sourcePost.id).generated) throw notFound("Material not found")
+        return copyMaterial(teacher, materialIdRaw, requireGlobal = false)
+    }
+
+    /**
+     * Copy a material shared through a message/group into the caller's library.
+     * The share grant is checked by MaterialAccessService, so a recipient can copy
+     * a private draft without the source becoming public. Idempotent per teacher.
+     */
+    @Transactional
+    fun adoptSharedMaterial(teacher: UserEntity, materialIdRaw: String): AdoptedPublicMaterialPayload =
+        copyMaterial(teacher, materialIdRaw, requireGlobal = false)
+
+    private fun copyMaterial(teacher: UserEntity, materialIdRaw: String, requireGlobal: Boolean): AdoptedPublicMaterialPayload {
         requireTeacher(teacher)
         val materialId = runCatching { UUID.fromString(materialIdRaw.trim()) }.getOrNull()
             ?: throw invalidArgument("material id is not a valid identifier")
@@ -211,7 +450,11 @@ class TeacherContentService(
             ?: throw notFound("Material not found")
         val sourcePost = postRepository.findById(sourceBlock.postId).orElse(null)
             ?: throw notFound("Material not found")
-        if (!sourcePost.isPublished || sourcePost.status != PUBLISHED || sourcePost.visibility != MaterialVisibility.GLOBAL) {
+        if (requireGlobal) {
+            if (!sourcePost.isPublished || sourcePost.status != PUBLISHED || sourcePost.visibility != MaterialVisibility.GLOBAL) {
+                throw notFound("Material not found")
+            }
+        } else if (!materialAccess.canRead(sourcePost, teacher)) {
             throw notFound("Material not found")
         }
         val already = contentRepository.findAllBySourceMaterialId(materialId.toString())
@@ -248,8 +491,8 @@ class TeacherContentService(
             schoolId = teacher.schoolId
             teacherId = teacher.id
             createdBy = teacher.id
-            status = PUBLISHED
-            isPublished = true
+            status = if (requireGlobal) PUBLISHED else sourcePost.status
+            isPublished = if (requireGlobal) true else sourcePost.isPublished
             publishAt = null
             updatedAt = clock.instant()
         }
@@ -1002,7 +1245,7 @@ class TeacherContentService(
         const val SCHEDULED = "SCHEDULED"
         const val ARCHIVED = "ARCHIVED"
         val STATUSES = setOf(PUBLISHED, SCHEDULED, ARCHIVED)
-        val MATERIAL_TYPES = setOf("NOTES", "VIDEO", "QUIZ", "FLASHCARDS", "PDF", "EPUB", "PLAINTEXT", "DIAGRAM", "DOCUMENT")
+        val MATERIAL_TYPES = setOf("NOTES", "VIDEO", "QUIZ", "FLASHCARDS", "PDF", "EPUB", "PLAINTEXT", "DIAGRAM", "DOCUMENT", "PRACTICE_PAPER")
         val DOCUMENT_TYPES = setOf("PDF", "EPUB", "PLAINTEXT")
     }
 }

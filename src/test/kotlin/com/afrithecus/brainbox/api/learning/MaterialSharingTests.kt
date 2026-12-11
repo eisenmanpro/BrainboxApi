@@ -135,6 +135,36 @@ class MaterialSharingTests(
     }
 
     @Test
+    fun `a shared draft can be read and copied by the recipient`() {
+        val schoolId = school("Draft Share School")
+        val owner = teacher("0744900114", schoolId)
+        val colleague = teacher("0744900115", schoolId)
+        val outsider = teacher("0744900116", schoolId)
+        val materialId = material(owner) // remains DRAFT
+
+        messagingService.teacherSend(owner, TeacherSendMessageRequest(
+            audienceType = "INDIVIDUAL",
+            recipientId = colleague.id.toString(),
+            subject = null,
+            body = "",
+            relatedMaterialId = materialId,
+        ), null)
+
+        val shared = learningService.materialDetail(colleague, materialId)
+        check(shared.title == "Shared algebra notes") { "a shared draft must be readable by the recipient" }
+
+        val adopted = contentService.adoptSharedMaterial(colleague, materialId)
+        check(!adopted.duplicate)
+        check(adopted.materialId.isNotBlank())
+        val copy = learningService.materialDetail(colleague, adopted.materialId)
+        check(copy.title == "Shared algebra notes")
+
+        var denied = false
+        try { contentService.adoptSharedMaterial(outsider, materialId) } catch (e: ApiException) { denied = true }
+        check(denied) { "an unrelated teacher must not copy a shared draft" }
+    }
+
+    @Test
     fun `a group share grants current group members access`() {
         val schoolId = school("Grant Group School")
         val owner = teacher("0744900121", schoolId)

@@ -79,6 +79,14 @@ class ReviewService(
             throw invalidArgument("unknown moderation decision: " + decision)
         }
         if (contentVersion < 1) throw invalidArgument("content version must be >= 1")
+        // A rejection is training data for the generator. Without a reason the agent
+        // cannot synthesise the next version and the review loop becomes a dead end.
+        if (normalizedDecision == DECISION_REJECT) {
+            val reason = comment?.trim().orEmpty()
+            if (reasonTags.isEmpty() && reason.length < 10) {
+                throw invalidArgument("Rejections need at least one reason tag or a comment of 10+ characters")
+            }
+        }
 
         val actorIsStaff = isStaff(actor)
         val actorWeight = if (actorIsStaff) STAFF_WEIGHT else trustFor(actor.id).weight

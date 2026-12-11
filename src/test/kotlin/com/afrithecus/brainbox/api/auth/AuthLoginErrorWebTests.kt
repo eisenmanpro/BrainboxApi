@@ -102,7 +102,7 @@ class AuthLoginErrorWebTests(
     }
 
     @Test
-    fun `a coordinator signup into a taken grade asks the user to contact the school admin`() {
+    fun `public signup cannot claim a coordinator role`() {
         user("Existing Coordinator", "0799900010", subRole = SubRole.GRADE_COORDINATOR, grade = "Grade 5")
         val request = TeacherSignupRequest(
             name = "New Coordinator",
@@ -118,8 +118,7 @@ class AuthLoginErrorWebTests(
         val response = mockMvc.perform(
             post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(request)),
-        ).andExpect(status().isConflict).andReturn().response.contentAsString
-        check(response.contains("contact your school admin", ignoreCase = true)) { "message=" + response }
-        check(!response.contains("already has a grade coordinator", ignoreCase = true)) { "leaked: " + response }
+        ).andExpect(status().isBadRequest).andReturn().response.contentAsString
+        check(response.contains("assigned by your school", ignoreCase = true)) { "message=" + response }
     }
 }

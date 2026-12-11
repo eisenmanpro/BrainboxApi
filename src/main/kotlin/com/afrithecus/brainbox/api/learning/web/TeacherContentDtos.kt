@@ -131,6 +131,14 @@ data class PublicMaterialPayload(
     val blockCount: Int = 1,
     val adopted: Boolean = false,
     val adoptedMaterialId: String? = null,
+    /** GLOBAL | SCHOOL | SCHOOL_GRADE_CLASS, when the row is generated. */
+    val scope: String? = null,
+    /** PUBLISHED | DRAFT | ARCHIVED, from the projected row. */
+    val status: String = "PUBLISHED",
+    /** Practice-paper exam id; null for ordinary learning materials. */
+    val paperId: String? = null,
+    /** False for exam rows that are preview-only in this library surface. */
+    val adoptable: Boolean = true,
 )
 
 /** Result of adopting a public/platform material into the teacher's private library. */

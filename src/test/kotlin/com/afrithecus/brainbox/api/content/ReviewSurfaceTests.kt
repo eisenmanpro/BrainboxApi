@@ -41,11 +41,13 @@ import org.springframework.http.MediaType
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -75,6 +77,7 @@ class ReviewSurfaceTests(
     @Autowired private val entityManager: EntityManager,
     @Autowired private val generationJobs: GenerationJobRepository,
     @Autowired private val exams: ExamRepository,
+    @Autowired private val rejectedRetention: ReviewRejectedRetentionScheduler,
 ) {
 
     private val schoolId: UUID = UUID.fromString("37af75a3-2ef2-415d-b74b-eb26293de085")
@@ -101,6 +104,30 @@ class ReviewSurfaceTests(
         check(page.items.single().reviewState == "UNREVIEWED")
         check(page.items.single().generated)
         check(page.nextCursor == null)
+    }
+
+    @Test
+    fun `a rejection without a reason is refused`() {
+        val actor = teacher("0744600299")
+        val token = token(actor)
+        val unit = contentUnits.save(unit("No reason", "Mathematics", "UNREVIEWED"))
+
+        mockMvc.perform(
+            post("/teacher/review/UNIT/" + unit.id + "/decision")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(mapOf("decision" to "REJECT")))
+        ).andExpect(status().isBadRequest)
+
+        mockMvc.perform(
+            post("/teacher/review/UNIT/" + unit.id + "/decision")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(mapOf(
+                    "decision" to "REJECT",
+                    "comment" to "The answer key is wrong; regenerate it.",
+                )))
+        ).andExpect(status().isOk)
     }
 
     @Test
@@ -474,14 +501,25 @@ class ReviewSurfaceTests(
                 post("/teacher/review/UNIT/" + unit.id + "/regenerate")
                     .header("Authorization", auth(token))
                     .contentType(MediaType.APPLICATION_JSON)
-                    .content("{\"instructions\":\"Add a worked example\"}")
+                    .content(objectMapper.writeValueAsString(mapOf(
+                        "reason" to "The body is too vague for Grade 4 learners.",
+                        "rating" to 2,
+                        "reasonTags" to listOf("Clarity", "Curriculum fit"),
+                        "instructions" to "Add a worked example",
+                    )))
             ).andExpect(status().isOk).andReturn().response.contentAsString,
             com.afrithecus.brainbox.api.content.web.ReviewRegeneratePayload::class.java,
         )
         check(payload.status == "QUEUED")
         val job = generationJobs.findById(UUID.fromString(payload.jobId)).orElseThrow()
         check(job.regenerate)
+        check(job.requestedBy == teacher.id) { "a regenerated job belongs to the reviewing teacher" }
         check(job.requestPayload!!.contains("Add a worked example"))
+        check(job.requestPayload!!.contains("The body is too vague for Grade 4 learners."))
+        check(job.requestPayload!!.contains("[Clarity]"))
+        check(job.requestPayload!!.contains("Reviewer rating: 2/5"))
+        check(job.requestPayload!!.contains("revisionContext"))
+        check(job.requestPayload!!.contains("Body for Blocked item"))
         check(reviews.findAllByContentTypeAndContentIdAndContentVersion("UNIT", unit.id, 1).isEmpty()) {
             "stale approvals must not survive regeneration"
         }
@@ -530,7 +568,7 @@ class ReviewSurfaceTests(
             post("/teacher/review/MATERIAL/" + post.id + "/decision")
                 .header("Authorization", auth(token))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(mapOf("decision" to "REJECT")))
+                .content(objectMapper.writeValueAsString(mapOf("decision" to "REJECT", "reasonTags" to listOf("Accuracy"))))
         ).andExpect(status().isOk)
 
         entityManager.flush()
@@ -580,7 +618,7 @@ class ReviewSurfaceTests(
             post("/teacher/review/EXAM/" + exam.id + "/decision")
                 .header("Authorization", auth(token))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(mapOf("decision" to "REJECT")))
+                .content(objectMapper.writeValueAsString(mapOf("decision" to "REJECT", "reasonTags" to listOf("Accuracy"))))
         ).andExpect(status().isOk)
 
         entityManager.flush()
@@ -618,6 +656,163 @@ class ReviewSurfaceTests(
             ).andExpect(status().isOk).andReturn().response.contentAsString,
             ContentFeedbackPayload::class.java,
         )
+    }
+
+    @Test
+    fun `queue defaults to recent order and supports oldest first`() {
+        val teacher = teacher("0744600231")
+        val token = token(teacher)
+        val first = contentUnits.save(unit("First oldest", "Mathematics", "UNREVIEWED"))
+        Thread.sleep(5)
+        val second = contentUnits.save(unit("Second newer", "Mathematics", "UNREVIEWED"))
+        Thread.sleep(5)
+        val third = contentUnits.save(unit("Third newest", "Mathematics", "UNREVIEWED"))
+
+        val recent = read(
+            mockMvc.perform(
+                get("/teacher/review/queue")
+                    .param("state", "UNREVIEWED")
+                    .param("limit", "10")
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(recent.items.map { it.contentId } == listOf(third.id.toString(), second.id.toString(), first.id.toString())) {
+            "default order must be newest first"
+        }
+
+        val old = read(
+            mockMvc.perform(
+                get("/teacher/review/queue")
+                    .param("state", "UNREVIEWED")
+                    .param("limit", "10")
+                    .param("sort", "old")
+                    .header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(old.items.map { it.contentId } == listOf(first.id.toString(), second.id.toString(), third.id.toString())) {
+            "sort=old must be oldest first"
+        }
+
+        mockMvc.perform(
+            get("/teacher/review/queue")
+                .param("state", "UNREVIEWED")
+                .param("sort", "sideways")
+                .header("Authorization", auth(token))
+        ).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun `regeneration requires a meaningful reason`() {
+        val teacher = teacher("0744600232")
+        val token = token(teacher)
+        val unit = contentUnits.save(unit("Needs a reason", "Mathematics", "UNREVIEWED"))
+        generationJobs.save(
+            GenerationJobEntity().apply {
+                generationKey = unit.generationKey
+                taskType = "NOTES"
+                gradeLevel = "Grade 4"
+                status = "SUCCEEDED"
+                source = "USER"
+                requestedBy = teacher.id
+                schoolId = this@ReviewSurfaceTests.schoolId
+                requestPayload = objectMapper.writeValueAsString(GenerationRequest(
+                    generationKey = unit.generationKey,
+                    taskType = "NOTES",
+                    subject = "Mathematics",
+                    gradeLevel = "Grade 4",
+                    language = "en",
+                    standardVersion = "ke-cbc-content-v1",
+                ))
+            }
+        )
+        mockMvc.perform(
+            post("/teacher/review/UNIT/" + unit.id + "/regenerate")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"instructions\":\"fix this\"}")
+        ).andExpect(status().isBadRequest)
+        mockMvc.perform(
+            post("/teacher/review/UNIT/" + unit.id + "/regenerate")
+                .header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"reason\":\"short\"}")
+        ).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun `deleting a review unit removes its projection and history`() {
+        val teacher = teacher("0744600233")
+        val token = token(teacher)
+        val unit = seedGatedUnit("Delete this unit")
+        projection.project(unit.id)
+        entityManager.flush()
+        entityManager.clear()
+        check(posts.findById(unit.id).isPresent)
+
+        mockMvc.perform(
+            delete("/teacher/review/UNIT/" + unit.id)
+                .header("Authorization", auth(token))
+        ).andExpect(status().isNoContent)
+
+        entityManager.flush()
+        entityManager.clear()
+        check(contentUnits.findById(unit.id).isEmpty) { "the unit must be deleted" }
+        check(posts.findById(unit.id).isEmpty) { "the projected post must be deleted" }
+    }
+
+    @Test
+    fun `the rejected retention sweep permanently removes old rejected units`() {
+        val unit = contentUnits.save(unit("Old rejected", "Mathematics", "REJECTED"))
+        rejectedRetention.pruneBefore(Instant.now().plusSeconds(5))
+        entityManager.flush()
+        entityManager.clear()
+        check(contentUnits.findById(unit.id).isEmpty) { "the rejected unit must be purged after the window" }
+    }
+
+    @Test
+    fun `an approved material remains visible in the published review tab`() {
+        val first = teacher("0744600234")
+        val second = teacher("0744600235")
+        val post = posts.save(
+            LearningPostEntity().apply {
+                title = "Approved community material"
+                subject = "Mathematics"
+                gradeLevel = "Grade 4"
+                scope = LearningScope.GLOBAL
+                visibility = MaterialVisibility.GLOBAL
+                status = "PUBLISHED"
+                isPublished = true
+                reviewState = "UNREVIEWED"
+                createdBy = first.id
+                teacherId = first.id
+                schoolId = schoolId
+            }
+        )
+        for (actor in listOf(first, second)) {
+            mockMvc.perform(
+                post("/teacher/review/MATERIAL/" + post.id + "/decision")
+                    .header("Authorization", auth(token(actor)))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(mapOf(
+                        "decision" to "APPROVE",
+                        "comment" to "Reviewed and clear.",
+                    )))
+            ).andExpect(status().isOk)
+        }
+        val page = read(
+            mockMvc.perform(
+                get("/teacher/review/queue")
+                    .param("state", "REVIEWED")
+                    .param("search", "Approved community material")
+                    .header("Authorization", auth(token(first)))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ReviewQueuePayload::class.java,
+        )
+        check(page.items.any { it.contentType == "MATERIAL" && it.contentId == post.id.toString() }) {
+            "approved MATERIAL rows must stay visible in the Published tab"
+        }
     }
 
     private fun unit(title: String, subject: String, state: String): ContentUnitEntity =

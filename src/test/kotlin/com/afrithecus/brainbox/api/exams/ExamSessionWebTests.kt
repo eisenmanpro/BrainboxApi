@@ -5,6 +5,7 @@ import com.afrithecus.brainbox.api.exams.web.CreateExamQuestionRequest
 import com.afrithecus.brainbox.api.exams.web.CreateExamRequest
 import com.afrithecus.brainbox.api.exams.web.DocumentItem
 import com.afrithecus.brainbox.api.exams.web.ExamDetail
+import com.afrithecus.brainbox.api.exams.web.ExamContentPayload
 import com.afrithecus.brainbox.api.exams.web.ExamResultPayload
 import com.afrithecus.brainbox.api.exams.web.ExamSessionResponse
 import com.afrithecus.brainbox.api.exams.web.ExamSubmissionDetailsPayload
@@ -254,25 +255,36 @@ class ExamSessionWebTests(
         ).andExpect(status().isOk).andReturn().response.contentAsString
         check(objectMapper.readValue(search, Array<DocumentItem>::class.java).isNotEmpty())
 
-        val attempt = """{"score":80,"totalPoints":100,"percentage":80,"submittedAt":${System.currentTimeMillis()}}"""
+        val content = objectMapper.readValue(
+            mockMvc.perform(
+                get("/practice-papers/${examId}/content").header("Authorization", auth(student.sessionToken!!))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ExamContentPayload::class.java,
+        )
+        val questionId = content.sections.single().questions.single().id
+        val attempt = objectMapper.writeValueAsString(
+            mapOf("answers" to mapOf(questionId to "A"), "submittedAt" to System.currentTimeMillis()),
+        )
+        val firstResult = objectMapper.readValue(
+            mockMvc.perform(
+                post("/practice-papers/${examId}/attempts").header("Authorization", auth(student.sessionToken!!))
+                    .contentType(MediaType.APPLICATION_JSON).content(attempt)
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ExamResultPayload::class.java,
+        )
+        check(firstResult.percentage == 100.0)
         mockMvc.perform(
             post("/practice-papers/${examId}/attempts").header("Authorization", auth(student.sessionToken!!))
                 .contentType(MediaType.APPLICATION_JSON).content(attempt)
-        ).andExpect(status().isNoContent)
-        mockMvc.perform(
-            post("/practice-papers/${examId}/attempts").header("Authorization", auth(student.sessionToken!!))
-                .contentType(MediaType.APPLICATION_JSON).content(attempt)
-        ).andExpect(status().isNoContent)
+        ).andExpect(status().isOk)
 
-
-        // client-scored attempt is readable back as the exam result
         val resultBody = mockMvc.perform(
             get("/exams/${examId}/result").header("Authorization", auth(student.sessionToken!!))
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val practiceResult = objectMapper.readValue(resultBody, ExamResultPayload::class.java)
-        check(practiceResult.percentage == 80.0)
+        check(practiceResult.percentage == 100.0)
         check(practiceResult.status == "PUBLISHED")
-        check(practiceResult.autoGradedScore == 80)
+        check(practiceResult.autoGradedScore == 1)
     }
 
     @Test

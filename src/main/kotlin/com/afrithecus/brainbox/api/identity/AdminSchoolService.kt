@@ -86,6 +86,7 @@ class AdminSchoolService(
     private val snapshotRepository: SchoolPerformanceSnapshotRepository,
     private val teacherSettingsRepository: TeacherSettingsRepository,
     private val teacherCodeRepository: TeacherCodeRepository,
+    private val teacherCodes: TeacherCodeService,
     private val questionCodec: QuestionCodec,
     private val auditLogService: AuditLogService,
     private val access: AdminSchoolAccess,
@@ -837,6 +838,7 @@ class AdminSchoolService(
             currentHolder.subRole = if (holderOwnsClass) SubRole.CTEACHER else null
             currentHolder.gradeLevel = if (holderOwnsClass) currentHolder.gradeLevel else null
             userRepository.saveAndFlush(currentHolder)
+            if (!holderOwnsClass) teacherCodes.deactivate(currentHolder.id)
         }
         // Re-read after the demotion: under the school lock the grade must now be free.
         val stillTaken = activeCoordinators(schoolId).firstOrNull { sameGrade(it.gradeLevel, grade) && it.id != teacher.id }
@@ -846,6 +848,7 @@ class AdminSchoolService(
         teacher.subRole = SubRole.GRADE_COORDINATOR
         teacher.gradeLevel = grade
         userRepository.saveAndFlush(teacher)
+        teacherCodes.ensureActiveCode(teacher.id)
         auditLogService.record(schoolId, actor, "Assigned coordinator for " + grade + ": " + teacher.name)
     }
 

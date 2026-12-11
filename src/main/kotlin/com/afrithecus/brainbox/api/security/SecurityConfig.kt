@@ -3,6 +3,7 @@ package com.afrithecus.brainbox.api.security
 import com.afrithecus.brainbox.api.common.config.HttpCachingConfig
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.http.HttpMethod
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity
@@ -12,6 +13,9 @@ import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWrite
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter
+import org.springframework.web.cors.CorsConfiguration
+import org.springframework.web.cors.CorsConfigurationSource
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource
 
 /**
  * Stateless JWT security: /auth and actuator health are public; everything else
@@ -26,6 +30,7 @@ class SecurityConfig(
     private val envelopeWriter: SecurityEnvelopeWriter,
     private val rateLimitFilter: RateLimitFilter,
     private val idempotencyFilter: com.afrithecus.brainbox.api.common.idempotency.IdempotencyFilter,
+    private val corsProperties: CorsProperties,
 ) {
 
     @Bean
@@ -34,6 +39,7 @@ class SecurityConfig(
         val accessDeniedHandler = RestAccessDeniedHandler(envelopeWriter)
         return http
             .csrf { it.disable() }
+            .cors { it.configurationSource(corsConfigurationSource()) }
             .headers { headers ->
                 headers.frameOptions { it.deny() }
                 headers.referrerPolicy { it.policy(ReferrerPolicyHeaderWriter.ReferrerPolicy.NO_REFERRER) }
@@ -123,6 +129,40 @@ class SecurityConfig(
             // on every data route (gaps.md item 1D).
             .addFilterAfter(accountStateFilter, AuthTokenFilter::class.java)
             .build()
+    }
+
+    @Bean
+    fun corsConfigurationSource(): CorsConfigurationSource {
+        val source = UrlBasedCorsConfigurationSource()
+        if (corsProperties.allowedOrigins.isNotEmpty()) {
+            val configuration = CorsConfiguration().apply {
+                allowedOrigins = corsProperties.allowedOrigins
+                allowedMethods = listOf(
+                    HttpMethod.GET.name(),
+                    HttpMethod.POST.name(),
+                    HttpMethod.PUT.name(),
+                    HttpMethod.PATCH.name(),
+                    HttpMethod.DELETE.name(),
+                    HttpMethod.OPTIONS.name(),
+                )
+                allowedHeaders = listOf(
+                    "Authorization",
+                    "Content-Type",
+                    "Accept",
+                    "X-Device-Id",
+                    "X-Brainbox-Flavor",
+                    "X-Brainbox-Role",
+                    "X-Brainbox-SubRole",
+                    "X-Brainbox-School",
+                    "X-Idempotency-Key",
+                )
+                exposedHeaders = listOf("Content-Disposition", "Retry-After")
+                allowCredentials = false
+                maxAge = 3600
+            }
+            source.registerCorsConfiguration("/**", configuration)
+        }
+        return source
     }
 
     @Bean

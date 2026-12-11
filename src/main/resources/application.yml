@@ -256,10 +256,19 @@ app:
     # Development only: print the whole message body, which contains the one-time code.
     log-body: ${MAIL_LOG_BODY:false}
   auth:
+    student-signup:
+      # Production: a learner joins with a Class Teacher Code, never a school picker.
+      # Set false only for a deliberate legacy migration window.
+      require-ctc: ${STUDENT_SIGNUP_REQUIRE_CTC:true}
     password-reset:
       # Development only: log the reset code when no real email transport is configured.
       # Production sets MAIL_PROVIDER=mailjet and keeps this false.
       log-otp: ${AUTH_LOG_OTP:false}
+      # Learners have no email; enable this once the same HostPinnacle credentials used by
+      # phone verification are live. The provider is single, not a fallback chain: an OTP
+      # must never be sent twice.
+      sms-enabled: ${PASSWORD_RESET_SMS_ENABLED:false}
+      sms-provider: ${PASSWORD_RESET_SMS_PROVIDER:}
     # Email verification for new staff accounts (gaps.md item 3): a 6-digit code is emailed at
     # signup, hashed at rest, single use and attempt-capped. A signup gets no session until the
     # address is confirmed; the ICT-admin approval gate still decides whether it gets any power.
@@ -428,6 +437,11 @@ app:
       # (0 disables the cost ceiling).
       max-iterations: ${CONTENT_LOOP_MAX_ITERATIONS:2}
       max-cost-micros: ${CONTENT_LOOP_MAX_COST_MICROS:0}
+    retention:
+      # Observability capture (agent runs/model calls/tool calls) retention.
+      capture-days: ${CONTENT_RETENTION_CAPTURE_DAYS:90}
+      # Rejected review content is hidden immediately and purged after this window.
+      rejected-days: ${CONTENT_RETENTION_REJECTED_DAYS:7}
   payments:
     # M-Pesa subscription payments relayed through IntaSend (doc 14 section 6).
     # Off by default. At deployment, switch sandbox to false and replace the test
@@ -460,6 +474,11 @@ app:
       enabled: true
       capacity: 120
       refill-per-second: 2
+      # Enable only behind a proxy that overwrites X-Forwarded-For.
+      trust-forwarded-for: ${RATE_LIMIT_TRUST_FORWARDED_FOR:false}
+    cors:
+      # Browser origins, comma-separated. Set CORS_ALLOWED_ORIGINS in every environment.
+      allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:8797,http://127.0.0.1:8797}
 
 logging:
   level:

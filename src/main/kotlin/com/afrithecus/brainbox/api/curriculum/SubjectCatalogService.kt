@@ -19,6 +19,7 @@ class SubjectCatalogService(
             id = row.id.toString(),
             code = row.code,
             name = row.name,
+            abbreviation = row.abbreviation,
             gradeBands = codec.parseList(row.gradeBands).orEmpty(),
         )
     }
@@ -27,4 +28,25 @@ class SubjectCatalogService(
     @Transactional(readOnly = true)
     fun canonicalName(raw: String): String? =
         repository.findByNameIgnoreCase(raw.trim())?.takeIf { it.isActive }?.name
+
+    /**
+     * Resolve a stored subject value (code or display name) to the catalogue.
+     * Case-insensitive and whitespace-tolerant so old rows keep resolving.
+     */
+    @Transactional(readOnly = true)
+    fun resolve(raw: String?): SubjectPayload? {
+        val value = raw?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        val row = repository.findByCodeIgnoreCase(value)
+            ?: repository.findByNameIgnoreCase(value)
+            ?: return null
+        if (!row.isActive) return null
+        return SubjectPayload(
+            id = row.id.toString(),
+            code = row.code,
+            name = row.name,
+            abbreviation = row.abbreviation,
+            gradeBands = codec.parseList(row.gradeBands).orEmpty(),
+        )
+    }
 }

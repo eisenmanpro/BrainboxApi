@@ -72,6 +72,8 @@ class CbcAnalyticsService(
                     descriptor = it.descriptor,
                     gradeLevel = it.gradeLevel,
                     subject = it.subject,
+                    subjectCode = it.subjectCode,
+                    isActive = it.isActive,
                     level = it.level,
                     parentCode = it.parentId?.let(codeById::get),
                 )

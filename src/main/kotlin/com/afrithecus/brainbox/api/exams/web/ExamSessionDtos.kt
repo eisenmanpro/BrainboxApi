@@ -90,14 +90,14 @@ data class ExamSubmissionDetailsPayload(
     val markingType: String,
 )
 
-/** Practice-paper attempt recorded from the client's self-graded result (doc 02 §5.3). */
+/**
+ * Practice-paper attempt. The server grades the raw answers against the stored
+ * marking scheme; the learner never receives the keys while working and never
+ * supplies a score.
+ */
 data class PracticePaperAttemptRequest(
-    @field:Min(0)
-    val score: Int,
-    @field:Min(1)
-    val totalPoints: Int,
-    @field:Min(0) @field:Max(100)
-    val percentage: Int,
+    @field:NotNull
+    val answers: JsonNode,
     val submittedAt: Long? = null,
 )
 

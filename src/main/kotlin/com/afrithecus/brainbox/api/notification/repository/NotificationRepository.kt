@@ -20,6 +20,9 @@ interface NotificationRepository : JpaRepository<NotificationEntity, UUID> {
 
     fun findAllByUserIdAndDedupeKeyIsNotNull(userId: UUID): List<NotificationEntity>
 
+    /** A deleted chat message must not remain a notification deep-link. */
+    fun deleteAllByDedupeKey(dedupeKey: String)
+
     fun deleteAllByUserId(userId: UUID)
 
     /**

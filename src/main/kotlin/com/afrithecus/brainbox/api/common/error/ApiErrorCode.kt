@@ -24,6 +24,8 @@ enum class ApiErrorCode(val httpStatus: HttpStatus) {
     ACCOUNT_PENDING(HttpStatus.FORBIDDEN),
     /** The account was deactivated (rejected, frozen or deleted). */
     ACCOUNT_INACTIVE(HttpStatus.FORBIDDEN),
+    /** A school-generated temporary PIN must be changed before the account can use data. */
+    CREDENTIAL_CHANGE_REQUIRED(HttpStatus.FORBIDDEN),
     NOT_FOUND(HttpStatus.NOT_FOUND),
     CONFLICT(HttpStatus.CONFLICT),
     TOO_MANY_REQUESTS(HttpStatus.TOO_MANY_REQUESTS),

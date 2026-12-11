@@ -22,12 +22,23 @@ data class GenerationRequest(
     val standardVersion: String,
     val difficulty: Int? = null,
     val notes: String? = null,
+    /** Optional figure plan. Empty means the default "figure where it helps" policy. */
+    val figureTypes: List<String> = emptyList(),
+    val figureCount: Int? = null,
+    val includeImages: Boolean? = null,
+    val requireFigure: Boolean? = null,
     /**
      * Subject-agent persona appended to the provider system prompt (Phase 7.5
      * subject agents). Provider-neutral: the router resolves it from the subject,
      * so a provider only has to append it.
      */
     val persona: String? = null,
+    /**
+     * Optional bounded snapshot of the version being corrected. Used by reviewer
+     * regeneration so the model sees the current body/steps/questions and can fix
+     * the reported mistakes instead of only replaying the original request.
+     */
+    val revisionContext: String? = null,
     /**
      * Phase 7.5 scope inheritance: GLOBAL (default), SCHOOL or SCHOOL_GRADE_CLASS.
      * The router stamps it on the unit and the projection on the client row.

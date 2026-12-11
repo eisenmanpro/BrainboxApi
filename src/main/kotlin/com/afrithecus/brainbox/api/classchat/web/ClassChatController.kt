@@ -34,6 +34,11 @@ class ClassChatController(private val service: ClassChatService) {
         @RequestParam teacherId: String,
     ): List<ClassGroupPayload> = service.groups(current, teacherId)
 
+    /** One aggregate number for the topbar/dashboard Groups badge. */
+    @GetMapping("/unread-count")
+    fun unreadCount(@AuthenticationPrincipal current: CurrentUser): GroupUnreadSummaryPayload =
+        service.unreadSummary(current)
+
     /** Classes and grades the create dialog may offer (owned classes + coordinator grade). */
     @GetMapping("/create-options")
     fun createOptions(@AuthenticationPrincipal current: CurrentUser): GroupCreateOptionsPayload =
@@ -120,6 +125,15 @@ class ClassChatController(private val service: ClassChatService) {
         clientMessageId,
     )
 
+    /** Edit the author's own message. Only the text is editable; attachments stay intact. */
+    @PutMapping("/{groupId}/messages/{messageId}")
+    fun editMessage(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable groupId: String,
+        @PathVariable messageId: String,
+        @RequestParam text: String,
+    ): ClassGroupMessagePayload = service.editMessage(current, groupId, messageId, text)
+
     @PostMapping("/{groupId}/messages/{messageId}/pin")
     fun pin(
         @AuthenticationPrincipal current: CurrentUser,
@@ -140,13 +154,18 @@ class ClassChatController(private val service: ClassChatService) {
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
     }
 
+    /**
+     * Delete a message. [scope] is `me` (hide this viewer's copy) or `everyone`
+     * (author or group creator removes the shared row).
+     */
     @DeleteMapping("/{groupId}/messages/{messageId}")
     fun deleteMessage(
         @AuthenticationPrincipal current: CurrentUser,
         @PathVariable groupId: String,
         @PathVariable messageId: String,
+        @RequestParam(required = false, defaultValue = "everyone") scope: String,
     ): ResponseEntity<Void> {
-        service.deleteMessage(current, groupId, messageId)
+        service.deleteMessage(current, groupId, messageId, scope)
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
     }
 

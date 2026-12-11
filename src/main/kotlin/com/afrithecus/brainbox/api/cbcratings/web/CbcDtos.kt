@@ -9,6 +9,10 @@ data class CbcStrandInfoPayload(
     val gradeLevel: String,
     /** Subject the strand belongs to (Mathematics, Integrated Science, ...). */
     val subject: String = "",
+    /** Stable subject code (MAT, INT, PHY, ...); null only on pre-V71 rows. */
+    val subjectCode: String? = null,
+    /** False for legacy rows kept for historical analytics. */
+    val isActive: Boolean = true,
     /** STRAND or SUBSTRAND; a picker shows a sub-strand under its parent. */
     val level: String = "STRAND",
     /** Code of the parent strand for a sub-strand; null for a top-level strand. */

@@ -8,5 +8,7 @@ interface MaterialVersionRepository : JpaRepository<MaterialVersionEntity, UUID>
 
     fun findAllByMaterialIdOrderByVersionNoDesc(materialId: UUID): List<MaterialVersionEntity>
 
+    fun findAllByMaterialIdIn(materialIds: Collection<UUID>): List<MaterialVersionEntity>
+
     fun findFirstByMaterialIdOrderByVersionNoDesc(materialId: UUID): MaterialVersionEntity?
 }

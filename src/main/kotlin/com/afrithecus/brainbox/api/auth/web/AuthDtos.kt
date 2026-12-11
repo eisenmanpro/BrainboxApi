@@ -36,6 +36,7 @@ data class SignupRequest(
     val schoolName: String? = null,
     @field:Size(max = 8)
     val teacherCode: String? = null,
+    /** Learner signup only; staff use `/auth/signup/teacher`. */
     @field:NotBlank
     val role: String,
 )
@@ -93,6 +94,8 @@ data class UserPayload(
     val ctcFrozen: Boolean = false,
     /** True once the account's own phone number passed the OTP challenge (docs/phone_verification.md). */
     val phoneVerified: Boolean = false,
+    /** True when a school-generated PIN/password must be replaced before any data access. */
+    val mustChangeCredential: Boolean = false,
 )
 
 data class SubscriptionPayload(

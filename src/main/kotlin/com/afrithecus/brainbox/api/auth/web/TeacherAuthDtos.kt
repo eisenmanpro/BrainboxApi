@@ -36,8 +36,9 @@ data class TeacherSignupResponse(
     /** Null until the emailed code is confirmed: an unverified account gets no session. */
     val sessionToken: String? = null,
     val user: UserPayload,
-    val ctc: String,
-    val ctcShareText: String,
+    /** Null for a normal teacher/ICT admin: a Class Teacher Code is issued when a class is assigned. */
+    val ctc: String? = null,
+    val ctcShareText: String? = null,
     val isNewUser: Boolean = false,
     /** True when the client must show the code screen before the account can sign in. */
     val emailVerificationRequired: Boolean = false,
@@ -51,7 +52,7 @@ data class ValidateCtcRequest(
     val forStudent: Boolean = false,
 )
 
-enum class CtcType { TEACHER, ADMIN }
+enum class CtcType { TEACHER, ADMIN, STUDENT }
 
 data class CtcValidationPayload(
     val isValid: Boolean,

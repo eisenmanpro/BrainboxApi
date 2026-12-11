@@ -74,7 +74,7 @@ class HomeworkEntity {
     var isPracticePaperUnlocked: Boolean = false
 
     /** Practice-paper link required for PRACTICE_PAPER_REVIEW homework. */
-    @Column(name = "related_paper_code", length = 64)
+    @Column(name = "related_paper_code", length = 80)
     var relatedPaperCode: String? = null
 
     @Column(name = "related_document_id", length = 64)

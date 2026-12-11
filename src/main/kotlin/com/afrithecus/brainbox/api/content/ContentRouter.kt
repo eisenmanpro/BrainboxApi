@@ -104,12 +104,12 @@ class ContentRouter(
      * runs and the job is completed on success. Exceptions propagate so the worker
      * can route them to [GenerationJobService.fail].
      */
-    fun runQueued(jobId: UUID): ContentUnitEntity? {
+    fun runQueued(jobId: UUID, completeJob: Boolean = true): ContentUnitEntity? {
         val job = generationJobs.findById(jobId).orElse(null) ?: return null
 
         contentUnits.findByGenerationKey(job.generationKey)?.let { existing ->
             metrics.recordCacheHit()
-            jobService.complete(job.id, job.runId)
+            if (completeJob) jobService.complete(job.id, job.runId)
             return existing
         }
         metrics.recordCacheMiss()
@@ -123,7 +123,14 @@ class ContentRouter(
         }
 
         val outcome = runCore(job, request)
-        jobService.complete(job.id, outcome.runId)
+        if (completeJob) {
+            jobService.complete(job.id, outcome.runId)
+        } else {
+            // The worker owns the terminal transition: it still has to verify and
+            // project the unit before the poll surface may report SUCCEEDED.
+            job.runId = outcome.runId
+            generationJobs.save(job)
+        }
         return outcome.unit
     }
 
@@ -586,12 +593,16 @@ class ContentRouter(
         // Provenance: which content JSON contract this unit was generated under.
         unit.contentSchemaVersion = ContentSchemaV1.VERSION
         unit.taskType = request.taskType
-        // The provider returns teaching content, not a display title; derive the
-        // title from the request so the structure validator can pass and the
-        // projected post has a human-readable heading.
-        unit.title = request.conceptName?.takeIf { it.isNotBlank() }
-            ?: request.taskTypeLabel?.takeIf { it.isNotBlank() }
-            ?: derivedTitle(request)
+        // The provider returns teaching content, not a display title. A teacher's
+        // interactive generation gets the readable subject/task/grade name plus a
+        // stable material code; batch/admin work keeps its concept-led title.
+        unit.title = if (job.requestedBy != null) {
+            GeneratedMaterialNaming.title(request)
+        } else {
+            request.conceptName?.takeIf { it.isNotBlank() }
+                ?: request.taskTypeLabel?.takeIf { it.isNotBlank() }
+                ?: derivedTitle(request)
+        }
         unit.conceptId = job.conceptId
         unit.cbcStrand = request.cbcStrand
         unit.cbcSubStrand = request.cbcSubStrand

@@ -1,13 +1,18 @@
 package com.afrithecus.brainbox.api.doubt
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
+import com.afrithecus.brainbox.api.doubt.repository.DoubtModerationEventRepository
+import com.afrithecus.brainbox.api.doubt.repository.DoubtQuestionRepository
 import com.afrithecus.brainbox.api.doubt.web.AnswerRequest
 import com.afrithecus.brainbox.api.doubt.web.AskQuestionRequest
 import com.afrithecus.brainbox.api.doubt.web.DoubtAnswerPayload
+import com.afrithecus.brainbox.api.doubt.web.DoubtFreezeRequest
 import com.afrithecus.brainbox.api.doubt.web.DoubtQuestionPayload
 import com.afrithecus.brainbox.api.doubt.web.VoteResultPayload
+import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
@@ -22,6 +27,8 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 
 /**
@@ -37,6 +44,10 @@ class DoubtWebTests(
     @Autowired private val objectMapper: ObjectMapper,
     @Autowired private val userRepository: UserRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
+    @Autowired private val schoolRepository: SchoolRepository,
+    @Autowired private val questionRepository: DoubtQuestionRepository,
+    @Autowired private val moderationRepository: DoubtModerationEventRepository,
+    @Autowired private val doubtService: DoubtService,
 ) {
 
     private fun signupStudent(phone: String): AuthResponse {
@@ -128,6 +139,32 @@ class DoubtWebTests(
             get("/doubt/questions/$questionId/answers").header("Authorization", auth(token))
         ).andExpect(status().isOk).andReturn().response.contentAsString
         return objectMapper.readValue(response, Array<DoubtAnswerPayload>::class.java).toList()
+    }
+
+    private fun newSchool(name: String): SchoolEntity =
+        schoolRepository.save(SchoolEntity().apply { this.name = name; isActive = true })
+
+    private fun setScope(phone: String, school: SchoolEntity, grade: String) {
+        val user = userRepository.findByPhoneNumber(phone) ?: error("user $phone not found")
+        user.schoolId = school.id
+        user.gradeLevel = grade
+        userRepository.save(user)
+    }
+
+    private fun freeze(token: String, questionId: String, frozen: Boolean, reason: String?): DoubtQuestionPayload {
+        val payload = objectMapper.writeValueAsString(DoubtFreezeRequest(frozen = frozen, reason = reason))
+        val response = mockMvc.perform(
+            post("/doubt/questions/$questionId/freeze").header("Authorization", auth(token))
+                .contentType(MediaType.APPLICATION_JSON).content(payload)
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        return objectMapper.readValue(response, DoubtQuestionPayload::class.java)
+    }
+
+    private fun list(token: String, query: String = ""): List<DoubtQuestionPayload> {
+        val response = mockMvc.perform(
+            get("/doubt/questions$query").header("Authorization", auth(token))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        return objectMapper.readValue(response, Array<DoubtQuestionPayload>::class.java).toList()
     }
 
     @Test
@@ -293,5 +330,127 @@ class DoubtWebTests(
         val list = objectMapper.readValue(found, Array<DoubtQuestionPayload>::class.java)
         check(list.size == 1)
         check(list.single().subject == "BIOLOGY")
+    }
+
+    @Test
+    fun `teachers cannot ask but can answer and moderate`() {
+        val teacher = newTeacher("0778999002")
+        val body = objectMapper.writeValueAsString(
+            AskQuestionRequest(title = "Can a teacher ask?", body = "No.", subject = "MATHEMATICS")
+        )
+        mockMvc.perform(
+            post("/doubt/questions").header("Authorization", auth(teacher.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON).content(body)
+        ).andExpect(status().isForbidden)
+    }
+
+    @Test
+    fun `freeze requires a reason, hides the question and blocks writes until unfrozen`() {
+        val author = signupStudent("0778000010")
+        val other = signupStudent("0778000011")
+        val teacher = newTeacher("0778999003")
+        val q = ask(author, "Why does ice float?", subject = "SCIENCE")
+
+        // Freezing without a reason is refused.
+        mockMvc.perform(
+            post("/doubt/questions/${q.id}/freeze").header("Authorization", auth(teacher.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(DoubtFreezeRequest(frozen = true, reason = null)))
+        ).andExpect(status().isBadRequest)
+
+        val frozen = freeze(teacher.sessionToken!!, q.id, frozen = true, reason = "Off-topic language")
+        check(frozen.isFrozen)
+        check(frozen.frozenReason == "Off-topic language")
+        check(frozen.frozenAt != null)
+        check(moderationRepository.findAllByQuestionIdOrderByCreatedAtDesc(UUID.fromString(q.id)).any { it.action == "FREEZE" })
+
+        // Other learners no longer see it; the author and teachers still do.
+        check(list(other.sessionToken!!).none { it.id == q.id })
+        check(list(author.sessionToken!!).any { it.id == q.id })
+        check(list(teacher.sessionToken!!).none { it.id == q.id })
+        check(list(teacher.sessionToken!!, "?filter=frozen").any { it.id == q.id })
+        mockMvc.perform(
+            get("/doubt/questions/${q.id}").header("Authorization", auth(other.sessionToken!!))
+        ).andExpect(status().isNotFound)
+        mockMvc.perform(
+            get("/doubt/questions/${q.id}").header("Authorization", auth(author.sessionToken!!))
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            get("/doubt/questions/${q.id}").header("Authorization", auth(teacher.sessionToken!!))
+        ).andExpect(status().isOk)
+
+        // Another learner cannot even see the frozen question, so their writes 404.
+        mockMvc.perform(
+            post("/doubt/questions/${q.id}/answers").header("Authorization", auth(other.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(AnswerRequest(body = "It is less dense.")))
+        ).andExpect(status().isNotFound)
+        mockMvc.perform(
+            post("/doubt/questions/${q.id}/vote?voteType=up").header("Authorization", auth(other.sessionToken!!))
+        ).andExpect(status().isNotFound)
+        mockMvc.perform(
+            post("/doubt/questions/${q.id}/bookmark").header("Authorization", auth(other.sessionToken!!))
+        ).andExpect(status().isNotFound)
+
+        // The author sees it but every write is refused while frozen.
+        mockMvc.perform(
+            post("/doubt/questions/${q.id}/answers").header("Authorization", auth(author.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(AnswerRequest(body = "It is less dense.")))
+        ).andExpect(status().isConflict)
+        mockMvc.perform(
+            post("/doubt/questions/${q.id}/vote?voteType=up").header("Authorization", auth(author.sessionToken!!))
+        ).andExpect(status().isConflict)
+        mockMvc.perform(
+            post("/doubt/questions/${q.id}/bookmark").header("Authorization", auth(author.sessionToken!!))
+        ).andExpect(status().isConflict)
+
+        val unfrozen = freeze(teacher.sessionToken!!, q.id, frozen = false, reason = "Appeal accepted")
+        check(!unfrozen.isFrozen)
+        check(list(other.sessionToken!!).any { it.id == q.id })
+        answer(other.sessionToken!!, q.id, "It is less dense than water.")
+    }
+
+    @Test
+    fun `school and grade are parsed at ask time and filter the cross-school list`() {
+        val schoolA = newSchool("Mwangaza Secondary")
+        val schoolB = newSchool("Baraka Academy")
+        val studentA = signupStudent("0778000012")
+        val studentB = signupStudent("0778000013")
+        setScope("0778000012", schoolA, "Grade 7")
+        setScope("0778000013", schoolB, "Grade 8")
+
+        val qa = ask(studentA, "Grade seven algebra", subject = "MATHEMATICS")
+        val qb = ask(studentB, "Grade eight geometry", subject = "MATHEMATICS")
+        check(qa.schoolId == schoolA.id.toString())
+        check(qa.schoolName == "Mwangaza Secondary")
+        check(qa.gradeLevel == "Grade 7")
+        check(qb.schoolId == schoolB.id.toString())
+        check(qb.gradeLevel == "Grade 8")
+
+        // Cross-school read: both learners and a teacher see both questions.
+        check(list(studentA.sessionToken!!).map { it.id }.containsAll(listOf(qa.id, qb.id)))
+        val teacher = newTeacher("0778999005")
+        check(list(teacher.sessionToken!!).map { it.id }.containsAll(listOf(qa.id, qb.id)))
+
+        check(list(studentA.sessionToken!!, "?schoolId=${schoolA.id}").map { it.id } == listOf(qa.id))
+        check(list(studentA.sessionToken!!, "?gradeLevel=Grade%208").map { it.id } == listOf(qb.id))
+        check(list(studentA.sessionToken!!, "?gradeLevel=8").map { it.id } == listOf(qb.id))
+    }
+
+    @Test
+    fun `frozen questions are hard-deleted after the retention window`() {
+        val author = signupStudent("0778000014")
+        val teacher = newTeacher("0778999004")
+        val q = ask(author, "Old question", subject = "SCIENCE")
+        freeze(teacher.sessionToken!!, q.id, frozen = true, reason = "Retention test")
+
+        val entity = questionRepository.findById(UUID.fromString(q.id)).orElseThrow()
+        entity.frozenAt = Instant.now().minus(4, ChronoUnit.DAYS)
+        questionRepository.save(entity)
+
+        check(doubtService.purgeExpiredFrozen() >= 1)
+        check(questionRepository.findById(UUID.fromString(q.id)).isEmpty)
+        check(moderationRepository.findAllByQuestionIdOrderByCreatedAtDesc(UUID.fromString(q.id)).any { it.action == "DELETE_FROZEN" })
     }
 }

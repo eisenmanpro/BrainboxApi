@@ -3,10 +3,12 @@ package com.afrithecus.brainbox.api.classchat
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupEntity
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupMemberEntity
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupMessageEntity
+import com.afrithecus.brainbox.api.classchat.entity.ClassGroupMessageHideEntity
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupPollEntity
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupPollVoteEntity
 import com.afrithecus.brainbox.api.classchat.entity.ClassGroupReadEntity
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMemberRepository
+import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMessageHideRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMessageRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupPollRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupPollVoteRepository
@@ -19,6 +21,7 @@ import com.afrithecus.brainbox.api.classchat.web.GradebookContributionPayload
 import com.afrithecus.brainbox.api.classchat.web.GroupClassOptionPayload
 import com.afrithecus.brainbox.api.classchat.web.GroupCreateOptionsPayload
 import com.afrithecus.brainbox.api.classchat.web.GroupTeacherPayload
+import com.afrithecus.brainbox.api.classchat.web.GroupUnreadSummaryPayload
 import com.afrithecus.brainbox.api.classchat.web.MessageAttachmentPayload
 import com.afrithecus.brainbox.api.classchat.web.PollOptionPayload
 import com.afrithecus.brainbox.api.classchat.web.SendMessageRequest
@@ -76,6 +79,7 @@ class ClassChatService(
     private val groupRepository: ClassGroupRepository,
     private val memberRepository: ClassGroupMemberRepository,
     private val messageRepository: ClassGroupMessageRepository,
+    private val messageHideRepository: ClassGroupMessageHideRepository,
     private val pollRepository: ClassGroupPollRepository,
     private val pollVoteRepository: ClassGroupPollVoteRepository,
     private val readRepository: ClassGroupReadRepository,
@@ -120,6 +124,21 @@ class ClassChatService(
         return (listOfNotNull(brainbox) + schoolGroups)
             .filter { teacherCanSee(viewer, it) }
             .map { groupPayload(it, viewer) }
+    }
+
+    /**
+     * Aggregate unread counts for every group the caller can see. Cheap enough for
+     * the topbar to refresh on navigation and after a read; the group list still
+     * receives the same numbers on its own payload.
+     */
+    @Transactional
+    fun unreadSummary(current: CurrentUser): GroupUnreadSummaryPayload {
+        val rows = groups(current, current.userId.toString())
+        val byGroup = rows.mapNotNull { row ->
+            val count = row.unreadCount
+            if (count > 0) row.id to count else null
+        }.toMap()
+        return GroupUnreadSummaryPayload(total = byGroup.values.sum(), byGroup = byGroup)
     }
 
     /** Classes and grades the create-group dialog may offer this teacher. */
@@ -323,14 +342,62 @@ class ClassChatService(
         messageRepository.save(message)
     }
 
+    /**
+     * Edit the author's own message. The group creator cannot rewrite someone else's
+     * words; moderation removes the message instead. An offline replay of the same
+     * edit is harmless because the text is set to the same value.
+     */
     @Transactional
-    fun deleteMessage(current: CurrentUser, groupIdRaw: String, messageIdRaw: String) {
-        val group = creatorGroup(user(current.userId), groupIdRaw)
+    fun editMessage(current: CurrentUser, groupIdRaw: String, messageIdRaw: String, textRaw: String): ClassGroupMessagePayload {
+        val group = readableGroup(current, groupIdRaw)
         requireWritable(group)
+        val message = ownedMessage(group, messageIdRaw)
+        if (message.senderId != current.userId) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "You can only edit your own message")
+        }
+        val text = textRaw.trim()
+        if (text.isEmpty() && message.attachments.isNullOrBlank() && message.relatedMaterialId.isNullOrBlank()) {
+            throw invalidArgument("A message needs text, an attachment or a shared material")
+        }
+        message.text = text
+        message.editedAt = clock.instant()
+        messageRepository.save(message)
+        group.updatedAt = clock.instant()
+        groupRepository.save(group)
+        return messagePayload(message)
+    }
+
+    /**
+     * [scope] = `me` hides the message for this viewer only; `everyone` removes the
+     * shared row. An author may delete their own message and the group creator may
+     * remove any message; an ordinary member can only hide it for themselves.
+     */
+    @Transactional
+    fun deleteMessage(current: CurrentUser, groupIdRaw: String, messageIdRaw: String, scopeRaw: String = "everyone") {
+        val group = readableGroup(current, groupIdRaw)
+        requireWritable(group)
+        val message = ownedMessage(group, messageIdRaw)
+        val scope = scopeRaw.trim().lowercase()
+        if (scope == "me") {
+            if (messageHideRepository.findByMessageIdAndUserId(message.id, current.userId) == null) {
+                messageHideRepository.save(ClassGroupMessageHideEntity().apply {
+                    messageId = message.id
+                    userId = current.userId
+                })
+            }
+            return
+        }
+        if (scope != "everyone") throw invalidArgument("scope must be me or everyone")
+        val isAuthor = message.senderId == current.userId
+        val isCreator = group.teacherId == current.userId
+        if (!isAuthor && !isCreator) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "Only the author or group creator can delete this message")
+        }
         // Repeat-safe: an offline delete replay of an already-deleted message is a no-op.
-        val message = runCatching { ownedMessage(group, messageIdRaw) }.getOrNull() ?: return
+        messageHideRepository.deleteAllByMessageId(message.id)
         messageRepository.delete(message)
         materialShareGrants.revokeSource(message.id.toString())
+        notificationRepository.deleteAllByDedupeKey("chat:" + message.id)
         socketHandler.broadcastDeleted(group.id, messageIdRaw)
     }
 
@@ -638,7 +705,9 @@ class ClassChatService(
 
     private fun messagesFor(current: CurrentUser, group: ClassGroupEntity, limitRaw: Int, before: Long?): List<ClassGroupMessagePayload> {
         val limit = limitRaw.coerceIn(1, 100)
+        val hidden = messageHideRepository.findAllByUserId(current.userId).map { it.messageId }.toSet()
         val rows = messageRepository.findAllByGroupIdOrderByCreatedAtDesc(group.id)
+            .filter { it.id !in hidden }
             .filter { before == null || it.createdAt.toEpochMilli() < before }
             .take(limit)
         markReadFor(group, current.userId)
@@ -691,6 +760,15 @@ class ClassChatService(
         })
         if (relatedMaterialId != null) {
             materialShareGrants.grantToGroup(relatedMaterialId, group.id, saved.id.toString(), "CLASS_MESSAGE")
+            // Also grant to the current audience. The group grant covers future readers
+            // whose membership is explicit; this user grant covers implicit class/grade
+            // members and parents that MaterialAccessService cannot derive by itself.
+            materialShareGrants.grantToUsers(
+                relatedMaterialId,
+                recipientsFor(group, sender),
+                saved.id.toString(),
+                "CLASS_MESSAGE",
+            )
         }
         group.updatedAt = clock.instant()
         groupRepository.save(group)
@@ -700,6 +778,28 @@ class ClassChatService(
     }
 
     private fun fanOut(group: ClassGroupEntity, message: ClassGroupMessageEntity, sender: UserEntity) {
+        val recipients = recipientsFor(group, sender)
+        if (recipients.isEmpty()) return
+        val route = "class_group_chat/" + group.id + "/" + URLEncoder.encode(group.name, StandardCharsets.UTF_8)
+        val body = sender.name + ": " + (message.text.takeIf { it.isNotBlank() } ?: "Attachment")
+        recipients.forEach { recipientId ->
+            notificationRepository.save(NotificationEntity().apply {
+                userId = recipientId
+                title = group.name
+                this.message = body
+                type = NotificationType.MESSAGE
+                urgency = NotificationUrgency.NORMAL
+                priority = NotificationPriority.NORMAL
+                actionRoute = route
+                actionLabel = "Open chat"
+                metadata = mapper.writeValueAsString(mapOf("groupId" to group.id.toString(), "messageId" to message.id.toString()))
+                dedupeKey = "chat:" + message.id
+            })
+        }
+    }
+
+    /** Everyone who should receive a message in [group], excluding its sender. */
+    private fun recipientsFor(group: ClassGroupEntity, sender: UserEntity): MutableSet<UUID> {
         val recipients = linkedSetOf<UUID>()
         recipients += group.teacherId
         memberRepository.findAllByGroupIdOrderByMemberNameAsc(group.id).forEach { recipients += it.memberId }
@@ -750,23 +850,7 @@ class ClassChatService(
             userRepository.findByParentUserId(studentId).forEach { recipients += it.id }
         }
         recipients.remove(sender.id)
-        if (recipients.isEmpty()) return
-        val route = "class_group_chat/" + group.id + "/" + URLEncoder.encode(group.name, StandardCharsets.UTF_8)
-        val body = sender.name + ": " + (message.text.takeIf { it.isNotBlank() } ?: "Attachment")
-        recipients.forEach { recipientId ->
-            notificationRepository.save(NotificationEntity().apply {
-                userId = recipientId
-                title = group.name
-                this.message = body
-                type = NotificationType.MESSAGE
-                urgency = NotificationUrgency.NORMAL
-                priority = NotificationPriority.NORMAL
-                actionRoute = route
-                actionLabel = "Open chat"
-                metadata = mapper.writeValueAsString(mapOf("groupId" to group.id.toString(), "messageId" to message.id.toString()))
-                dedupeKey = "chat:" + message.id
-            })
-        }
+        return recipients
     }
 
     private fun markReadFor(group: ClassGroupEntity, userId: UUID) {
@@ -864,6 +948,7 @@ class ClassChatService(
             replyToId = message.replyToId?.toString(),
             isAnnouncement = message.isAnnouncement,
             relatedMaterialId = message.relatedMaterialId,
+            editedAt = message.editedAt?.toEpochMilli(),
         )
 
     private fun pollPayload(poll: ClassGroupPollEntity, viewerId: UUID): LivePollPayload {

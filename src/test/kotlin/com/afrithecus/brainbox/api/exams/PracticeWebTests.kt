@@ -6,6 +6,7 @@ import com.afrithecus.brainbox.api.exams.repository.ExamRepository
 import com.afrithecus.brainbox.api.exams.web.CreateExamQuestionRequest
 import com.afrithecus.brainbox.api.exams.web.CreateExamRequest
 import com.afrithecus.brainbox.api.exams.web.ExamCard
+import com.afrithecus.brainbox.api.exams.web.ExamContentPayload
 import com.afrithecus.brainbox.api.exams.web.ExamDetail
 import com.afrithecus.brainbox.api.exams.web.PracticePaperPayload
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
@@ -131,12 +132,22 @@ class PracticeWebTests(
         return objectMapper.readValue(response.contentAsString, PracticePaperPayload::class.java)
     }
 
-    private fun recordAttempt(token: String, examId: String, score: Int, totalPoints: Int, percentage: Int) {
+    private fun recordAttempt(token: String, examId: String, answers: Map<String, String>) {
         mockMvc.perform(
             post("/practice-papers/$examId/attempts").header("Authorization", auth(token))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("""{"score":$score,"totalPoints":$totalPoints,"percentage":$percentage}""")
-        ).andExpect(status().isNoContent)
+                .content(objectMapper.writeValueAsString(mapOf("answers" to answers)))
+        ).andExpect(status().isOk)
+    }
+
+    private fun questionIds(token: String, examId: String): List<String> {
+        val content = objectMapper.readValue(
+            mockMvc.perform(
+                get("/practice-papers/$examId/content").header("Authorization", auth(token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ExamContentPayload::class.java,
+        )
+        return content.sections.flatMap { it.questions }.map { it.id }
     }
 
     private fun history(token: String): List<PracticePaperPayload> {
@@ -203,18 +214,16 @@ class PracticeWebTests(
         // the shared catalog does not list it
         check(cards(learnerToken).none { it.id == paper.examId })
 
-        // the paper is playable: keys come through the practice-paper content route and a
-        // self-graded attempt is recorded against it
+        // the paper is playable: learner content is key-free and the server grades
+        // the raw answers against the stored marking scheme
         val content = mockMvc.perform(
             get("/practice-papers/${paper.examId}/content").header("Authorization", auth(learnerToken))
         ).andExpect(status().isOk).andReturn().response.contentAsString
         check(content.contains(paper.examId))
         check(content.contains("markingScheme"))
-        mockMvc.perform(
-            post("/practice-papers/${paper.examId}/attempts").header("Authorization", auth(learnerToken))
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("""{"score":6,"totalPoints":6,"percentage":100}""")
-        ).andExpect(status().isNoContent)
+        check(!content.contains("correctAnswer\":\"A\""))
+        val ids = questionIds(learnerToken, paper.examId)
+        recordAttempt(learnerToken, paper.examId, ids.associateWith { "A" })
         val rescored = history(learnerToken).single()
         check(rescored.attempts == 1)
         check(rescored.bestPercentage == 100)
@@ -248,7 +257,7 @@ class PracticeWebTests(
         mockMvc.perform(
             post("/practice-papers/${paper.examId}/attempts").header("Authorization", auth(secondToken))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("""{"score":1,"totalPoints":6,"percentage":17}""")
+                .content("""{"answers":{}}""")
         ).andExpect(status().isNotFound)
     }
 
@@ -260,14 +269,16 @@ class PracticeWebTests(
         val learnerToken = token(learner)
         val paper = generate(learnerToken, """{"subject":"Mathematics","questionCount":2}""")
 
-        // the public self-graded attempt route is what the history counts
-        recordAttempt(learnerToken, paper.examId, score = 2, totalPoints = 4, percentage = 50)
+        // the public server-graded attempt route is what the history counts
+        val ids = questionIds(learnerToken, paper.examId)
+        check(ids.size == 2)
+        recordAttempt(learnerToken, paper.examId, mapOf(ids[0] to "A", ids[1] to "wrong"))
         val first = history(learnerToken).single()
         check(first.attempts == 1)
         check(first.bestPercentage == 50)
 
         // a replayed attempt updates the same row rather than adding one
-        recordAttempt(learnerToken, paper.examId, score = 4, totalPoints = 4, percentage = 100)
+        recordAttempt(learnerToken, paper.examId, ids.associateWith { "A" })
         val refreshed = history(learnerToken).single()
         check(refreshed.attempts == 1)
         check(refreshed.bestPercentage == 100)

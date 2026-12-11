@@ -1,6 +1,8 @@
 package com.afrithecus.brainbox.api.identity.web
 
+import com.afrithecus.brainbox.api.classes.web.LearnerPinResetPayload
 import com.afrithecus.brainbox.api.identity.AdminLearnerService
+import com.afrithecus.brainbox.api.identity.LearnerCredentialResetService
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
@@ -24,7 +26,10 @@ import org.springframework.web.bind.annotation.RestController
 @RestController
 @RequestMapping("/admin/schools/{schoolId}/learners")
 @PreAuthorize("hasAnyRole('ADMIN','ICT_ADMIN')")
-class AdminLearnerController(private val service: AdminLearnerService) {
+class AdminLearnerController(
+    private val service: AdminLearnerService,
+    private val credentialReset: LearnerCredentialResetService,
+) {
 
     @GetMapping
     fun list(
@@ -74,4 +79,12 @@ class AdminLearnerController(private val service: AdminLearnerService) {
         @PathVariable studentId: String,
         @RequestBody request: LearnerTransferRequest,
     ): LearnerTransferResultPayload = service.transfer(current, schoolId, studentId, request)
+
+    /** Issues a one-time temporary PIN; the learner must replace it at the next sign-in. */
+    @PostMapping("/{studentId}/reset-pin")
+    fun resetPin(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable schoolId: String,
+        @PathVariable studentId: String,
+    ): LearnerPinResetPayload = credentialReset.resetForSchool(current, schoolId, studentId)
 }

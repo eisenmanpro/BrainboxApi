@@ -46,4 +46,8 @@ class ClassGroupMessageEntity : BaseEntity() {
     /** Optional learning material shared with this group message. */
     @Column(name = "related_material_id", length = 36)
     var relatedMaterialId: String? = null
+
+    /** Set when the author edits the message; the client shows an "edited" marker. */
+    @Column(name = "edited_at")
+    var editedAt: java.time.Instant? = null
 }

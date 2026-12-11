@@ -7,4 +7,6 @@ import java.util.UUID
 interface ReadingProgressRepository : JpaRepository<ReadingProgressEntity, UUID> {
 
     fun findByUserIdAndFileId(userId: UUID, fileId: UUID): ReadingProgressEntity?
+
+    fun findAllByFileId(fileId: UUID): List<ReadingProgressEntity>
 }

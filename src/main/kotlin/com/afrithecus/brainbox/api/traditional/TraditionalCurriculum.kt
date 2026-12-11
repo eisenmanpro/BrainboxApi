@@ -56,6 +56,29 @@ object TraditionalCurriculum {
     )
 
     /**
+     * Senior school uses separate science and humanities learning areas, not the
+     * junior-secondary Integrated Science / Social Studies pair. These are the
+     * subject names the canonical catalogue (V71) exposes for Grades 10-12.
+     */
+    private val seniorSecondary = listOf(
+        Seed("eng", "English"),
+        Seed("kis", "Kiswahili"),
+        Seed("mat", "Mathematics"),
+        Seed("phy", "Physics"),
+        Seed("che", "Chemistry"),
+        Seed("bio", "Biology"),
+        Seed("his", "History"),
+        Seed("geo", "Geography"),
+        Seed("csc", "Computer Science"),
+        Seed("bus", "Business Studies"),
+        Seed("agr", "Agriculture"),
+        Seed("cas", "Creative Arts and Sports"),
+        Seed("hed", "Health Education"),
+        Seed("pretech", "Pre-Technical Studies"),
+        Seed("re", "Religious Education"),
+    )
+
+    /**
      * Default subjects for [gradeLevel] (accepts "4", "Grade 4", "grade 4A").
      * Unknown grades fall back to upper-primary because a paper session still
      * needs a usable paper rather than an empty editor.
@@ -65,6 +88,7 @@ object TraditionalCurriculum {
         val seeds = when {
             grade != null && grade in 1..3 -> lowerPrimary
             grade != null && grade in 7..9 -> juniorSecondary
+            grade != null && grade in 10..12 -> seniorSecondary
             else -> upperPrimary
         }
         return seeds.map {

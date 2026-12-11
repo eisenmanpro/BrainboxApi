@@ -93,8 +93,10 @@ class PasswordResetService(
         authThrottle.clear(THROTTLE_PREFIX + identifier)
         // The caller has just proved control of the account's contact, so the masked address is
         // returned to support "I forgot my sign-in email" (gaps.md item 4).
-        val maskedEmail = userRepository.findById(challenge.userId).orElse(null)?.email?.let { Emails.mask(it) }
-        return VerifyOtpPayload(true, "Code verified.", resetToken, maskedEmail)
+        val user = userRepository.findById(challenge.userId).orElse(null)
+        val maskedEmail = user?.email?.let { Emails.mask(it) }
+        val maskedPhone = PhoneNumbers.mask(user?.phoneNumber)
+        return VerifyOtpPayload(true, "Code verified.", resetToken, maskedEmail, maskedPhone)
     }
 
     @Transactional
@@ -109,6 +111,8 @@ class PasswordResetService(
             ?.let { return AuthMessagePayload(false, it) }
         user.passwordHash = passwordEncoder.encode(newPassword)
             ?: throw IllegalStateException("Password encoding failed")
+        // The user chose this credential, so it is not a school-issued temporary PIN.
+        user.mustChangeCredential = false
         userRepository.save(user)
         revokeAllSessions(user.id)
         challenge.consumed = true

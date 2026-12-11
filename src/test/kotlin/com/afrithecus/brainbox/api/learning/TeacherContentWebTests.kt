@@ -5,6 +5,7 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.web.ContentAnalyticsPayload
+import com.afrithecus.brainbox.api.learning.web.LearningPostPayload
 import com.afrithecus.brainbox.api.learning.web.MaterialInsightPayload
 import com.afrithecus.brainbox.api.learning.web.MaterialUpdateRequest
 import com.afrithecus.brainbox.api.learning.web.MaterialVersionPayload
@@ -631,5 +632,58 @@ class TeacherContentWebTests(
         check(insight.homeworkAverage == 80.0)
         check(insight.sources.any { it.key == "HOMEWORK" && it.count == 1 })
         check(insight.cbcStrands.any { it.code == "MAT-NUM" && it.sampleSize == 1 && it.score == 80.0 })
+    }
+
+    @Test
+    fun `learner material read strips nested checkpoint answer keys`() {
+        val teacher = teacher("0744000199")
+        val learner = learner("0744000198")
+        val teacherToken = token(teacher)
+        val learnerToken = token(learner)
+        val postId = UUID.randomUUID().toString()
+        val materialId = UUID.randomUUID().toString()
+        val post = TeacherPostPayload(
+            id = postId,
+            title = "Checkpoint material",
+            subject = "MATHEMATICS",
+            gradeLevel = "Form 2",
+            scope = "GLOBAL",
+            visibility = "GLOBAL",
+            isPublished = true,
+            status = "PUBLISHED",
+        )
+        mockMvc.perform(
+            post("/teacher/content/post").header("Authorization", auth(teacherToken))
+                .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(post))
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            put("/teacher/content/material/${materialId}").header("Authorization", auth(teacherToken))
+                .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(
+                    MaterialUpdateRequest(
+                        post = post,
+                        content = TeacherContentPayload(
+                            id = materialId,
+                            postId = postId,
+                            type = "QUIZ",
+                            title = "Check",
+                            content = "Answer the checkpoint.",
+                            metadata = """{"preset":"CHECKPOINT","checkpoint":{"question":"2+2?","answer":"4","explanation":"sum"},"questions":[{"text":"2+2?","correctAnswer":"4","answer":"4","correct":0,"explanation":"sum"}]}""",
+                        ),
+                    ),
+                ))
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            post("/teacher/content/material/${materialId}/publish").header("Authorization", auth(teacherToken))
+        ).andExpect(status().isOk)
+
+        val body = mockMvc.perform(
+            get("/learning/material/${materialId}").header("Authorization", auth(learnerToken))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val payload = read(body, LearningPostPayload::class.java)
+        val metadata = payload.content!!.single().metadata.orEmpty()
+        check(metadata.contains("2+2?"))
+        check(!metadata.contains("\"answer\""))
+        check(!metadata.contains("\"correctAnswer\""))
+        check(!metadata.contains("\"explanation\""))
     }
 }

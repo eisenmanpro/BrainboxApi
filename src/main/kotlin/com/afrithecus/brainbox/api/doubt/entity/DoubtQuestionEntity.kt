@@ -7,6 +7,7 @@ import jakarta.persistence.Entity
 import jakarta.persistence.EnumType
 import jakarta.persistence.Enumerated
 import jakarta.persistence.Table
+import java.time.Instant
 import java.util.UUID
 
 /** A forum doubt question (doc 05 §3.1). */
@@ -29,6 +30,31 @@ class DoubtQuestionEntity : BaseEntity() {
 
     @Column(name = "author_id", nullable = false)
     var authorId: UUID = UUID.randomUUID()
+
+    /** Snapshot of the author's school at ask time (filter dimension, not a read restriction). */
+    @Column(name = "school_id")
+    var schoolId: UUID? = null
+
+    /** Snapshot of the author's grade at ask time, normalised to "Grade N" where possible. */
+    @Column(name = "grade_level", length = 32)
+    var gradeLevel: String? = null
+
+    /** Idempotency key supplied by the client for one ask attempt. */
+    @Column(name = "client_question_id", length = 64)
+    var clientQuestionId: String? = null
+
+    /** Teacher moderation beside lifecycle status. Frozen questions are read-only. */
+    @Column(nullable = false)
+    var frozen: Boolean = false
+
+    @Column(name = "frozen_reason", columnDefinition = "text")
+    var frozenReason: String? = null
+
+    @Column(name = "frozen_at")
+    var frozenAt: Instant? = null
+
+    @Column(name = "frozen_by")
+    var frozenBy: UUID? = null
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 16)

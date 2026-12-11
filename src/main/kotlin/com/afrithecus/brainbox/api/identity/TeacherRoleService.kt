@@ -1,5 +1,6 @@
 package com.afrithecus.brainbox.api.identity
 
+import com.afrithecus.brainbox.api.classes.ClassLearnerCountService
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
@@ -62,6 +63,9 @@ class TeacherRoleService(
     private val auditLogService: AuditLogService,
     private val notificationService: NotificationService,
     private val spaceTransfers: RoleChangeTransferService,
+    private val teacherCodes: TeacherCodeService,
+    private val enrollment: LearnerEnrollmentService,
+    private val learnerCounts: ClassLearnerCountService,
     private val clock: Clock,
 ) {
 
@@ -85,6 +89,7 @@ class TeacherRoleService(
         val beforeClass = ownedClasses.firstOrNull()
         val isConfigured = if (target == RoleTarget.NORMAL) beforeClass == null else beforeClass != null
         if (before == target && isConfigured && (request.ownedClassId == null || request.ownedClassId == beforeClass?.id?.toString())) {
+            if (target == RoleTarget.NORMAL) teacherCodes.deactivate(teacher.id) else teacherCodes.ensureActiveCode(teacher.id)
             return payload(teacher)
         }
 
@@ -124,6 +129,11 @@ class TeacherRoleService(
         }
 
         if (target == RoleTarget.NORMAL) {
+            // A class may not be left without its class teacher while learners still sit in it.
+            // The admin must reassign the class first; empty classes may be released.
+            if (beforeClass != null && learnerCounts.count(beforeClass.id) > 0) {
+                throw conflict("This class still has learners. Reassign it to another teacher before removing the class teacher.")
+            }
             releaseAllClasses(teacher.id)
             beforeClass?.let { spaceTransfers.classOwnerChanged(schoolId, it.id, teacher.id, null) }
             teacher.subRole = null
@@ -136,6 +146,14 @@ class TeacherRoleService(
             teacher.gradeLevel = assignedClass?.gradeLevel
         }
         users.saveAndFlush(teacher)
+
+        if (target == RoleTarget.NORMAL) {
+            teacherCodes.deactivate(teacher.id)
+            beforeClass?.let { enrollment.syncClassOwner(it.id, null) }
+        } else {
+            teacherCodes.ensureActiveCode(teacher.id)
+            assignedClass?.let { enrollment.syncClassOwner(it.id, teacher.id) }
+        }
 
         val state = stateFor(teacher.id)
         state.lastRoleChangeAt = clock.instant()
@@ -244,9 +262,13 @@ class TeacherRoleService(
             throw conflict("That class is already led by " + (owner?.name ?: "another teacher") + ". Reassign it first.")
         }
         if (currentOwned != null && currentOwned.id != clazz.id) {
+            if (learnerCounts.count(currentOwned.id) > 0) {
+                throw conflict("The teacher's current class still has learners. Reassign that class before moving them.")
+            }
             currentOwned.teacherUserId = null
             classes.saveAndFlush(currentOwned)
             spaceTransfers.classOwnerChanged(schoolId, currentOwned.id, teacher.id, null)
+            enrollment.syncClassOwner(currentOwned.id, null)
         }
         val previousOwner = clazz.teacherUserId
         clazz.teacherUserId = teacher.id
@@ -282,6 +304,7 @@ class TeacherRoleService(
         holder.subRole = demotedTo
         holder.gradeLevel = heldClass?.gradeLevel
         users.saveAndFlush(holder)
+        if (heldClass == null) teacherCodes.deactivate(holder.id)
         val state = stateFor(holder.id)
         state.lastRoleChangeAt = clock.instant()
         state.lastRoleChangedBy = actor.id

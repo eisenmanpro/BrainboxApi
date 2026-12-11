@@ -120,13 +120,26 @@ class GenerationJobWorker(
             // Projecting is what makes a generated unit real: a clean unit is
             // auto-approved and published here, anything that fails a gate is
             // written hidden (DRAFT/isPublished=false) for the review queue.
-            val unit = taskLoop.run(job.id)
+            //
+            // The worker owns the terminal SUCCEEDED transition. Completion is
+            // deliberately deferred until after verification/projection so the
+            // poll surface can never hand the teacher a "View" link for a row
+            // that does not exist yet.
+            val unit = taskLoop.run(job.id, completeOnSuccess = false)
             if (unit != null) {
                 verifyAnswerKeys(unit.id)
                 projection.project(unit.id)
+                service.complete(job.id, service.find(job.id)?.runId)
             }
         } catch (failure: Exception) {
-            service.fail(job.id, failure.message ?: failure.javaClass.simpleName)
+            val message = failure.message ?: failure.javaClass.simpleName
+            if (message.contains("generation is disabled", ignoreCase = true) ||
+                message.contains("verification is disabled", ignoreCase = true)
+            ) {
+                service.failPermanently(job.id, message)
+            } else {
+                service.fail(job.id, message)
+            }
         }
     }
 

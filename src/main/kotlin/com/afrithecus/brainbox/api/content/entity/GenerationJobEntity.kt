@@ -71,6 +71,25 @@ class GenerationJobEntity : BaseEntity() {
     @Column(name = "batch_id")
     var batchId: UUID? = null
 
+    /**
+     * Per-teacher dismissal. A deleted generation card stays in the durable queue
+     * history for audit but is hidden from the teacher's recent-generation list.
+     */
+    @Column(name = "dismissed_at")
+    var dismissedAt: java.time.Instant? = null
+
+    /**
+     * Set the first time the teacher adopts this generation into a working copy.
+     * Kept after the copy is deleted so recent history can say "Copy deleted"
+     * instead of pretending the teacher never adopted it.
+     */
+    @Column(name = "adopted_at")
+    var adoptedAt: java.time.Instant? = null
+
+    /** MATERIAL, QUIZ, EXAM or FILE; the kind that was adopted. */
+    @Column(name = "adopted_kind", length = 16)
+    var adoptedKind: String? = null
+
     /** Supervisor loop: completed generate/validate/revise iterations. */
     @Column(name = "loop_iterations", nullable = false)
     var loopIterations: Int = 0

@@ -27,4 +27,6 @@ interface MaterialShareGrantRepository : JpaRepository<MaterialShareGrantEntity,
     fun findAllBySourceMessageId(sourceMessageId: String): List<MaterialShareGrantEntity>
 
     fun findAllByMaterialId(materialId: String): List<MaterialShareGrantEntity>
+
+    fun findAllByMaterialIdIn(materialIds: Collection<String>): List<MaterialShareGrantEntity>
 }

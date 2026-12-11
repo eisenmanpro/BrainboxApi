@@ -52,6 +52,7 @@ class ClassTransitionService(
     private val userRepository: UserRepository,
     private val settings: SchoolSystemSettingsRepository,
     private val gradeAuthority: GradeAuthority,
+    private val enrollment: com.afrithecus.brainbox.api.identity.LearnerEnrollmentService,
     private val notifications: NotificationService,
 ) {
 
@@ -191,6 +192,8 @@ class ClassTransitionService(
             student.gradeLevel = target.gradeLevel
             userRepository.save(student)
         }
+        // The learner's CTC follows the class they moved into, not the teacher they left.
+        enrollment.syncMovedLearner(studentId, target)
 
         val mode = request.mode?.trim()?.uppercase()?.takeIf { it in MODES } ?: "PUSH"
         transitionRepository.save(

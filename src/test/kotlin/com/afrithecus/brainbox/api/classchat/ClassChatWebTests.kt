@@ -3,6 +3,7 @@ package com.afrithecus.brainbox.api.classchat
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
 import com.afrithecus.brainbox.api.classchat.web.ClassGroupMessagePayload
 import com.afrithecus.brainbox.api.classchat.web.ClassGroupPayload
+import com.afrithecus.brainbox.api.classchat.web.GroupUnreadSummaryPayload
 import com.afrithecus.brainbox.api.classchat.web.GradebookContributionPayload
 import com.afrithecus.brainbox.api.classchat.web.GroupTeacherPayload
 import com.afrithecus.brainbox.api.classchat.web.MessageAttachmentPayload
@@ -237,6 +238,78 @@ class ClassChatWebTests(
             Array<ClassGroupMessagePayload>::class.java,
         )
         check(after.none { it.id == first.id })
+    }
+
+    @Test
+    fun `authors edit and delete, members hide a message for themselves`() {
+        val f = fixture()
+        val group = createGroup(f)
+        val studentToken = login("chat.student.a@test")
+
+        val studentMessage = objectMapper.readValue(
+            mockMvc.perform(
+                post("/student/group/${group.id}/messages?text=First version")
+                    .header("Authorization", auth(studentToken))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ClassGroupMessagePayload::class.java,
+        )
+        val edited = objectMapper.readValue(
+            mockMvc.perform(
+                put("/student/group/${group.id}/messages/${studentMessage.id}?text=Corrected version")
+                    .header("Authorization", auth(studentToken))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            ClassGroupMessagePayload::class.java,
+        )
+        check(edited.text == "Corrected version")
+        check(edited.editedAt != null)
+
+        // A member hides only their own view.
+        mockMvc.perform(
+            delete("/student/group/${group.id}/messages/${studentMessage.id}?scope=me")
+                .header("Authorization", auth(studentToken))
+        ).andExpect(status().isNoContent)
+        val studentView = objectMapper.readValue(
+            mockMvc.perform(get("/student/group/${group.id}/messages").header("Authorization", auth(studentToken)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<ClassGroupMessagePayload>::class.java,
+        )
+        check(studentView.none { it.id == studentMessage.id })
+        val teacherView = objectMapper.readValue(
+            mockMvc.perform(get("/teacher/class-groups/${group.id}/messages").header("Authorization", auth(f.token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<ClassGroupMessagePayload>::class.java,
+        )
+        check(teacherView.any { it.id == studentMessage.id })
+
+        // The group creator can remove it for everyone.
+        mockMvc.perform(
+            delete("/teacher/class-groups/${group.id}/messages/${studentMessage.id}?scope=everyone")
+                .header("Authorization", auth(f.token))
+        ).andExpect(status().isNoContent)
+        val after = objectMapper.readValue(
+            mockMvc.perform(get("/teacher/class-groups/${group.id}/messages").header("Authorization", auth(f.token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<ClassGroupMessagePayload>::class.java,
+        )
+        check(after.none { it.id == studentMessage.id })
+    }
+
+    @Test
+    fun `group unread summary aggregates the caller's visible groups`() {
+        val f = fixture()
+        val group = createGroup(f)
+        val studentToken = login("chat.student.a@test")
+        mockMvc.perform(
+            post("/student/group/${group.id}/messages?text=Hello teacher")
+                .header("Authorization", auth(studentToken))
+        ).andExpect(status().isOk)
+
+        val body = mockMvc.perform(
+            get("/teacher/class-groups/unread-count").header("Authorization", auth(f.token))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val summary = objectMapper.readValue(body, GroupUnreadSummaryPayload::class.java)
+        check(summary.total >= 1)
+        check((summary.byGroup[group.id] ?: 0) >= 1)
     }
 
     @Test

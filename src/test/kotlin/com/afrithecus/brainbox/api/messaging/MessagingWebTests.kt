@@ -20,8 +20,10 @@ import org.springframework.http.MediaType
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
@@ -194,6 +196,49 @@ class MessagingWebTests(
                 .content(objectMapper.writeValueAsString(parents))
         ).andExpect(status().isOk)
         check(inbox(student).any { it.body == "PTA notice" && it.intendedForParent })
+    }
+
+    @Test
+    fun `sender edits and deletes a direct message, recipient hides only their copy`() {
+        val host = signupStudent("0776000011", "Msg Edit High")
+        val schoolId = host.user.schoolId!!
+        val teacher = newTeacher(schoolId, "0776777011")
+        val student = signupStudent("0776000012", "Msg Edit High")
+        createClassWithRoster(teacher, listOf(student))
+
+        val send = TeacherSendMessageRequest(audienceType = "INDIVIDUAL", recipientId = student.user.id, body = "Original body")
+        val sentRaw = mockMvc.perform(
+            post("/messages/teacher/send").header("Authorization", auth(teacher.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(send))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val sentRow = objectMapper.readValue(sentRaw, MessagePayload::class.java)
+
+        val edited = objectMapper.readValue(
+            mockMvc.perform(
+                put("/messages/${sentRow.id}").header("Authorization", auth(teacher.sessionToken!!))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("""{"body":"Corrected body"}""")
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            MessagePayload::class.java,
+        )
+        check(edited.body == "Corrected body")
+        check(edited.editedAt != null)
+        check(inbox(student).any { it.body == "Corrected body" })
+
+        val studentCopy = inbox(student).first { it.body == "Corrected body" }
+        mockMvc.perform(
+            delete("/messages/${studentCopy.id}?scope=me")
+                .header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isNoContent)
+        check(inbox(student).none { it.body == "Corrected body" })
+        check(sent(teacher).any { it.body == "Corrected body" })
+
+        mockMvc.perform(
+            delete("/messages/${sentRow.id}?scope=everyone")
+                .header("Authorization", auth(teacher.sessionToken!!))
+        ).andExpect(status().isNoContent)
+        check(sent(teacher).none { it.body == "Corrected body" })
     }
 
     @Test

@@ -26,6 +26,7 @@ import com.afrithecus.brainbox.api.identity.TeacherCodeGenerator
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.TeacherCodeEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
+import com.afrithecus.brainbox.api.identity.model.AccountKind
 import com.afrithecus.brainbox.api.identity.model.AccountStatus
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import com.afrithecus.brainbox.api.identity.model.Role
@@ -72,6 +73,8 @@ class TeacherAuthService(
     private val codec: QuestionCodec,
     private val coordinatorGradeGuard: CoordinatorGradeGuard,
     private val gradeAuthority: GradeAuthority,
+    private val enrollment: com.afrithecus.brainbox.api.identity.LearnerEnrollmentService,
+    private val teacherCodes: com.afrithecus.brainbox.api.identity.TeacherCodeService,
 ) {
 
     // ----------------------------------------------------------- teacher signup
@@ -101,27 +104,31 @@ class TeacherAuthService(
             )
         }
         val subRole = parseSubRole(request.subRole)
+        // Public signup is deliberately only "ICT Admin/HOI" and "Teacher". Class teacher and
+        // coordinator are admin assignments after approval, so a new teacher starts normal.
+        if (subRole == SubRole.CTEACHER || subRole == SubRole.GRADE_COORDINATOR) {
+            throw invalidArgument(
+                "Class teacher and coordinator roles are assigned by your school's ICT admin after signup. Sign up as a Teacher.",
+            )
+        }
         val grades = request.grades.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val className = request.className.trim()
         val catalogue = schoolConfigService.configuredClasses(school.id)
             .map { it.gradeLevel.trim().lowercase() to it.name.trim().lowercase() }
         validateSelection(subRole, grades, className, catalogue)
-        // The first ICT admin bootstraps the school; later ones are approved by an existing admin.
-        if (subRole == SubRole.ICT_ADMIN && userRepository.existsBySchoolIdAndSubRoleAndIsActiveTrue(school.id, SubRole.ICT_ADMIN)) {
+        // A normal teacher can only join a school that already has an approved ICT admin. The
+        // first admin bootstraps the school and is approved by the platform console; until then
+        // there is nobody who could approve the teacher.
+        if (subRole != SubRole.ICT_ADMIN && !userRepository.existsBySchoolIdAndSubRoleAndVerificationStatus(
+                school.id,
+                SubRole.ICT_ADMIN,
+                AccountStatus.VERIFIED,
+            )
+        ) {
             throw ApiException(
                 ApiErrorCode.FORBIDDEN,
-                "This school already has an ICT admin. Ask them to approve you, or contact the platform team.",
-            )
-        }
-        // A coordinator is a class teacher with grade-wide duties, and each grade has exactly one.
-        if (subRole == SubRole.GRADE_COORDINATOR) {
-            // A self-signup cannot resolve or move a coordinator assignment, so it gets a
-            // neutral "contact your school admin" line instead of "there is already one".
-            coordinatorGradeGuard.requireAvailable(
-                school.id,
-                grades.first(),
-                takenMessage = "We could not complete your coordinator signup for this grade. " +
-                    "Please contact your school admin to be assigned.",
+                "Your school does not have an approved ICT Admin yet. Ask your school admin to have one approved, " +
+                    "or contact Brainbox to set up your school's first admin.",
             )
         }
         val teacher = UserEntity().apply {
@@ -166,7 +173,13 @@ class TeacherAuthService(
                 }
             )
         }
-        val code = issueCode(teacher)
+        // A normal teacher/ICT admin gets no CTC. The code is issued by TeacherRoleService when
+        // the admin assigns an owned class, which is when it becomes useful to learners.
+        val code = if (subRole == SubRole.CTEACHER || subRole == SubRole.GRADE_COORDINATOR) {
+            issueCode(teacher)
+        } else {
+            null
+        }
         // The account is unusable until the address is confirmed. A delivery failure rolls the whole
         // signup back rather than leaving an account whose code can never arrive.
         emailVerificationService.sendSignupCode(teacher)
@@ -186,7 +199,7 @@ class TeacherAuthService(
             sessionToken = auth?.sessionToken,
             user = auth?.user ?: userPayloadFactory.toPayload(teacher),
             ctc = code,
-            ctcShareText = shareText(code),
+            ctcShareText = code?.let(::shareText),
             isNewUser = true,
             emailVerificationRequired = verificationRequired,
             maskedEmail = if (verificationRequired) Emails.mask(email) else null,
@@ -200,50 +213,33 @@ class TeacherAuthService(
         val raw = request.ctc.trim().uppercase()
         authThrottle.check(CTC_THROTTLE_PREFIX + raw)
         if (raw.isEmpty()) return CtcValidationPayload(isValid = false, message = "Enter a class code")
-        val code = teacherCodeRepository.findByCodeAndActiveTrue(raw)
-            ?: run {
-                authThrottle.recordFailure(CTC_THROTTLE_PREFIX + raw)
-                return CtcValidationPayload(isValid = false, message = "Unknown or inactive class code")
-            }
-        val teacher = userRepository.findById(code.teacherUserId).orElse(null)
-        val school = code.schoolId?.let { schoolRepository.findById(it).orElse(null) }
-        val clazz = classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(code.teacherUserId).firstOrNull()
-        // A pending teacher holds a code so they can share it after approval, but it must not work
-        // before an ICT admin has approved the account (gaps.md item 1D).
-        if (teacher != null && teacher.verificationStatus != AccountStatus.VERIFIED) {
+        val inspection = enrollment.inspect(raw)
+        val teacher = inspection.teacher
+        val code = inspection.code
+        val clazz = inspection.clazz
+        val school = teacher?.schoolId?.let { schoolRepository.findById(it).orElse(null) }
+        val ctcType = if (request.forStudent) CtcType.STUDENT else CtcType.TEACHER
+        if (!inspection.isValid) {
+            authThrottle.recordFailure(CTC_THROTTLE_PREFIX + raw)
             return CtcValidationPayload(
                 isValid = false,
-                teacherName = teacher.name,
-                message = "This class code is not active yet: the teacher's account is still awaiting approval.",
-                ctcType = CtcType.TEACHER,
-                teacherCode = code.code,
-                schoolId = code.schoolId?.toString(),
+                teacherName = teacher?.name,
+                message = inspection.message,
+                ctcType = ctcType,
+                teacherCode = code?.code,
+                schoolId = school?.id?.toString(),
                 schoolName = school?.name,
                 grade = clazz?.gradeLevel,
                 className = clazz?.name,
             )
         }
         val requestedSchool = request.schoolId?.trim()?.takeIf { it.isNotEmpty() }?.let { UUID.fromString(it) }
-        if (requestedSchool != null && code.schoolId != null && requestedSchool != code.schoolId) {
+        if (requestedSchool != null && school != null && requestedSchool != school.id) {
             return CtcValidationPayload(
                 isValid = false,
                 teacherName = teacher?.name,
                 message = "This class code belongs to a different school",
-                ctcType = CtcType.TEACHER,
-            )
-        }
-        if (code.frozen) {
-            authThrottle.recordFailure(CTC_THROTTLE_PREFIX + raw)
-            return CtcValidationPayload(
-                isValid = false,
-                teacherName = teacher?.name,
-                message = "This class code has been frozen by the teacher",
-                ctcType = CtcType.TEACHER,
-                teacherCode = code.code,
-                schoolId = school?.id?.toString(),
-                schoolName = school?.name,
-                grade = clazz?.gradeLevel,
-                className = clazz?.name,
+                ctcType = ctcType,
             )
         }
         authThrottle.clear(CTC_THROTTLE_PREFIX + raw)
@@ -251,8 +247,8 @@ class TeacherAuthService(
             isValid = true,
             teacherName = teacher?.name,
             message = "Valid class code",
-            ctcType = CtcType.TEACHER,
-            teacherCode = code.code,
+            ctcType = ctcType,
+            teacherCode = code?.code,
             schoolId = school?.id?.toString(),
             schoolName = school?.name,
             grade = clazz?.gradeLevel,
@@ -263,6 +259,9 @@ class TeacherAuthService(
     @Transactional
     fun rotateCtc(current: CurrentUser): RotateCtcResponsePayload {
         val teacher = requireTeacher(current)
+        if (!teacherCodes.canHoldStudentCode(teacher.id)) {
+            throw conflict("A Class Teacher Code is available once your school assigns you a class.")
+        }
         val code = issueCode(teacher)
         return RotateCtcResponsePayload(
             success = true,
@@ -275,6 +274,9 @@ class TeacherAuthService(
     @Transactional
     fun setCtcFrozen(current: CurrentUser, frozen: Boolean): AuthResponse {
         val teacher = requireTeacher(current)
+        if (!teacherCodes.canHoldStudentCode(teacher.id)) {
+            throw conflict("A Class Teacher Code is available once your school assigns you a class.")
+        }
         val code = teacherCodeRepository.findByTeacherUserIdAndActiveTrue(teacher.id)
             ?: throw notFound("Class code not found")
         code.frozen = frozen
@@ -288,6 +290,7 @@ class TeacherAuthService(
     fun decideUser(current: CurrentUser, targetIdRaw: String, status: AccountStatus, message: String): AuthResponse {
         val actor = requireUser(current)
         val target = findUser(targetIdRaw)
+        if (target.id == actor.id) throw conflict("You cannot change your own account status.")
         when (target.role) {
             Role.STUDENT -> authorizeStudentApprover(actor, target)
             Role.TEACHER -> {
@@ -307,6 +310,7 @@ class TeacherAuthService(
     fun freezeTeacher(current: CurrentUser, targetIdRaw: String, frozen: Boolean): AuthResponse {
         val actor = requireIctAdmin(requireUser(current))
         val target = findUser(targetIdRaw)
+        if (target.id == actor.id) throw conflict("You cannot change your own account status.")
         if (target.role != Role.TEACHER) throw invalidArgument("Target is not a teacher")
         requireSameSchool(actor, target)
         // Unfreezing a coordinator re-claims their grade; another account may hold it by now.
@@ -329,8 +333,19 @@ class TeacherAuthService(
     fun transferTeacher(current: CurrentUser, targetIdRaw: String, request: TeacherTransferRequest): AuthResponse {
         val actor = requireIctAdmin(requireUser(current))
         val target = findUser(targetIdRaw)
+        if (target.id == actor.id) throw conflict("You cannot change your own account.")
         if (target.role != Role.TEACHER) throw invalidArgument("Target is not a teacher")
         requireSameSchool(actor, target)
+        // A teacher leaving a school leaves the class too. A class with learners must be
+        // reassigned first, otherwise the move would orphan it.
+        classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(target.id)
+            .firstOrNull {
+                membershipRepository.countByClassId(it.id) > 0 ||
+                    userRepository.countByProvisionedClassIdAndAccountKind(it.id, AccountKind.ROSTER_ONLY) > 0
+            }
+            ?.let {
+                throw conflict("This teacher's class " + it.name + " still has learners. Reassign the class before transferring the teacher.")
+            }
         val school = resolveTargetSchool(request)
         // A coordinator keeps their grade when they move, so the destination must not already
         // have a coordinator for it.
@@ -342,9 +357,20 @@ class TeacherAuthService(
                 blankGradeMessage = "This coordinator has no grade on record; set the grade before moving the account.",
             )
         }
+        classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(target.id).forEach { clazz ->
+            clazz.teacherUserId = null
+            classRepository.save(clazz)
+            enrollment.syncClassOwner(clazz.id, null)
+        }
         target.schoolId = school?.id
         userRepository.save(target)
-        val code = issueCode(target)
+        // A move invalidates the old school's code. Only a class teacher/coordinator gets
+        // another; a normal teacher's account simply has none.
+        teacherCodeRepository.findByTeacherUserIdAndActiveTrue(target.id)?.let {
+            it.active = false
+            teacherCodeRepository.save(it)
+        }
+        if (teacherCodes.canHoldStudentCode(target.id)) issueCode(target)
         applyStatus(target, AccountStatus.VERIFIED)
         school?.id?.let {
             auditLogService.record(it, actor, "Transferred teacher " + target.name + " to " + school.name)

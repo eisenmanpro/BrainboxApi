@@ -37,6 +37,8 @@ class AuthFlowWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val sessionRepository: UserSessionRepository,
     @Autowired private val teacherCodeRepository: TeacherCodeRepository,
+    @Autowired private val schoolRepository: com.afrithecus.brainbox.api.identity.repository.SchoolRepository,
+    @Autowired private val classRepository: com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository,
     @Autowired private val passwordEncoder: org.springframework.security.crypto.password.PasswordEncoder,
 ) {
 
@@ -113,7 +115,7 @@ class AuthFlowWebTests(
         )
         val error = objectMapper.readValue(response, ApiError::class.java)
         check(error.error == "INVALID_ARGUMENT")
-        check(error.message.contains("STUDENT, TEACHER")) { "message: " + error.message }
+        check(error.message.contains("learner accounts only")) { "message: " + error.message }
     }
 
     @Test
@@ -272,8 +274,18 @@ class AuthFlowWebTests(
 
     @Test
     fun `teachers keep a single active session across devices`() {
-        val login = signup("0711000008", role = "TEACHER")
-        val userId = UUID.fromString(login.user.id)
+        val teacher = UserEntity().apply {
+            phoneNumber = "0711000008"
+            email = "0711000008@teacher-session.test"
+            name = "Teacher Session"
+            passwordHash = passwordEncoder.encode("password123") ?: error("encode")
+            role = Role.TEACHER
+            isActive = true
+            isVerified = true
+            verificationStatus = com.afrithecus.brainbox.api.identity.model.AccountStatus.VERIFIED
+        }
+        userRepository.save(teacher)
+        val userId = teacher.id
         val identifier = """{"identifier":"0711000008","password":"password123"}"""
 
         mockMvc.perform(
@@ -292,17 +304,33 @@ class AuthFlowWebTests(
 
     @Test
     fun `student joins teacher via valid CTC and rejects unknown codes`() {
+        val school = schoolRepository.save(com.afrithecus.brainbox.api.identity.entity.SchoolEntity().apply {
+            name = "CTC Flow School"
+            isActive = true
+        })
         val teacher = UserEntity().apply {
             phoneNumber = "0711999001"
             name = "Teacher One"
             passwordHash = "not-used"
             role = Role.TEACHER
+            subRole = com.afrithecus.brainbox.api.identity.model.SubRole.CTEACHER
+            schoolId = school.id
             isVerified = true
+            verificationStatus = com.afrithecus.brainbox.api.identity.model.AccountStatus.VERIFIED
         }
         userRepository.save(teacher)
+        classRepository.save(com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            schoolId = school.id
+            name = "Grade 4 East"
+            gradeLevel = "Grade 4"
+            subject = "Mathematics"
+            isActive = true
+        })
         teacherCodeRepository.save(TeacherCodeEntity().apply {
             code = "AB12CD"
             teacherUserId = teacher.id
+            schoolId = school.id
         })
 
         val joined = mockMvc.perform(

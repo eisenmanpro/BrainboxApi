@@ -58,11 +58,44 @@ class TeacherContentController(
         @RequestParam(required = false) origin: String?,
     ): List<PublicMaterialPayload> = service.publicMaterials(teacher(currentUser), type, subject, gradeLevel, q, origin)
 
+    /**
+     * Generated materials visible to the caller by scope. Backs the Content Studio
+     * Generated tab, including SCHOOL/GRADE rows that are not owned by the caller.
+     */
+    @GetMapping("/content/generated")
+    fun generatedMaterials(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @RequestParam(required = false) type: String?,
+        @RequestParam(required = false) subject: String?,
+        @RequestParam(required = false) gradeLevel: String?,
+        @RequestParam(required = false) q: String?,
+        @RequestParam(required = false) scope: String?,
+    ): List<PublicMaterialPayload> =
+        service.generatedMaterials(teacher(currentUser), type, subject, gradeLevel, q, scope)
+
     @PostMapping("/content/public/{materialId}/adopt")
     fun adoptPublicMaterial(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable materialId: String,
     ): AdoptedPublicMaterialPayload = service.adoptPublicMaterial(teacher(currentUser), materialId)
+
+    /**
+     * Copy a material shared through a message or class group into the caller's
+     * own library. The share grant is the authorization; the source is never
+     * mutated and the copy is idempotent per teacher + source material.
+     */
+    @PostMapping("/content/shared/{materialId}/adopt")
+    fun adoptSharedMaterial(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+    ): AdoptedPublicMaterialPayload = service.adoptSharedMaterial(teacher(currentUser), materialId)
+
+    /** Copy a generated material the caller can already see by scope. */
+    @PostMapping("/content/generated/{materialId}/adopt")
+    fun adoptGeneratedMaterial(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable materialId: String,
+    ): AdoptedPublicMaterialPayload = service.adoptGeneratedMaterial(teacher(currentUser), materialId)
 
     @PostMapping("/content/post")
     fun createPost(

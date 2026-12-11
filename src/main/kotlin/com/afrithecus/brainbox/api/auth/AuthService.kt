@@ -29,7 +29,6 @@ import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.entity.SchoolRegistrationRequestEntity
 import com.afrithecus.brainbox.api.identity.repository.SchoolRegistrationRequestRepository
 import com.afrithecus.brainbox.api.identity.repository.SchoolSystemSettingsRepository
-import com.afrithecus.brainbox.api.identity.repository.TeacherCodeRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.identity.repository.UserSessionRepository
 import com.afrithecus.brainbox.api.identity.web.UserPayloadFactory
@@ -57,7 +56,8 @@ class AuthService(
     private val schoolRepository: SchoolRepository,
     private val sessionRepository: UserSessionRepository,
     private val refreshRepository: RefreshTokenRepository,
-    private val teacherCodeRepository: TeacherCodeRepository,
+    private val enrollment: com.afrithecus.brainbox.api.identity.LearnerEnrollmentService,
+    private val studentSignup: StudentSignupProperties,
     private val subscriptionService: SubscriptionService,
     private val settingsRepository: SchoolSystemSettingsRepository,
     private val schoolRegistrationRequests: SchoolRegistrationRequestRepository,
@@ -87,23 +87,32 @@ class AuthService(
             throw conflict("An account with this phone number already exists")
         }
 
-        var joinedTeacher: UUID? = null
-        var referredCode: String? = null
-        var codeSchool: UUID? = null
-        if (!request.teacherCode.isNullOrBlank()) {
-            val code = teacherCodeRepository.findByCodeAndActiveTrue(request.teacherCode.trim().uppercase())
-                ?: throw invalidArgument("Unknown or inactive teacher code")
-            if (code.frozen) throw invalidArgument("This class code has been frozen by the teacher")
-            joinedTeacher = code.teacherUserId
-            referredCode = code.code
-            codeSchool = code.schoolId
+        val inspection = if (role == Role.STUDENT) {
+            if (request.teacherCode.isNullOrBlank()) {
+                if (studentSignup.requireCtc) {
+                    throw invalidArgument("Enter your Class Teacher Code. Your school, grade and class come from that code.")
+                }
+                null
+            } else {
+                val result = enrollment.inspect(request.teacherCode)
+                if (!result.isValid) throw invalidArgument(result.message)
+                result
+            }
+        } else {
+            null
         }
 
-        val school = resolveSchool(
-            requestedId = request.schoolId?.takeIf { it.isNotBlank() },
-            requestedName = request.schoolName?.takeIf { it.isNotBlank() },
-            teacherSchoolId = codeSchool,
-        )
+        // A valid CTC is authoritative: its teacher's school/class wins over any client field.
+        val school = inspection?.teacher?.schoolId
+            ?.let { schoolRepository.findById(it).orElse(null) }
+            ?: resolveSchool(
+                requestedId = request.schoolId?.takeIf { it.isNotBlank() },
+                requestedName = request.schoolName?.takeIf { it.isNotBlank() },
+                teacherSchoolId = null,
+            )
+        if (inspection != null && school != null && !school.isActive) {
+            throw invalidArgument("That school is not accepting sign-ups.")
+        }
         if (school != null && settingsRepository.findById(school.id).orElse(null)?.registrationOpen == false) {
             throw ApiException(ApiErrorCode.FORBIDDEN, "Registration is currently closed for this school")
         }
@@ -118,8 +127,9 @@ class AuthService(
             this.credentialKind = credentialKind
             this.schoolId = resolvedSchoolId
             studentAdmissionNumber = if (role == Role.STUDENT) generateAdmissionNumber() else null
-            this.joinedTeacherId = joinedTeacher
-            referredByTeacherCode = referredCode
+            this.joinedTeacherId = inspection?.teacher?.id
+            referredByTeacherCode = inspection?.code?.code
+            this.gradeLevel = inspection?.clazz?.gradeLevel
             isActive = true
             // F9/N6: no role signs up already verified. Learners and teachers both follow
             // the school's approval pattern; there is no PARENT signup path any more.
@@ -127,6 +137,7 @@ class AuthService(
             verificationStatus = AccountStatus.PENDING_VERIFICATION
         }
         userRepository.save(user)
+        if (inspection != null) enrollment.enroll(user, inspection)
 
         subscriptionService.ensure(user.id)
         return issueAuthResponse(user, deviceId, includeTokens = true, message = "Account created")
@@ -346,6 +357,9 @@ class AuthService(
         }
         user.passwordHash = passwordEncoder.encode(request.newPassword)
             ?: throw IllegalStateException("Password encoding failed")
+        // A temporary school-issued PIN stops being temporary once the learner chooses
+        // their own credential; the data-route gate lifts on the next request.
+        user.mustChangeCredential = false
         userRepository.save(user)
         revokeOtherSessions(currentUser, user.id)
         return accountResponse(user, "Password changed successfully.")
@@ -498,11 +512,11 @@ class AuthService(
 
     private fun parseSignupRole(value: String): Role {
         val role = runCatching { Role.valueOf(value.trim().uppercase()) }.getOrNull()
-        // F9/N6: one account per person — a learner's account is also the guardian account,
-        // and administrators are created by the platform console. PARENT/ADMIN signup would
-        // mint a second row or a privileged one, so both are refused.
-        if (role == null || role == Role.ADMIN || role == Role.PARENT) {
-            throw invalidArgument("role must be one of STUDENT, TEACHER")
+        // This public endpoint creates learner accounts only. Staff have their own flow with
+        // email verification and the school's approved-admin gate; a TEACHER row created here
+        // would bypass both. PARENT/ADMIN are refused for the same one-account reason.
+        if (role != Role.STUDENT) {
+            throw invalidArgument("Staff accounts must use /auth/signup/teacher. This endpoint creates learner accounts only.")
         }
         return role
     }

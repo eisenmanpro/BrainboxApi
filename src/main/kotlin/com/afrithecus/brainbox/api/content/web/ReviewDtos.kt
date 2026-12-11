@@ -37,6 +37,13 @@ data class ReviewQueuePayload(
 
 /** Body of POST /teacher/review/{contentType}/{contentId}/regenerate. */
 data class ReviewRegenerateRequest(
+    /** Required: why the current version is not usable and what must change. */
+    val reason: String? = null,
+    /** Optional reviewer rating (1..5); folded into the regeneration prompt. */
+    val rating: Int? = null,
+    /** Reason tags such as Accuracy or Clarity; folded into the prompt. */
+    val reasonTags: List<String> = emptyList(),
+    /** Optional extra guidance appended after the reason. */
     val instructions: String? = null,
 )
 
@@ -111,6 +118,10 @@ data class ReviewStepPayload(
     val figureUrl: String? = null,
     val figureSvg: String? = null,
     val figureSpec: String? = null,
+    /** NOTES, DIAGRAM, QUIZ, VIDEO... for material blocks; null for unit steps. */
+    val blockType: String? = null,
+    /** Raw block metadata JSON so a reviewer can inspect quiz/flashcard content. */
+    val metadata: String? = null,
 )
 
 data class ReviewQuestionPayload(

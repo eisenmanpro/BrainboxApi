@@ -136,6 +136,9 @@ class AdminContentController(
         actor(current),
         "UNIT",
         runCatching { UUID.fromString(unitId) }.getOrNull() ?: throw invalidArgument("unitId is not a valid identifier"),
+        request?.reason ?: "Administrative regeneration requested.",
+        request?.rating,
+        request?.reasonTags.orEmpty(),
         request?.instructions,
     )
 

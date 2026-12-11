@@ -22,6 +22,14 @@ class SubjectEntity : BaseEntity() {
     @Column(nullable = false, length = 160)
     var name: String = ""
 
+    /**
+     * The compact, paper-facing form of [name] (MAT, ENG, KIS, INT, ...).
+     * Exactly three characters and unique across the catalogue. Clients show it
+     * on paper-exam headers and material codes; [code] remains the stable id.
+     */
+    @Column(nullable = false, length = 3)
+    var abbreviation: String = ""
+
     /** JSON array string of grade bands, e.g. ["1-3"]. */
     @Column(name = "grade_bands", columnDefinition = "text")
     var gradeBands: String? = null

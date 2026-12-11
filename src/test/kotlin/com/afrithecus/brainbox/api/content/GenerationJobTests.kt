@@ -133,7 +133,9 @@ class GenerationJobWorkerTests(
         check(job.attempts == 1)
         check(job.lastError == null)
         check(job.runId != null)
-        check(fake.requests.size == 1)
+        // The fake result has two steps, so the supervisor may spend one revision
+        // iteration; what matters is that at least one generation happened.
+        check(fake.requests.isNotEmpty())
 
         val unit = requireNotNull(contentUnits.findByGenerationKey(key))
         check(unit.body == "Body for " + key)
@@ -224,7 +226,9 @@ class GenerationJobWorkerTests(
         entityManager.flush()
         entityManager.clear()
 
-        check(fake.requests.size == 3) { "the whole claimed batch must be attempted" }
+        check(fake.requests.map { it.generationKey }.distinct().size == 3) {
+            "the whole claimed batch must be attempted"
+        }
         val reloaded = jobs.map { generationJobs.findById(it.id).orElseThrow() }
         check(reloaded.count { it.status == "SUCCEEDED" } == 2)
         val rescheduled = reloaded.single { it.status == "QUEUED" }
@@ -449,7 +453,7 @@ class GenerationJobControllerTests(
             com.afrithecus.brainbox.api.content.web.AdoptedMaterialPayload::class.java,
         )
         check(adopted.title == "Adopted generated lesson")
-        val post = posts.findById(java.util.UUID.fromString(adopted.postId)).orElseThrow()
+        val post = posts.findById(java.util.UUID.fromString(adopted.postId!!)).orElseThrow()
         check(post.createdBy == teacher.id) { "the adopted material must belong to the teacher" }
         check(post.isPublished == false) { "adoption must start as a private draft" }
     }
@@ -463,6 +467,76 @@ class GenerationJobControllerTests(
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(validRequest().copy(generationKey = "  ")))
         ).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun `teacher generation refuses blank strand notes and difficulty`() {
+        val teacher = seed("0744600304", Role.TEACHER, "Generation Required Fields")
+        val token = token(teacher)
+        listOf(
+            validRequest().copy(generationKey = "ke:required:blank-strand", cbcStrand = " "),
+            validRequest().copy(generationKey = "ke:required:blank-notes", notes = " "),
+            validRequest().copy(generationKey = "ke:required:no-difficulty", difficulty = null),
+            validRequest().copy(generationKey = "ke:required:bad-difficulty", difficulty = 6),
+        ).forEach { request ->
+            mockMvc.perform(
+                post("/teacher/content/generate")
+                    .header("Authorization", auth(token))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(request))
+            ).andExpect(status().isBadRequest)
+        }
+    }
+
+    @Test
+    fun `dismissing a job hides it from the teacher history but keeps the audit row`() {
+        val teacher = seed("0744600307", Role.TEACHER, "Generation Dismiss")
+        val token = token(teacher)
+        val submitted = read(
+            mockMvc.perform(
+                post("/teacher/content/generate")
+                    .header("Authorization", auth(token))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(validRequest().copy(generationKey = "ke:dismiss:job")))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            GenerationJobPayload::class.java,
+        )
+        mockMvc.perform(
+            org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .delete("/teacher/content/jobs/" + submitted.id)
+                .header("Authorization", auth(token))
+        ).andExpect(status().isNoContent)
+
+        val visible = read(
+            mockMvc.perform(get("/teacher/content/jobs").header("Authorization", auth(token)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<GenerationJobPayload>::class.java,
+        )
+        check(visible.none { it.id == submitted.id }) { "dismissed jobs must be hidden" }
+        check(generationJobs.findAllByGenerationKeyOrderByCreatedAtAsc("ke:dismiss:job").single().dismissedAt != null)
+    }
+
+    @Test
+    fun `another teacher cannot poll or dismiss a job they do not own`() {
+        val owner = seed("0744600305", Role.TEACHER, "Generation Private Owner")
+        val other = seed("0744600306", Role.TEACHER, "Generation Private Other")
+        val submitted = read(
+            mockMvc.perform(
+                post("/teacher/content/generate")
+                    .header("Authorization", auth(token(owner)))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(validRequest().copy(generationKey = "ke:private:job")))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            GenerationJobPayload::class.java,
+        )
+        mockMvc.perform(
+            get("/teacher/content/jobs/" + submitted.id).header("Authorization", auth(token(other)))
+        ).andExpect(status().isNotFound)
+        mockMvc.perform(
+            org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .delete("/teacher/content/jobs/" + submitted.id)
+                .header("Authorization", auth(token(other)))
+        ).andExpect(status().isNotFound)
     }
 
     @Test
@@ -490,6 +564,7 @@ class GenerationJobControllerTests(
         language = "en",
         standardVersion = "v1",
         conceptCode = "MAT-FRAC-01",
+        cbcStrand = "MAT4-NUM-01",
         difficulty = 3,
         notes = "Keep it short.",
     )

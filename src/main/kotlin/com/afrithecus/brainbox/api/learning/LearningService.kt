@@ -108,7 +108,9 @@ class LearningService(
             ?: throw notFound("Learning material not found")
         val post = postRepository.findById(content.postId).orElse(null)
             ?: throw notFound("Learning material not found")
-        if (!post.isPublished || !isVisible(post, user)) throw notFound("Learning material not found")
+        // A message/group share is an explicit grant, so a shared draft must be
+        // readable before it is published. Unrelated users still fail isVisible().
+        if (!isVisible(post, user)) throw notFound("Learning material not found")
         val blocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
         val includeKeys = user.role == Role.TEACHER || user.role == Role.ADMIN
         val path = materialPathService.pathForReader(user, content.id, post)
@@ -189,8 +191,11 @@ class LearningService(
     /** QUIZ metadata is deep-cleaned of key material for students (doc 03 §2.2). */
     private fun toContent(block: LearningContentEntity, includeKeys: Boolean): LearningContentPayload {
         // The client model is `metadata: String?`, so the JSON tree is re-serialised to text.
+        // Key stripping is content-based, not type-based: a checkpoint or question-bearing
+        // block must never leak its answer just because its canonical type was authored as
+        // NOTES. Notes without key fields are unchanged.
         val metadata: String? = block.metadata?.let { raw ->
-            if (block.contentType == ContentType.QUIZ && !includeKeys) {
+            if (!includeKeys) {
                 runCatching { mapper.writeValueAsString(stripKeys(mapper.readTree(raw))) }.getOrDefault(raw)
             } else {
                 raw
@@ -226,9 +231,11 @@ class LearningService(
         if (node.isObject) {
             val copy = (node as? tools.jackson.databind.node.ObjectNode)?.deepCopy()
                 ?: return node
-            // "correct" is the client-side option index the projection emits alongside
-            // "correctAnswer"; both are key material for a hub quiz.
-            copy.remove(listOf("correctAnswer", "correct", "explanation", "matchingPairs"))
+            // Remove every key shape the editor/projector can emit. "correct" is the
+            // client-side option index emitted alongside "correctAnswer"; "answer" is
+            // the checkpoint/quiz field. The denylist is intentionally recursive so a
+            // nested checkpoint or matching pair cannot leak through an outer wrapper.
+            copy.remove(KEY_FIELDS)
             val names = copy.propertyNames().toList()
             for (name in names) {
                 copy.get(name)?.let { child -> copy.replace(name, stripKeys(child)) }
@@ -346,5 +353,28 @@ class LearningService(
 
     private companion object {
         const val TRENDING_LIMIT = 20
+
+        /**
+         * Structured answer-key fields. The list covers the admin quiz projection
+         * (`correctAnswer`/`correct`/`matchingPairs`), teacher-authored checkpoints
+         * (`answer`) and common aliases clients may store in metadata.
+         */
+        val KEY_FIELDS = listOf(
+            "correctAnswer",
+            "correctAnswers",
+            "correct",
+            "correctOption",
+            "correctOptionIndex",
+            "correctIndex",
+            "answer",
+            "answers",
+            "answerKey",
+            "acceptedAnswers",
+            "solution",
+            "solutions",
+            "explanation",
+            "matchingPairs",
+            "matchingPair",
+        )
     }
 }

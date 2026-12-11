@@ -1,5 +1,7 @@
 package com.afrithecus.brainbox.api.exams
 
+import com.afrithecus.brainbox.api.common.error.ApiErrorCode
+import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.content.ContentProvenanceService
@@ -19,24 +21,31 @@ import com.afrithecus.brainbox.api.exams.web.ExamContentPayload
 import com.afrithecus.brainbox.api.exams.web.ExamContentQuestionPayload
 import com.afrithecus.brainbox.api.exams.web.ExamCoverPayload
 import com.afrithecus.brainbox.api.exams.web.ExamDiagramPayload
+import com.afrithecus.brainbox.api.exams.web.ExamResultPayload
 import com.afrithecus.brainbox.api.exams.web.ExamSectionPayload
 import com.afrithecus.brainbox.api.exams.web.MarkingSchemePayload
 import com.afrithecus.brainbox.api.exams.web.PracticePaperAttemptRequest
+import com.afrithecus.brainbox.api.exams.web.QuestionResultPayload
+import com.afrithecus.brainbox.api.identity.entity.UserEntity
+import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import java.time.Clock
 import java.time.Instant
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
- * Practice-paper discovery and self-graded attempt recording (doc 02 §5). Lists are
- * scope-filtered; attempts are idempotent per (user, exam) so client replays
- * cannot double-record. Client-computed scores are stored as-is for v1
- * self-grading posture (doc 02 §5.3), explicitly flagged for later server-side
- * analytics migration.
+ * Practice-paper discovery and server-graded attempt recording (doc 02 §5).
+ *
+ * Learner content never carries answer keys. Raw answers are graded here against
+ * the stored keys, so the client cannot choose its own score or inspect the
+ * marking scheme while working. Teacher previews use [teacherContent], which
+ * applies the same scope rules but is role-gated to staff.
  */
 @Service
 class PracticePaperService(
@@ -47,6 +56,8 @@ class PracticePaperService(
     private val schoolRepository: SchoolRepository,
     private val objectMapper: ObjectMapper,
     private val provenanceService: ContentProvenanceService,
+    private val autoGrader: AutoGrader,
+    private val resultProjector: ExamResultProjector,
     private val clock: Clock,
 ) {
 
@@ -68,48 +79,105 @@ class PracticePaperService(
             .map(::toDocumentItem)
     }
 
+    /**
+     * Grade a practice-paper attempt from the learner's raw answers. The client
+     * never supplies a score: the stored keys are authoritative, matching the
+     * digital-exam grading path.
+     */
     @Transactional
-    fun recordAttempt(userId: UUID, examIdRaw: String, request: PracticePaperAttemptRequest) {
+    fun recordAttempt(userId: UUID, examIdRaw: String, request: PracticePaperAttemptRequest): ExamResultPayload {
         val exam = examForUser(userId, examIdRaw)
         if (exam.examType != ExamType.PRACTICE_PAPER) {
-            throw invalidArgument("Only practice papers accept self-graded attempts")
+            throw invalidArgument("Only practice papers accept attempts")
         }
+        val answers = request.answers
+        if (!answers.isObject) throw invalidArgument("answers must be a JSON object of question answers")
+        val questions = authoringService.questionsOf(exam.id)
+        if (questions.isEmpty()) throw invalidArgument("This practice paper has no questions")
+
+        var score = 0
+        var correctCount = 0
+        val results = questions.map { question ->
+            val userValue = answers.get(question.id.toString())
+            val outcome = autoGrader.grade(question, userValue)
+            score += outcome.pointsEarned
+            if (outcome.isCorrect) correctCount += 1
+            QuestionResultPayload(
+                questionId = question.id.toString(),
+                isCorrect = outcome.isCorrect,
+                userAnswer = userValue?.let(::answerText),
+                pointsEarned = outcome.pointsEarned,
+            )
+        }
+        val totalPoints = questions.sumOf { it.points }
+        val percentage = if (totalPoints > 0) (score * 100.0 / totalPoints).roundToInt() else 0
+        val submittedAt = request.submittedAt?.let(Instant::ofEpochMilli) ?: clock.instant()
+
         val existing = submissionRepository.findByUserIdAndExamId(userId, exam.id)
         val submission = (existing ?: ExamSubmissionEntity().apply {
             this.examId = exam.id
             this.userId = userId
         }).apply {
-            score = request.score
-            totalPoints = request.totalPoints
-            percentage = request.percentage
-            submittedAt = request.submittedAt?.let(Instant::ofEpochMilli) ?: clock.instant()
+            this.score = score
+            this.totalPoints = totalPoints
+            this.percentage = percentage
+            grade = gradeFor(percentage)
+            this.correctCount = correctCount
+            questionCount = questions.size
+            timeTakenSeconds = 0
+            this.submittedAt = submittedAt
+            this.answers = objectMapper.writeValueAsString(answers)
+            questionResults = objectMapper.writeValueAsString(results)
         }
         submissionRepository.save(submission)
+        return resultProjector.result(exam, submission, questions, percentileFor(submission))
     }
 
+    /** Learner content: questions only. Never carries answer keys or the marking scheme. */
     @Transactional(readOnly = true)
     fun content(userId: UUID, examIdRaw: String): ExamContentPayload {
-        val exam = examForUser(userId, examIdRaw)
-        // Keys are embedded in markingScheme, so this must never serve a live
-        // digital exam (doc 02 §4.2 obligation 3).
-        if (exam.examType != ExamType.PRACTICE_PAPER) throw notFound("Exam not found")
+        val exam = practicePaperForReader(userId, examIdRaw)
         val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
+        return buildContent(exam, user, includeKeys = false)
+    }
+
+    /**
+     * Teacher-facing paper content. Staff may preview a paper with its keys and
+     * marking scheme; learners must never call this path.
+     */
+    @Transactional(readOnly = true)
+    fun teacherContent(userId: UUID, examIdRaw: String): ExamContentPayload {
+        val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
+        if (user.role != Role.TEACHER && user.role != Role.ADMIN) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "Teacher access only")
+        }
+        val exam = practicePaperForReader(userId, examIdRaw)
+        return buildContent(exam, user, includeKeys = true)
+    }
+
+    private fun practicePaperForReader(userId: UUID, examIdRaw: String): ExamEntity {
+        val exam = examForUser(userId, examIdRaw)
+        if (exam.examType != ExamType.PRACTICE_PAPER) throw notFound("Exam not found")
+        return exam
+    }
+
+    private fun buildContent(exam: ExamEntity, user: UserEntity, includeKeys: Boolean): ExamContentPayload {
         val schoolName = exam.schoolId?.let { schoolRepository.findById(it).map { school -> school.name }.orElse("") }
             ?: user.schoolId?.let { schoolRepository.findById(it).map { school -> school.name }.orElse("") }
             ?: ""
         val questionEntities = authoringService.questionsOf(exam.id)
         val questions = questionEntities.mapIndexed { index, question ->
-            val payload = authoringService.toQuestionPayload(question, includeKeys = true)
+            val payload = authoringService.toQuestionPayload(question, includeKeys = includeKeys)
             ExamContentQuestionPayload(
                 id = payload.id,
                 text = payload.text,
                 type = payload.type,
                 options = payload.options,
-                correctAnswer = payload.correctAnswer ?: "",
-                explanation = payload.explanation ?: "",
+                correctAnswer = if (includeKeys) payload.correctAnswer ?: "" else "",
+                explanation = if (includeKeys) payload.explanation ?: "" else "",
                 points = payload.points,
                 difficulty = payload.difficulty,
-                matchingPairs = payload.matchingPairs,
+                matchingPairs = if (includeKeys) payload.matchingPairs else null,
                 number = index + 1,
                 topic = payload.topic ?: "",
                 subtopic = payload.subtopic,
@@ -130,12 +198,35 @@ class PracticePaperService(
             ),
             sections = buildSections(questionEntities, questions),
             markingScheme = MarkingSchemePayload(
-                questionAnswers = questions.associate { it.id to it.correctAnswer },
+                questionAnswers = if (includeKeys) questions.associate { it.id to it.correctAnswer } else emptyMap(),
                 questionMarks = questions.associate { it.id to it.points },
                 totalMarks = totalMarks,
                 passingScore = totalMarks / 2 + 1,
             ),
         )
+    }
+
+    private fun percentileFor(submission: ExamSubmissionEntity): Int {
+        val peers = submissionRepository.findAllByExamId(submission.examId)
+        if (peers.isEmpty()) return 0
+        val atOrBelow = peers.count { it.percentage <= submission.percentage }
+        return (100.0 * atOrBelow / peers.size).roundToInt().coerceIn(0, 100)
+    }
+
+    private fun gradeFor(percentage: Int): String = when {
+        percentage >= 80 -> "A"
+        percentage >= 70 -> "B"
+        percentage >= 60 -> "C"
+        percentage >= 50 -> "D"
+        percentage >= 40 -> "E"
+        else -> "F"
+    }
+
+    private fun answerText(node: JsonNode): String = when {
+        node.isValueNode -> node.asString()
+        node.isArray -> (0 until node.size()).joinToString(", ") { node.get(it).asString() }
+        node.isObject -> node.properties().joinToString(", ") { it.key + ": " + it.value.asString() }
+        else -> node.toString()
     }
 
     // ------------------------------------------------------------ internals

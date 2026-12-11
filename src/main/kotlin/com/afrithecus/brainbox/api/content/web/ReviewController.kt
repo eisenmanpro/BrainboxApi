@@ -7,6 +7,8 @@ import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import org.springframework.security.access.prepost.PreAuthorize
 import org.springframework.security.core.annotation.AuthenticationPrincipal
+import org.springframework.http.ResponseEntity
+import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
@@ -39,7 +41,8 @@ class ReviewController(
         @RequestParam(required = false) search: String?,
         @RequestParam(required = false, defaultValue = "20") limit: Int,
         @RequestParam(required = false) cursor: String?,
-    ): ReviewQueuePayload = service.queue(actor(currentUser), state, subject, grade, taskType, search, limit, cursor)
+        @RequestParam(required = false, defaultValue = "recent") sort: String?,
+    ): ReviewQueuePayload = service.queue(actor(currentUser), state, subject, grade, taskType, search, limit, cursor, sort)
 
     @GetMapping("/{contentType}/{contentId}")
     fun item(
@@ -67,8 +70,21 @@ class ReviewController(
         actor(currentUser),
         contentType,
         uuid(contentId),
+        request?.reason,
+        request?.rating,
+        request?.reasonTags.orEmpty(),
         request?.instructions,
     )
+
+    @DeleteMapping("/{contentType}/{contentId}")
+    fun delete(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable contentType: String,
+        @PathVariable contentId: String,
+    ): ResponseEntity<Void> {
+        service.delete(actor(currentUser), contentType, uuid(contentId))
+        return ResponseEntity.noContent().build()
+    }
 
     @GetMapping("/{contentType}/{contentId}/decisions")
     fun decisions(

@@ -12,5 +12,7 @@ interface MaterialPrerequisiteRepository : JpaRepository<MaterialPrerequisiteEnt
 
     fun findAllByPrerequisiteMaterialId(prerequisiteMaterialId: UUID): List<MaterialPrerequisiteEntity>
 
+    fun findAllByPrerequisiteMaterialIdIn(prerequisiteMaterialIds: Collection<UUID>): List<MaterialPrerequisiteEntity>
+
     fun deleteAllByMaterialId(materialId: UUID)
 }

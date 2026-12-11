@@ -43,7 +43,7 @@ class ContentTaskLoop(
 
     private val log = LoggerFactory.getLogger(javaClass)
 
-    fun run(jobId: UUID): ContentUnitEntity? {
+    fun run(jobId: UUID, completeOnSuccess: Boolean = true): ContentUnitEntity? {
         val job = jobs.findById(jobId).orElse(null) ?: return null
         // A reviewer-triggered regeneration bypasses the generation-key cache and
         // revises the existing unit in place. Clear the flag only after the model
@@ -51,22 +51,24 @@ class ContentTaskLoop(
         // cache hit on the old content.
         if (job.regenerate) {
             val request = jobService.decode(job) ?: return null
-            val revised = router.revise(job, request) ?: return router.runQueued(jobId)
+            val revised = router.revise(job, request) ?: return router.runQueued(jobId, completeOnSuccess)
             job.regenerate = false
             jobs.save(job)
             val result = finishLoop(job, request, revised)
             // The normal runQueued path completes the job; the regeneration branch
             // bypasses it, so it must record completion itself or the row stays RUNNING
-            // forever and the worker never projects the new content.
-            jobService.complete(job.id)
+            // forever and the worker never projects the new content. A worker that
+            // projects after generation passes completeOnSuccess=false and completes
+            // the job only when the projected row exists.
+            if (completeOnSuccess) jobService.complete(job.id)
             return result
         }
         // A cache hit is completed idempotently by the router; nothing to revise.
         if (units.findByGenerationKey(job.generationKey) != null) {
-            return router.runQueued(jobId)
+            return router.runQueued(jobId, completeOnSuccess)
         }
 
-        val unit = router.runQueued(jobId) ?: return null
+        val unit = router.runQueued(jobId, completeOnSuccess) ?: return null
         val request = jobService.decode(job) ?: return unit
         return finishLoop(job, request, unit)
     }

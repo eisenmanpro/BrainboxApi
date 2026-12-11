@@ -82,6 +82,7 @@ class GenerationJobService(
         job.attempts = 0
         job.nextAttemptAt = null
         job.lastError = null
+        job.dismissedAt = null
         job.maxAttempts = properties.worker.maxAttempts
         job.requestPayload = mapper.writeValueAsString(request)
         job.regenerate = forceRegenerate
@@ -98,8 +99,28 @@ class GenerationJobService(
     fun find(jobId: UUID): GenerationJobEntity? = generationJobs.findById(jobId).orElse(null)
 
     @Transactional(readOnly = true)
-    fun listRequestedBy(userId: UUID): List<GenerationJobEntity> =
+    fun listRequestedBy(userId: UUID, includeDismissed: Boolean = false): List<GenerationJobEntity> =
         generationJobs.findAllByRequestedByOrderByCreatedAtDesc(userId)
+            .filter { includeDismissed || it.dismissedAt == null }
+
+    /** Hides one generation card for its owner without deleting the audit row. */
+    @Transactional
+    fun dismiss(jobId: UUID, userId: UUID): Boolean {
+        val job = generationJobs.findById(jobId).orElse(null) ?: return false
+        if (job.requestedBy != userId) return false
+        job.dismissedAt = clock.instant()
+        generationJobs.save(job)
+        return true
+    }
+
+    /** Records that the owner adopted this generation into a working copy. */
+    @Transactional
+    fun markAdopted(jobId: UUID, kind: String) {
+        val job = generationJobs.findById(jobId).orElse(null) ?: return
+        if (job.adoptedAt == null) job.adoptedAt = clock.instant()
+        job.adoptedKind = kind.trim().uppercase().take(16)
+        generationJobs.save(job)
+    }
 
     /** Decodes the stored request; null on a blank or malformed payload. */
     fun decode(job: GenerationJobEntity): GenerationRequest? {
@@ -165,6 +186,21 @@ class GenerationJobService(
         } catch (failure: Exception) {
             log.warn("could not record generation job {} failure: {}", jobId, failure.message)
         }
+    }
+
+    /**
+     * Records a terminal failure that must not be retried (for example a
+     * deployment with no model provider). The attempt counter is exhausted so
+     * the poll surface reaches FAILED immediately.
+     */
+    @Transactional
+    fun failPermanently(jobId: UUID, error: String) {
+        val job = generationJobs.findById(jobId).orElse(null) ?: return
+        job.lastError = error.take(MAX_ERROR_CHARS)
+        job.status = STATUS_FAILED
+        job.attempts = job.maxAttempts
+        job.nextAttemptAt = null
+        generationJobs.save(job)
     }
 
     /** Returns RUNNING jobs idle for [staleSeconds] to QUEUED (attempts unchanged). */

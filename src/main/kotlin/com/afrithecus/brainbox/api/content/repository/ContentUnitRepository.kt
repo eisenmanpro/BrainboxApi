@@ -64,6 +64,8 @@ interface ContentUnitRepository : JpaRepository<ContentUnitEntity, UUID> {
     ): List<ContentUnitEntity>
 
     /** O1 summary: the machine exception queue, i.e. units still UNREVIEWED created in [from, to). */
+    fun findAllByReviewState(reviewState: String): List<ContentUnitEntity>
+
     fun countByReviewState(reviewState: String): Long
 
     fun countByReviewStateAndStatus(reviewState: String, status: String): Long

@@ -42,13 +42,26 @@ import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
 import com.afrithecus.brainbox.api.learning.model.LearningScope
 import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
 import com.afrithecus.brainbox.api.learning.repository.LearningContentRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningContentSessionRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningProgressRepository
+import com.afrithecus.brainbox.api.learning.repository.LearningViewRepository
+import com.afrithecus.brainbox.api.learning.repository.MaterialPrerequisiteRepository
+import com.afrithecus.brainbox.api.learning.repository.MaterialSeriesItemRepository
+import com.afrithecus.brainbox.api.learning.repository.MaterialShareGrantRepository
+import com.afrithecus.brainbox.api.learning.repository.MaterialVersionRepository
+import com.afrithecus.brainbox.api.learning.repository.ReadableFileRepository
+import com.afrithecus.brainbox.api.learning.repository.ReadingProgressRepository
+import com.afrithecus.brainbox.api.learning.repository.ReadingSessionRepository
 import jakarta.persistence.EntityManager
 import jakarta.persistence.Tuple
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
+import java.time.Clock
+import java.time.Duration
 import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 
 /**
@@ -76,6 +89,17 @@ class ReviewSurfaceService(
     private val exams: ExamRepository,
     private val examQuestions: ExamQuestionRepository,
     private val users: UserRepository,
+    private val readables: ReadableFileRepository,
+    private val materialVersions: MaterialVersionRepository,
+    private val seriesItems: MaterialSeriesItemRepository,
+    private val prerequisites: MaterialPrerequisiteRepository,
+    private val shareGrants: MaterialShareGrantRepository,
+    private val learningViews: LearningViewRepository,
+    private val learningProgress: LearningProgressRepository,
+    private val learningSessions: LearningContentSessionRepository,
+    private val readingProgress: ReadingProgressRepository,
+    private val readingSessions: ReadingSessionRepository,
+    private val clock: Clock,
 ) {
 
     @Transactional(readOnly = true)
@@ -88,6 +112,7 @@ class ReviewSurfaceService(
         search: String?,
         limit: Int,
         cursor: String?,
+        sort: String?,
     ): ReviewQueuePayload {
         val capped = limit.coerceIn(1, MAX_LIMIT)
         val after = cursor?.trim()?.takeIf { it.isNotEmpty() }?.let(::parseCursor)
@@ -96,49 +121,66 @@ class ReviewSurfaceService(
         val wantedGrade = grade?.trim()?.takeIf { it.isNotEmpty() }
         val wantedTaskType = taskType?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
         val wantedSearch = search?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
+        val wantedSort = normalizeSort(sort)
+        val monthStart = clock.instant()
+            .atZone(ZoneOffset.UTC)
+            .withDayOfMonth(1)
+            .toLocalDate()
+            .atStartOfDay(ZoneOffset.UTC)
+            .toInstant()
 
         val rows = mutableListOf<ReviewQueueItem>()
         rows += unitsForQueue(actor, wantedState, wantedSubject, wantedGrade, wantedTaskType, wantedSearch)
             .map { it.toQueueItem() }
 
-        // Materials and exams only enter the pending/rejected exception history.
-        // A REVIEWED state would otherwise list every legacy teacher material,
-        // because their pre-migration default is REVIEWED.
         if (wantedState == STATE_UNREVIEWED || wantedState == STATE_REJECTED) {
+            // Materials and exams enter the pending/rejected exception history.
             posts.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
                 .filter { allowedMaterial(actor, it, wantedSubject, wantedGrade, wantedTaskType, wantedSearch) }
                 .forEach { rows += it.toQueueItem() }
             exams.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
                 .filter { allowedExam(actor, it, wantedSubject, wantedGrade, wantedTaskType, wantedSearch) }
                 .forEach { rows += it.toQueueItem() }
+        } else if (wantedState == STATE_REVIEWED) {
+            // A REVIEWED state would otherwise list every legacy teacher material,
+            // because their pre-migration default is REVIEWED. Keep only rows that
+            // actually have a human/machine moderation outcome.
+            val moderatedMaterials = moderatedIds(CONTENT_TYPE_MATERIAL)
+            val moderatedExams = moderatedIds(CONTENT_TYPE_EXAM)
+            posts.findAllByReviewStateOrderByCreatedAtAsc(STATE_REVIEWED)
+                .filter { it.id in moderatedMaterials }
+                .filter { allowedMaterial(actor, it, wantedSubject, wantedGrade, wantedTaskType, wantedSearch) }
+                .forEach { rows += it.toQueueItem() }
+            exams.findAllByReviewStateOrderByCreatedAtAsc(STATE_REVIEWED)
+                .filter { it.id in moderatedExams }
+                .filter { allowedExam(actor, it, wantedSubject, wantedGrade, wantedTaskType, wantedSearch) }
+                .forEach { rows += it.toQueueItem() }
         }
 
-        val facetRows = mutableListOf<ReviewQueueItem>()
-        facetRows += unitsForQueue(actor, wantedState, null, null, null, null).map { it.toQueueItem() }
-        if (wantedState == STATE_UNREVIEWED || wantedState == STATE_REJECTED) {
-            posts.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
-                .filter { allowedMaterial(actor, it, null, null, null, null) }
-                .forEach { facetRows += it.toQueueItem() }
-            exams.findAllByReviewStateOrderByCreatedAtAsc(wantedState)
-                .filter { allowedExam(actor, it, null, null, null, null) }
-                .forEach { facetRows += it.toQueueItem() }
+        val facets = facetsFor(actor)
+        val filteredByPeriod = when (wantedSort) {
+            SORT_THIS_MONTH -> rows.filter { it.createdAt >= monthStart.toEpochMilli() }
+            SORT_EARLIER -> rows.filter { it.createdAt < monthStart.toEpochMilli() }
+            else -> rows
         }
-        val facets = ReviewQueueFacets(
-            subjects = facetRows.map { it.subject }.filter { it.isNotBlank() }.distinct().sorted(),
-            grades = facetRows.map { it.grade }.filter { it.isNotBlank() }.distinct().sorted(),
-            taskTypes = facetRows.map { it.taskType }.filter { it.isNotBlank() }.distinct().sorted(),
-        )
-        val sorted = rows
+        val comparator = compareBy<ReviewQueueItem>({ it.createdAt }, { it.contentId })
+        val descending = wantedSort != SORT_OLD
+        val sorted = filteredByPeriod
             .distinctBy { it.contentType + ":" + it.contentId }
-            .sortedWith(compareBy({ it.createdAt }, { it.contentId }))
+            .sortedWith(if (descending) comparator.reversed() else comparator)
         val remaining = if (after == null) {
             sorted
         } else {
             sorted.filter { row ->
                 val created = row.createdAt
                 val cursorMillis = after.createdAt.toEpochMilli()
-                if (created != cursorMillis) created > cursorMillis
-                else after.id == null || row.contentId > after.id.toString()
+                if (created != cursorMillis) {
+                    if (descending) created < cursorMillis else created > cursorMillis
+                } else {
+                    val id = row.contentId
+                    if (descending) after.id == null || id < after.id.toString()
+                    else after.id == null || id > after.id.toString()
+                }
             }
         }
         val page = remaining.take(capped)
@@ -151,6 +193,56 @@ class ReviewSurfaceService(
             },
             facets = facets,
         )
+    }
+
+    /**
+     * Facets are deliberately independent of the selected state so Pending,
+     * Published and Rejected always expose the same filter choices. Legacy
+     * REVIEWED materials only contribute when they have a moderation outcome.
+     */
+    private fun facetsFor(actor: UserEntity): ReviewQueueFacets {
+        val facetRows = mutableListOf<ReviewQueueItem>()
+        facetRows += unitsForQueue(actor, null, null, null, null, null).map { it.toQueueItem() }
+        val moderatedMaterials = moderatedIds(CONTENT_TYPE_MATERIAL)
+        val moderatedExams = moderatedIds(CONTENT_TYPE_EXAM)
+        posts.findAllByReviewStateOrderByCreatedAtAsc(STATE_UNREVIEWED)
+            .filter { allowedMaterial(actor, it, null, null, null, null) }
+            .forEach { facetRows += it.toQueueItem() }
+        posts.findAllByReviewStateOrderByCreatedAtAsc(STATE_REJECTED)
+            .filter { allowedMaterial(actor, it, null, null, null, null) }
+            .forEach { facetRows += it.toQueueItem() }
+        posts.findAllByReviewStateOrderByCreatedAtAsc(STATE_REVIEWED)
+            .filter { it.id in moderatedMaterials }
+            .filter { allowedMaterial(actor, it, null, null, null, null) }
+            .forEach { facetRows += it.toQueueItem() }
+        exams.findAllByReviewStateOrderByCreatedAtAsc(STATE_UNREVIEWED)
+            .filter { allowedExam(actor, it, null, null, null, null) }
+            .forEach { facetRows += it.toQueueItem() }
+        exams.findAllByReviewStateOrderByCreatedAtAsc(STATE_REJECTED)
+            .filter { allowedExam(actor, it, null, null, null, null) }
+            .forEach { facetRows += it.toQueueItem() }
+        exams.findAllByReviewStateOrderByCreatedAtAsc(STATE_REVIEWED)
+            .filter { it.id in moderatedExams }
+            .filter { allowedExam(actor, it, null, null, null, null) }
+            .forEach { facetRows += it.toQueueItem() }
+        return ReviewQueueFacets(
+            subjects = facetRows.map { it.subject }.filter { it.isNotBlank() }.distinct().sorted(),
+            grades = facetRows.map { it.grade }.filter { it.isNotBlank() }.distinct().sorted(),
+            taskTypes = facetRows.map { it.taskType }.filter { it.isNotBlank() }.distinct().sorted(),
+        )
+    }
+
+    private fun moderatedIds(contentType: String): Set<UUID> =
+        outcomes.findAllByContentTypeAndState(contentType, STATE_REVIEWED)
+            .map { it.contentId }
+            .toSet()
+
+    private fun normalizeSort(raw: String?): String {
+        val wanted = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: SORT_RECENT
+        return when (wanted) {
+            SORT_RECENT, SORT_THIS_MONTH, SORT_EARLIER, SORT_OLD -> wanted
+            else -> throw invalidArgument("sort must be recent, this_month, earlier or old")
+        }
     }
 
     /**
@@ -212,10 +304,6 @@ class ReviewSurfaceService(
             jpql.append(" AND LOWER(u.subject) = LOWER(:subject)")
             bindings["subject"] = subject
         }
-        if (grade != null) {
-            jpql.append(" AND u.gradeLevel = :grade")
-            bindings["grade"] = grade
-        }
         if (taskType != null && taskType != CONTENT_TYPE_MATERIAL && taskType != CONTENT_TYPE_EXAM) {
             jpql.append(" AND UPPER(u.taskType) = :taskType")
             bindings["taskType"] = taskType
@@ -238,7 +326,8 @@ class ReviewSurfaceService(
         val query = em.createQuery(jpql.toString(), ContentUnitEntity::class.java)
         bindings.forEach(query::setParameter)
         query.maxResults = MAX_MERGE_ROWS
-        return query.resultList
+        val results = query.resultList
+        return if (grade == null) results else results.filter { gradeMatches(it.gradeLevel, grade) }
     }
 
     private fun allowedMaterial(
@@ -399,10 +488,17 @@ class ReviewSurfaceService(
             updatedAt = post.updatedAt.toEpochMilli(),
             body = post.description,
             steps = blocks.mapIndexed { index, block ->
+                val rawContent = block.content.orEmpty()
+                val isSvg = rawContent.trimStart().startsWith("<svg")
+                val isDiagram = block.contentType.name.equals("DIAGRAM", ignoreCase = true)
                 ReviewStepPayload(
                     orderIndex = index,
                     title = block.title ?: block.contentTypeLabel ?: block.contentType.name,
-                    body = block.content,
+                    body = if (isSvg) null else block.content,
+                    figureSvg = if (isSvg) block.content else null,
+                    figureUrl = if (isDiagram && !isSvg) block.content else null,
+                    blockType = block.contentType.name,
+                    metadata = block.metadata,
                 )
             },
             questions = emptyList(),
@@ -532,6 +628,9 @@ class ReviewSurfaceService(
         actor: UserEntity,
         contentType: String,
         contentId: UUID,
+        reason: String?,
+        rating: Int?,
+        reasonTags: List<String>,
         instructions: String?,
     ): ReviewRegeneratePayload {
         val normalized = requireUnit(contentType)
@@ -540,31 +639,182 @@ class ReviewSurfaceService(
         if (unit.reviewState == STATE_REVIEWED) {
             throw conflict("Published content cannot be regenerated in place")
         }
+        val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw invalidArgument("A reason is required for regeneration")
+        if (cleanReason.length < 10) {
+            throw invalidArgument("The regeneration reason must be at least 10 characters")
+        }
+        if (rating != null && rating !in MIN_SCORE..MAX_SCORE) {
+            throw invalidArgument("rating must be between 1 and 5")
+        }
         val job = generationJobs.findAllByGenerationKeyOrderByCreatedAtAsc(unit.generationKey).lastOrNull()
             ?: throw conflict("This unit has no generation job to replay")
         val base = jobService.decode(job)
             ?: throw conflict("The original generation request is no longer readable")
-        val reviewerNote = instructions?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { "Reviewer requested regeneration: " + it.take(MAX_INSTRUCTION_CHARS) }
-        val notes = listOfNotNull(base.notes?.trim()?.takeIf { it.isNotEmpty() }, reviewerNote)
-            .joinToString("\n")
-            .takeIf { it.isNotEmpty() }
+
+        val stepRows = steps.findAllByUnitIdOrderByOrderIndexAsc(unit.id)
+        val questionRows = questions.findAllByUnitIdOrderByOrderIndexAsc(unit.id)
+        val revisionContext = revisionSnapshot(unit, stepRows, questionRows)
+
+        val ratingLine = rating?.let { "Reviewer rating: " + it + "/5" }
+        val tagLine = reasonTags.map { it.trim() }.filter { it.isNotEmpty() }
+            .takeIf { it.isNotEmpty() }?.joinToString(", ") { "[" + it + "]" }
+            ?.let { "Reason tags: " + it }
+        val instructionLine = instructions?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { "Additional guidance: " + it.take(MAX_INSTRUCTION_CHARS) }
+        val lastRejection = reviewRows.findAllByContentTypeAndContentIdOrderByCreatedAtDesc(normalized, contentId)
+            .firstOrNull { it.decision == "REJECT" }
+        val rejectionReason = lastRejection?.let { row ->
+            val tags = row.reasonTags?.let { raw ->
+                runCatching { mapper.readValue(raw, Array<String>::class.java).toList() }.getOrNull()
+            }.orEmpty()
+            listOfNotNull(
+                tags.takeIf { it.isNotEmpty() }?.joinToString(", ") { "[" + it + "]" },
+                row.comment?.trim()?.takeIf { it.isNotEmpty() },
+            ).joinToString(" ").takeIf { it.isNotBlank() }
+        }?.let { "Previous rejection reason: " + it.take(MAX_INSTRUCTION_CHARS) }
+        val notes = listOfNotNull(
+            base.notes?.trim()?.takeIf { it.isNotEmpty() },
+            "Reviewer requested regeneration.",
+            "Reason: " + cleanReason.take(MAX_INSTRUCTION_CHARS),
+            ratingLine,
+            tagLine,
+            instructionLine,
+            rejectionReason,
+        ).joinToString("\n").takeIf { it.isNotEmpty() }
         reviewRows.deleteAllByContentTypeAndContentId(normalized, contentId)
         outcomes.deleteAllByContentTypeAndContentId(normalized, contentId)
         val queued = jobService.enqueue(
-            request = base.copy(notes = notes),
+            request = base.copy(notes = notes, revisionContext = revisionContext),
             source = job.source,
-            schoolId = job.schoolId,
-            requestedBy = job.requestedBy,
+            schoolId = job.schoolId ?: actor.schoolId,
+            requestedBy = actor.id,
             batchId = job.batchId,
             forceRegenerate = true,
         )
+        if (rating != null) {
+            val feedbackRow = feedback.findByReviewerIdAndContentTypeAndContentId(actor.id, normalized, contentId)
+                ?: ContentFeedbackEntity().apply {
+                    reviewerId = actor.id
+                    this.contentType = normalized
+                    this.contentId = contentId
+                }
+            feedbackRow.score = rating
+            feedbackRow.tags = reasonTags.takeIf { it.isNotEmpty() }?.let { mapper.writeValueAsString(it) }
+            feedbackRow.comment = cleanReason
+            feedback.saveAndFlush(feedbackRow)
+        }
         return ReviewRegeneratePayload(
             jobId = queued.id.toString(),
             generationKey = queued.generationKey,
             status = queued.status,
             message = "Regeneration queued. The item stays here until the new version is generated and reviewed.",
         )
+    }
+
+    /**
+     * A bounded plain-text snapshot of the version the reviewer wants corrected.
+     * The model needs to see the actual body/steps/questions, not only the original
+     * request, when the complaint is about correctness or clarity.
+     */
+    private fun revisionSnapshot(
+        unit: ContentUnitEntity,
+        steps: List<com.afrithecus.brainbox.api.content.entity.ContentUnitStepEntity>,
+        questions: List<com.afrithecus.brainbox.api.content.entity.ContentUnitQuestionEntity>,
+    ): String = buildString {
+        appendLine("Title: " + (unit.title ?: ""))
+        appendLine("Task: " + unit.taskType + " | Subject: " + unit.subject + " | Grade: " + unit.gradeLevel)
+        unit.body?.takeIf { it.isNotBlank() }?.let { appendLine("Body:"); appendLine(it) }
+        steps.forEachIndexed { index, step ->
+            appendLine("Step " + (index + 1) + (step.title?.let { ": " + it } ?: ":"))
+            step.body?.takeIf { it.isNotBlank() }?.let { appendLine(it) }
+        }
+        questions.forEachIndexed { index, question ->
+            appendLine("Question " + (index + 1) + " (" + question.qType + "): " + question.text)
+            question.options?.takeIf { it.isNotBlank() }?.let { appendLine("Options: " + it) }
+            question.correctAnswer?.takeIf { it.isNotBlank() }?.let { appendLine("Stored answer: " + it) }
+            question.explanation?.takeIf { it.isNotBlank() }?.let { appendLine("Explanation: " + it) }
+        }
+    }.toString().take(MAX_REVISION_SNAPSHOT)
+
+    @Transactional
+    fun delete(actor: UserEntity, contentType: String, contentId: UUID) {
+        val normalized = normalizeType(contentType)
+        if (!canReviewTarget(actor, normalized, contentId)) throw notFound("review item not found")
+        deleteContent(normalized, contentId)
+    }
+
+    /** Used by the rejected-content retention sweep; authorization already happened. */
+    @Transactional
+    fun deleteAsSystem(contentType: String, contentId: UUID) {
+        deleteContent(normalizeType(contentType), contentId)
+    }
+
+    private fun deleteContent(normalized: String, contentId: UUID) {
+        when (normalized) {
+            CONTENT_TYPE_UNIT -> {
+                val unit = units.findById(contentId).orElse(null) ?: return
+                // A unit may project as a post, a readable file, a practice exam or
+                // more than one of those across re-projections; clean every shape.
+                deletePostTree(contentId)
+                deleteReadable(contentId)
+                deleteExamTree(contentId)
+                val stepRows = steps.findAllByUnitIdOrderByOrderIndexAsc(contentId)
+                if (stepRows.isNotEmpty()) steps.deleteAll(stepRows)
+                val questionRows = questions.findAllByUnitIdOrderByOrderIndexAsc(contentId)
+                if (questionRows.isNotEmpty()) questions.deleteAll(questionRows)
+                units.delete(unit)
+            }
+            CONTENT_TYPE_MATERIAL -> deletePostTree(contentId)
+            CONTENT_TYPE_EXAM -> deleteExamTree(contentId)
+            else -> throw invalidArgument("unsupported content type: " + normalized)
+        }
+        reviewRows.deleteAllByContentTypeAndContentId(normalized, contentId)
+        outcomes.deleteAllByContentTypeAndContentId(normalized, contentId)
+        feedback.deleteAllByContentTypeAndContentId(normalized, contentId)
+    }
+
+    private fun deletePostTree(postId: UUID) {
+        val post = posts.findById(postId).orElse(null) ?: return
+        val blocks = postContents.findAllByPostIdOrderByOrderIndexAsc(postId)
+        val blockIds = blocks.map { it.id }
+        if (blockIds.isNotEmpty()) {
+            val versions = materialVersions.findAllByMaterialIdIn(blockIds)
+            if (versions.isNotEmpty()) materialVersions.deleteAll(versions)
+            val series = seriesItems.findAllByMaterialIdIn(blockIds)
+            if (series.isNotEmpty()) seriesItems.deleteAll(series)
+            val prerequisiteRows = (
+                prerequisites.findAllByMaterialIdIn(blockIds) +
+                    prerequisites.findAllByPrerequisiteMaterialIdIn(blockIds)
+                ).distinctBy { it.id }
+            if (prerequisiteRows.isNotEmpty()) prerequisites.deleteAll(prerequisiteRows)
+            val grants = shareGrants.findAllByMaterialIdIn(blockIds.map(UUID::toString))
+            if (grants.isNotEmpty()) shareGrants.deleteAll(grants)
+        }
+        val views = learningViews.findAllByPostId(postId)
+        if (views.isNotEmpty()) learningViews.deleteAll(views)
+        val progress = learningProgress.findAllByPostId(postId)
+        if (progress.isNotEmpty()) learningProgress.deleteAll(progress)
+        val sessions = learningSessions.findAllByPostId(postId)
+        if (sessions.isNotEmpty()) learningSessions.deleteAll(sessions)
+        if (blocks.isNotEmpty()) postContents.deleteAll(blocks)
+        posts.delete(post)
+    }
+
+    private fun deleteReadable(fileId: UUID) {
+        val file = readables.findById(fileId).orElse(null) ?: return
+        val progress = readingProgress.findAllByFileId(fileId)
+        if (progress.isNotEmpty()) readingProgress.deleteAll(progress)
+        val sessions = readingSessions.findAllByFileId(fileId)
+        if (sessions.isNotEmpty()) readingSessions.deleteAll(sessions)
+        readables.delete(file)
+    }
+
+    private fun deleteExamTree(examId: UUID) {
+        val exam = exams.findById(examId).orElse(null) ?: return
+        val rows = examQuestions.findAllByExamIdOrderByOrderIndexAsc(examId)
+        if (rows.isNotEmpty()) examQuestions.deleteAll(rows)
+        exams.delete(exam)
     }
 
     @Transactional
@@ -792,8 +1042,13 @@ class ReviewSurfaceService(
         const val MAX_MERGE_ROWS = 5000
         const val PROVENANCE_GENERATED = "GENERATED"
         const val MAX_INSTRUCTION_CHARS = 1200
+        const val MAX_REVISION_SNAPSHOT = 12_000
         const val MAX_LIMIT = 100
         const val MIN_SCORE = 1
         const val MAX_SCORE = 5
+        const val SORT_RECENT = "recent"
+        const val SORT_THIS_MONTH = "this_month"
+        const val SORT_EARLIER = "earlier"
+        const val SORT_OLD = "old"
     }
 }

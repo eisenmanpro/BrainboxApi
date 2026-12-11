@@ -7,4 +7,6 @@ import java.util.UUID
 interface ReadingSessionRepository : JpaRepository<ReadingSessionEntity, UUID> {
 
     fun findAllByUserIdAndFileIdOrderByStartTimeDesc(userId: UUID, fileId: UUID): List<ReadingSessionEntity>
+
+    fun findAllByFileId(fileId: UUID): List<ReadingSessionEntity>
 }

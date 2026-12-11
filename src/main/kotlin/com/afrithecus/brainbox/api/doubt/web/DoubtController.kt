@@ -26,17 +26,21 @@ class DoubtController(
 
     @GetMapping("/questions")
     fun list(
-        @AuthenticationPrincipal currentUser: CurrentUser?,
+        @AuthenticationPrincipal currentUser: CurrentUser,
         @RequestParam(required = false) subject: String?,
+        @RequestParam(required = false) gradeLevel: String?,
+        @RequestParam(required = false) schoolId: String?,
         @RequestParam(required = false) search: String?,
         @RequestParam(required = false) sort: String?,
-    ): List<DoubtQuestionPayload> = service.list(currentUser?.userId, subject, search, sort)
+        @RequestParam(required = false) filter: String?,
+    ): List<DoubtQuestionPayload> =
+        service.list(user(currentUser), subject, gradeLevel, schoolId, search, sort, filter)
 
     @GetMapping("/questions/{questionId}")
     fun detail(
-        @AuthenticationPrincipal currentUser: CurrentUser?,
+        @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable questionId: String,
-    ): DoubtQuestionPayload = service.detail(currentUser?.userId, questionId)
+    ): DoubtQuestionPayload = service.detail(user(currentUser), questionId)
 
     @PostMapping("/questions")
     fun ask(
@@ -52,9 +56,17 @@ class DoubtController(
 
     @GetMapping("/questions/{questionId}/answers")
     fun answers(
-        @AuthenticationPrincipal currentUser: CurrentUser?,
+        @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable questionId: String,
-    ): List<DoubtAnswerPayload> = service.answers(currentUser?.userId, questionId)
+    ): List<DoubtAnswerPayload> = service.answers(user(currentUser), questionId)
+
+    /** Teacher moderation: freeze/unfreeze with a required reason when freezing. */
+    @PostMapping("/questions/{questionId}/freeze")
+    fun freeze(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable questionId: String,
+        @Valid @RequestBody request: DoubtFreezeRequest,
+    ): DoubtQuestionPayload = service.setFrozen(user(currentUser), questionId, request)
 
     @PostMapping("/questions/{questionId}/answers")
     fun postAnswer(

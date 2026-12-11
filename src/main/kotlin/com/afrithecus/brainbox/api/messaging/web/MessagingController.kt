@@ -10,9 +10,11 @@ import jakarta.validation.Valid
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.annotation.AuthenticationPrincipal
+import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
+import org.springframework.web.bind.annotation.PutMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
@@ -111,6 +113,28 @@ class MessagingController(
         @RequestBody body: MessageFlagRequest,
     ): ResponseEntity<Void> {
         service.setFlagged(user(currentUser), messageId, body.flagged)
+        return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
+    }
+
+    /** Edit a message the caller sent; both fan-out copies carry the new body. */
+    @PutMapping("/{messageId}")
+    fun edit(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable messageId: String,
+        @Valid @RequestBody request: EditMessageRequest,
+    ): MessagePayload = service.editMessage(user(currentUser), messageId, request.body)
+
+    /**
+     * Delete one copy (`scope=me`) or the whole send (`scope=everyone`, sender only).
+     * The default is `everyone` for older clients.
+     */
+    @DeleteMapping("/{messageId}")
+    fun delete(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable messageId: String,
+        @RequestParam(required = false, defaultValue = "everyone") scope: String,
+    ): ResponseEntity<Void> {
+        service.deleteMessage(user(currentUser), messageId, scope)
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
     }
 

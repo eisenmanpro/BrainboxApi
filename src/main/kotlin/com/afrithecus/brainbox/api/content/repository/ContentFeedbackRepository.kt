@@ -11,4 +11,6 @@ interface ContentFeedbackRepository : JpaRepository<ContentFeedbackEntity, UUID>
         contentType: String,
         contentId: UUID,
     ): ContentFeedbackEntity?
+
+    fun deleteAllByContentTypeAndContentId(contentType: String, contentId: UUID)
 }

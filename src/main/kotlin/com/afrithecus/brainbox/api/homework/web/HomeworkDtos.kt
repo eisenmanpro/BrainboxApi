@@ -49,7 +49,7 @@ data class HomeworkUpsertRequest(
     val questions: List<HomeworkQuestionRequest>? = null,
     val gradingMode: String? = null,
     val isPracticePaperUnlocked: Boolean = false,
-    @field:Size(max = 64)
+    @field:Size(max = 80)
     val relatedPaperCode: String? = null,
     @field:Size(max = 64)
     val relatedDocumentId: String? = null,

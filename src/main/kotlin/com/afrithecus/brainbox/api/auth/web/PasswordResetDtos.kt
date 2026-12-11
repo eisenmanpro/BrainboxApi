@@ -22,6 +22,8 @@ data class VerifyOtpPayload(
     val resetToken: String? = null,
     /** The masked email on the account, so a user who forgot it can recognise the inbox. */
     val maskedEmail: String? = null,
+    /** The masked phone when the code went by SMS (learners have no email). */
+    val maskedPhone: String? = null,
 )
 
 data class ResetPasswordRequest(

@@ -6,9 +6,11 @@ import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.access.prepost.PreAuthorize
 import org.springframework.security.core.annotation.AuthenticationPrincipal
+import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
+import org.springframework.web.bind.annotation.PutMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
@@ -54,6 +56,25 @@ class ParentClassChatController(private val service: ClassChatService) {
         isAnnouncement,
         clientMessageId,
     )
+
+    @PutMapping("/group/{groupId}/messages/{messageId}")
+    fun editMessage(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable groupId: String,
+        @PathVariable messageId: String,
+        @RequestParam text: String,
+    ): ClassGroupMessagePayload = service.editMessage(current, groupId, messageId, text)
+
+    @DeleteMapping("/group/{groupId}/messages/{messageId}")
+    fun deleteMessage(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable groupId: String,
+        @PathVariable messageId: String,
+        @RequestParam(required = false, defaultValue = "everyone") scope: String,
+    ): ResponseEntity<Void> {
+        service.deleteMessage(current, groupId, messageId, scope)
+        return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
+    }
 
     @PostMapping("/group/{groupId}/attachments")
     fun uploadAttachment(

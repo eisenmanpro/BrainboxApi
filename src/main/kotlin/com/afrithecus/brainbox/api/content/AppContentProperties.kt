@@ -124,5 +124,7 @@ data class AppContentProperties(
      */
     data class Retention(
         val captureDays: Long = 90,
+        /** Rejected review content is hidden immediately and purged after this many days. */
+        val rejectedDays: Long = 7,
     )
 }

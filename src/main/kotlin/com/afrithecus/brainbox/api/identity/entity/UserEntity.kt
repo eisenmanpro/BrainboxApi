@@ -85,6 +85,14 @@ class UserEntity : BaseEntity() {
     @Column(name = "credential_kind", nullable = false, length = 16)
     var credentialKind: String = "PASSWORD"
 
+    /**
+     * A school-generated temporary PIN must be replaced at the next sign-in. The account
+     * can authenticate and read /auth/me, but every data route is gated until the PIN is
+     * changed. Self-service reset clears it because the user chose the new credential.
+     */
+    @Column(name = "must_change_credential", nullable = false)
+    var mustChangeCredential: Boolean = false
+
     @Column(name = "last_login")
     var lastLogin: Instant? = null
 

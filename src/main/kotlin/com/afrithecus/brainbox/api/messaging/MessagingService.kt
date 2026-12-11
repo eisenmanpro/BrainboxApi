@@ -259,6 +259,48 @@ class MessagingService(
         }
     }
 
+    /** Edit a sent message; the recipient's inbox copy follows the same edit. */
+    @Transactional
+    fun editMessage(user: UserEntity, messageIdRaw: String, bodyRaw: String): MessagePayload {
+        val message = ownCopy(user, messageIdRaw)
+        if (message.folder != Folder.sent || message.senderId != user.id) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "Only the sender can edit this message")
+        }
+        val body = bodyRaw.trim()
+        if (body.isEmpty()) throw invalidArgument("Message body is required")
+        val now = clock.instant()
+        messageRepository.findAllByMsgGroup(message.msgGroup)
+            .filter { it.senderId == user.id }
+            .forEach { row ->
+                row.body = body
+                row.editedAt = now
+                messageRepository.save(row)
+            }
+        message.body = body
+        message.editedAt = now
+        return toPayload(message)
+    }
+
+    /**
+     * Delete one copy (`me`) or the whole send (`everyone`). Only the sender can
+     * remove the copy the recipient holds, so one participant can never erase the
+     * other's inbox without being the author.
+     */
+    @Transactional
+    fun deleteMessage(user: UserEntity, messageIdRaw: String, scopeRaw: String) {
+        val message = ownCopy(user, messageIdRaw)
+        when (scopeRaw.trim().lowercase()) {
+            "me" -> messageRepository.delete(message)
+            "everyone" -> {
+                if (message.folder != Folder.sent || message.senderId != user.id) {
+                    throw ApiException(ApiErrorCode.FORBIDDEN, "Only the sender can delete this message for everyone")
+                }
+                messageRepository.deleteAllByMsgGroup(message.msgGroup)
+            }
+            else -> throw invalidArgument("scope must be me or everyone")
+        }
+    }
+
     /**
      * A message has two rows: the sender's SENT copy and the recipient's INBOX copy. State
      * endpoints may only touch a row the caller actually owns, so archiving a conversation on
@@ -684,6 +726,9 @@ class MessagingService(
                         AttachmentPayload(
                             name = item.get("name")?.asString(),
                             url = item.get("url")?.asString(),
+                            type = item.get("type")?.asString(),
+                            fileName = item.get("fileName")?.asString(),
+                            fileSize = item.get("fileSize")?.longValue(),
                         )
                     }
                 } else emptyList()
@@ -703,5 +748,6 @@ class MessagingService(
         category = row.category,
         isPriority = row.isPriority,
         relatedMaterialId = row.relatedMaterialId,
+        editedAt = row.editedAt?.toEpochMilli(),
     )
 }

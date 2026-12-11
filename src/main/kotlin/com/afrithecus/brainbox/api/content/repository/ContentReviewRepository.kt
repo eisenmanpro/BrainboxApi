@@ -19,5 +19,10 @@ interface ContentReviewRepository : JpaRepository<ContentReviewEntity, UUID> {
         contentVersion: Int,
     ): List<ContentReviewEntity>
 
+    fun findAllByContentTypeAndContentIdOrderByCreatedAtDesc(
+        contentType: String,
+        contentId: UUID,
+    ): List<ContentReviewEntity>
+
     fun deleteAllByContentTypeAndContentId(contentType: String, contentId: UUID)
 }

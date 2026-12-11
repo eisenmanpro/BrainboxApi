@@ -1,14 +1,16 @@
 package com.afrithecus.brainbox.api.identity.admin
 
+import com.afrithecus.brainbox.api.classes.ClassLearnerCountService
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.common.error.conflict
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.identity.AuditLogService
-import com.afrithecus.brainbox.api.identity.TeacherCodeGenerator
+import com.afrithecus.brainbox.api.identity.LearnerEnrollmentService
+import com.afrithecus.brainbox.api.identity.TeacherCodeService
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
-import com.afrithecus.brainbox.api.identity.entity.TeacherCodeEntity
 import com.afrithecus.brainbox.api.identity.entity.TeacherProfileEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.AccountStatus
@@ -53,7 +55,10 @@ class IdentityAdminService(
     private val userRepository: UserRepository,
     private val schoolRepository: SchoolRepository,
     private val teacherCodeRepository: TeacherCodeRepository,
-    private val teacherCodeGenerator: TeacherCodeGenerator,
+    private val teacherCodes: TeacherCodeService,
+    private val classes: TeacherClassRepository,
+    private val learnerCounts: ClassLearnerCountService,
+    private val enrollment: LearnerEnrollmentService,
     private val teacherProfileRepository: TeacherProfileRepository,
     private val auditLogService: AuditLogService,
     private val subscriptionService: SubscriptionService,
@@ -252,16 +257,9 @@ class IdentityAdminService(
             }
         )
 
-        val code = teacherCodeGenerator.generate()
-        teacherCodeRepository.save(
-            TeacherCodeEntity().apply {
-                this.code = code
-                teacherUserId = teacher.id
-                this.schoolId = school.id
-                active = true
-            }
-        )
-        return toTeacherPayload(teacher, code)
+        // A normal teacher starts without a Class Teacher Code. TeacherCodeService issues one
+        // when this school assigns the teacher an owned class.
+        return toTeacherPayload(teacher, null)
     }
 
     @Transactional(readOnly = true)
@@ -290,10 +288,18 @@ class IdentityAdminService(
         if (teacher.role != Role.TEACHER || teacher.schoolId != school.id) {
             throw ApiException(ApiErrorCode.NOT_FOUND, "Teacher not found in this school")
         }
-        teacherCodeRepository.findByTeacherUserIdAndActiveTrue(teacher.id)?.let { code ->
-            code.active = false
-            teacherCodeRepository.save(code)
+        // A teacher cannot be detached while they still hold a class with learners: the class
+        // would be left without a class teacher. The admin must reassign the class first.
+        val owned = classes.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(teacher.id)
+        owned.firstOrNull { learnerCounts.count(it.id) > 0 }?.let {
+            throw conflict("This teacher's class " + it.name + " still has learners. Reassign the class before removing the teacher.")
         }
+        owned.forEach { clazz ->
+            clazz.teacherUserId = null
+            classes.save(clazz)
+            enrollment.syncClassOwner(clazz.id, null)
+        }
+        teacherCodes.deactivate(teacher.id)
         teacherProfileRepository.findByUserId(teacher.id)?.let { profile ->
             teacherProfileRepository.delete(profile)
         }

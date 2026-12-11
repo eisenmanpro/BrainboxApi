@@ -10,6 +10,16 @@ import jakarta.validation.constraints.Size
 data class AttachmentPayload(
     val name: String? = null,
     val url: String? = null,
+    /** IMAGE / PDF / AUDIO / LINK / FILE; old rows omit it and the client infers. */
+    val type: String? = null,
+    val fileName: String? = null,
+    val fileSize: Long? = null,
+)
+
+/** Body of a sender's message edit. */
+data class EditMessageRequest(
+    @field:Size(max = 5000)
+    val body: String = "",
 )
 
 data class SendMessageRequest(
@@ -90,6 +100,8 @@ data class MessagePayload(
     val isPriority: Boolean = false,
     /** A learning material shared with this message, if any. */
     val relatedMaterialId: String? = null,
+    /** Epoch millis of the sender's last edit; null when never edited. */
+    val editedAt: Long? = null,
 )
 
 /** Archive state for one message copy the caller owns. */

@@ -2,6 +2,7 @@ package com.afrithecus.brainbox.api.classes.web
 
 import com.afrithecus.brainbox.api.classes.ClassService
 import com.afrithecus.brainbox.api.classes.LearnerProvisioningService
+import com.afrithecus.brainbox.api.identity.LearnerCredentialResetService
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.common.error.notFound
@@ -27,6 +28,7 @@ import org.springframework.web.bind.annotation.RestController
 class TeacherClassesController(
     private val service: ClassService,
     private val provisioning: LearnerProvisioningService,
+    private val credentialReset: LearnerCredentialResetService,
     private val userRepository: UserRepository,
 ) {
     private fun teacher(current: CurrentUser) =
@@ -72,6 +74,18 @@ class TeacherClassesController(
         service.removeStudent(teacher(currentUser), classId, studentId)
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
     }
+
+    /**
+     * Issues a one-time temporary PIN for a learner in this class. The learner must change it
+     * at the next sign-in; every existing session is revoked. The response is the only place
+     * the PIN is ever returned.
+     */
+    @PostMapping("/{classId}/students/{studentId}/reset-pin")
+    fun resetStudentPin(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable classId: String,
+        @PathVariable studentId: String,
+    ): LearnerPinResetPayload = credentialReset.resetForClass(currentUser, classId, studentId)
 
     /**
      * Provisions a pupil who has no smartphone as a roster-only learner, so the

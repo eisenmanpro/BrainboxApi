@@ -7,6 +7,8 @@ import com.afrithecus.brainbox.api.auth.web.TeacherInfoUpdateRequest
 import com.afrithecus.brainbox.api.auth.web.TeacherSignupRequest
 import com.afrithecus.brainbox.api.auth.web.TeacherSignupResponse
 import com.afrithecus.brainbox.api.auth.web.TeacherTransferRequest
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.identity.entity.SchoolConfigEntity
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
@@ -45,6 +47,7 @@ class TeacherAuthWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val schoolRepository: SchoolRepository,
     @Autowired private val schoolConfigRepository: SchoolConfigRepository,
+    @Autowired private val classRepository: TeacherClassRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
     @Autowired private val sender: CapturingEmailSender,
 ) {
@@ -63,6 +66,8 @@ class TeacherAuthWebTests(
                 classes = """[{"name":"Grade 4 East","gradeLevel":"Grade 4"},{"name":"Grade 5 West","gradeLevel":"Grade 5"},{"name":"Grade 6 North","gradeLevel":"Grade 6"},{"name":"Grade 6 South","gradeLevel":"Grade 6"}]"""
             }
         )
+        // Normal teacher signup is allowed only after the school has one approved ICT admin.
+        user(Role.TEACHER, "School Admin", "0755200000", SubRole.ICT_ADMIN)
     }
 
     private fun user(role: Role, name: String, phone: String, subRole: SubRole? = null, schoolId: UUID? = null): UserEntity {
@@ -117,7 +122,7 @@ class TeacherAuthWebTests(
     )
 
     @Test
-    fun `teacher signup issues a pending CTC that only works after email and school approval`() {
+    fun `teacher signup creates a normal teacher with no CTC and needs school approval`() {
         val signup = teacherSignup(
             TeacherSignupRequest(
                 name = "New Teacher",
@@ -125,24 +130,19 @@ class TeacherAuthWebTests(
                 password = "password123",
                 email = "new.teacher@brainbox.test",
                 schoolId = school.id.toString(),
-                subRole = "CTEACHER",
+                subRole = "TEACHER",
                 grades = listOf("Grade 4"),
-                className = "Grade 4 East",
                 subjects = listOf("Mathematics"),
                 tscNumber = "TSC-1",
             )
         )
-        check(signup.success && signup.ctc.isNotBlank() && signup.ctcShareText.contains(signup.ctc))
+        check(signup.success)
+        check(signup.ctc == null && signup.ctcShareText == null) { "a normal teacher has no student-usable code" }
+        check(signup.user.teacherCode == null)
         check(signup.sessionToken == null) { "an unverified signup must not get a session" }
         check(signup.emailVerificationRequired)
         check(signup.user.verificationStatus == "PENDING_VERIFICATION") { "got " + signup.user.verificationStatus }
-        check(signup.user.teacherCode == signup.ctc)
-        check(signup.user.className == "Grade 4 East")
-        check(signup.user.teacherSubRole == "CTEACHER")
-
-        // The code exists so it can be shared after approval, but it must not work while pending.
-        val pending = validateCtc(signup.ctc)
-        check(!pending.isValid && pending.message!!.contains("awaiting approval")) { "got " + pending.message }
+        check(signup.user.teacherSubRole == "TEACHER")
 
         val verified = verifyEmail("new.teacher@brainbox.test")
         check(verified.sessionToken != null)
@@ -152,12 +152,9 @@ class TeacherAuthWebTests(
         ).andExpect(status().isForbidden).andReturn().response.contentAsString
         check(blocked.contains("ACCOUNT_PENDING")) { "got " + blocked }
 
-        // The school's ICT admin approves; the code becomes usable.
         val admin = user(Role.TEACHER, "ICT Admin", "0755200098", SubRole.ICT_ADMIN)
         mockMvc.perform(post("/auth/teachers/" + signup.user.id + "/approve").header("Authorization", auth(token(admin.phoneNumber!!))))
             .andExpect(status().isOk)
-        val approved = validateCtc(signup.ctc)
-        check(approved.isValid && approved.teacherName == "New Teacher" && approved.className == "Grade 4 East")
 
         // Duplicate phone and duplicate email are rejected.
         mockMvc.perform(
@@ -179,8 +176,80 @@ class TeacherAuthWebTests(
     }
 
     @Test
+    fun `teacher signup is refused until the school has an approved ICT admin`() {
+        // A fresh school with no admin at all.
+        val fresh = schoolRepository.save(SchoolEntity().apply { name = "Fresh School"; isActive = true })
+        schoolConfigRepository.save(
+            SchoolConfigEntity().apply {
+                schoolId = fresh.id
+                schoolName = fresh.name
+                classes = """[{"name":"Grade 4 East","gradeLevel":"Grade 4"}]"""
+            }
+        )
+        val body = mockMvc.perform(
+            post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
+                .content(
+                    objectMapper.writeValueAsString(
+                        TeacherSignupRequest(
+                            name = "Blocked Teacher",
+                            phoneNumber = "0755200020",
+                            password = "password123",
+                            email = "blocked.teacher@brainbox.test",
+                            schoolId = fresh.id.toString(),
+                            subRole = "TEACHER",
+                            grades = listOf("Grade 4"),
+                        )
+                    )
+                )
+        ).andExpect(status().isForbidden).andReturn().response.contentAsString
+        check(body.contains("approved ICT Admin")) { "got " + body }
+    }
+
+    @Test
+    fun `public signup cannot choose class teacher or coordinator`() {
+        TeacherSignupRequest(
+            name = "Class Teacher",
+            phoneNumber = "0755200021",
+            password = "password123",
+            email = "class.teacher@brainbox.test",
+            schoolId = school.id.toString(),
+            subRole = "CTEACHER",
+            grades = listOf("Grade 4"),
+            className = "Grade 4 East",
+        ).let { request ->
+            mockMvc.perform(
+                post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(request))
+            ).andExpect(status().isBadRequest)
+        }
+        TeacherSignupRequest(
+            name = "Coordinator",
+            phoneNumber = "0755200022",
+            password = "password123",
+            email = "coordinator@brainbox.test",
+            schoolId = school.id.toString(),
+            subRole = "GRADE_COORDINATOR",
+            grades = listOf("Grade 4"),
+            className = "Grade 4 East",
+        ).let { request ->
+            mockMvc.perform(
+                post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
+                    .content(objectMapper.writeValueAsString(request))
+            ).andExpect(status().isBadRequest)
+        }
+    }
+
+    @Test
     fun `CTC rotates, freezes and unfreezes`() {
-        user(Role.TEACHER, "Ctc Teacher", "0755200002", SubRole.CTEACHER)
+        val teacher = user(Role.TEACHER, "Ctc Teacher", "0755200002", SubRole.CTEACHER)
+        classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            schoolId = school.id
+            name = "Grade 4 East"
+            gradeLevel = "Grade 4"
+            subject = "Mathematics"
+            isActive = true
+        })
         val t = token("0755200002")
         val rotated = objectMapper.readValue(
             mockMvc.perform(post("/auth/rotate-ctc").header("Authorization", auth(t)))
@@ -263,7 +332,7 @@ class TeacherAuthWebTests(
             AuthResponse::class.java,
         )
         check(transferred.user.schoolId == otherSchool.id.toString())
-        check(transferred.user.teacherCode != null)
+        check(transferred.user.teacherCode == null) { "a normal teacher has no CTC to move" }
 
         // A plain teacher may not make decisions.
         val plain = user(Role.TEACHER, "Plain Teacher", "0755200006")
@@ -274,6 +343,14 @@ class TeacherAuthWebTests(
     @Test
     fun `class teacher approves and rejects their own students`() {
         val teacher = user(Role.TEACHER, "Class Teacher", "0755200007", SubRole.CTEACHER)
+        classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            schoolId = school.id
+            name = "Grade 4 East"
+            gradeLevel = "Grade 4"
+            subject = "Mathematics"
+            isActive = true
+        })
         val teacherToken = token("0755200007")
         val code = objectMapper.readValue(
             mockMvc.perform(post("/auth/rotate-ctc").header("Authorization", auth(teacherToken)))
@@ -359,132 +436,5 @@ class TeacherAuthWebTests(
             post("/auth/login/phone").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"phoneNumber\":\"0755200010\",\"password\":\"password123\"}")
         ).andExpect(status().isOk)
-    }
-    @Test
-    fun `a coordinator is a class teacher of one grade class and a grade has only one`() {
-        // A coordinator is a class teacher with grade-wide duties: one grade and one catalogue class.
-        val coordinator = teacherSignup(
-            TeacherSignupRequest(
-                name = "Coordinator One",
-                phoneNumber = "0755200030",
-                password = "password123",
-                email = "coord.one@brainbox.test",
-                schoolId = school.id.toString(),
-                subRole = "GRADE_COORDINATOR",
-                grades = listOf("Grade 6"),
-                className = "Grade 6 North",
-                subjects = listOf("Mathematics", "Science"),
-            )
-        )
-        check(coordinator.user.teacherSubRole == "GRADE_COORDINATOR")
-        check(coordinator.user.gradeLevel == "Grade 6") { "got " + coordinator.user.gradeLevel }
-        check(coordinator.user.className == "Grade 6 North") { "a coordinator is a class teacher, so their class must be visible" }
-
-        // No class is refused: the role owns a class just like a class teacher.
-        mockMvc.perform(
-            post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
-                .content(
-                    objectMapper.writeValueAsString(
-                        TeacherSignupRequest(
-                            name = "Coordinator No Class",
-                            phoneNumber = "0755200031",
-                            password = "password123",
-                            email = "coord.noclass@brainbox.test",
-                            schoolId = school.id.toString(),
-                            subRole = "GRADE_COORDINATOR",
-                            grades = listOf("Grade 6"),
-                        )
-                    )
-                )
-        ).andExpect(status().isBadRequest)
-
-        // Several grades are refused: a coordinator coordinates exactly one grade.
-        mockMvc.perform(
-            post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
-                .content(
-                    objectMapper.writeValueAsString(
-                        TeacherSignupRequest(
-                            name = "Coordinator Many Grades",
-                            phoneNumber = "0755200032",
-                            password = "password123",
-                            email = "coord.many@brainbox.test",
-                            schoolId = school.id.toString(),
-                            subRole = "GRADE_COORDINATOR",
-                            grades = listOf("Grade 5", "Grade 6"),
-                            className = "Grade 6 South",
-                        )
-                    )
-                )
-        ).andExpect(status().isBadRequest)
-
-        // The same grade cannot have a second coordinator, and the server says why.
-        val duplicate = mockMvc.perform(
-            post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
-                .content(
-                    objectMapper.writeValueAsString(
-                        TeacherSignupRequest(
-                            name = "Coordinator Duplicate",
-                            phoneNumber = "0755200033",
-                            password = "password123",
-                            email = "coord.duplicate@brainbox.test",
-                            schoolId = school.id.toString(),
-                            subRole = "GRADE_COORDINATOR",
-                            grades = listOf("Grade 6"),
-                            className = "Grade 6 South",
-                        )
-                    )
-                )
-        ).andExpect(status().isConflict).andReturn().response.contentAsString
-        check(duplicate.contains("contact your school admin")) { "got " + duplicate }
-
-        // A different grade still has its own, free coordinator slot.
-        val otherGrade = teacherSignup(
-            TeacherSignupRequest(
-                name = "Coordinator Five",
-                phoneNumber = "0755200034",
-                password = "password123",
-                email = "coord.five@brainbox.test",
-                schoolId = school.id.toString(),
-                subRole = "GRADE_COORDINATOR",
-                grades = listOf("Grade 5"),
-                className = "Grade 5 West",
-            )
-        )
-        check(otherGrade.user.gradeLevel == "Grade 5")
-    }
-
-    @Test
-    fun `rejecting a coordinator frees their grade for a replacement`() {
-        val first = teacherSignup(
-            TeacherSignupRequest(
-                name = "Rejected Coordinator",
-                phoneNumber = "0755200040",
-                password = "password123",
-                email = "coord.rejected@brainbox.test",
-                schoolId = school.id.toString(),
-                subRole = "GRADE_COORDINATOR",
-                grades = listOf("Grade 4"),
-                className = "Grade 4 East",
-            )
-        )
-        val admin = user(Role.TEACHER, "ICT Admin", "0755200041", SubRole.ICT_ADMIN)
-        mockMvc.perform(
-            post("/auth/teachers/" + first.user.id + "/reject").header("Authorization", auth(token(admin.phoneNumber!!)))
-        ).andExpect(status().isOk)
-
-        // A rejected account is inactive, so the grade is available again.
-        val replacement = teacherSignup(
-            TeacherSignupRequest(
-                name = "Replacement Coordinator",
-                phoneNumber = "0755200042",
-                password = "password123",
-                email = "coord.replacement@brainbox.test",
-                schoolId = school.id.toString(),
-                subRole = "GRADE_COORDINATOR",
-                grades = listOf("Grade 4"),
-                className = "Grade 4 East",
-            )
-        )
-        check(replacement.user.gradeLevel == "Grade 4")
     }
 }

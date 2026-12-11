@@ -8,7 +8,8 @@ signup, or a client-side account switch.
 
 - One `users` row per person. A `STUDENT` account is its own guardian context: the guardian surfaces
   (`/parent/**`) resolve the learner's own row.
-- `POST /auth/signup` accepts **STUDENT** and **TEACHER** only. `PARENT` and `ADMIN` are refused; school
+- `POST /auth/signup` accepts **STUDENT** only. Staff use `POST /auth/signup/teacher` (email
+  verification + approved-admin gate); `PARENT` and `ADMIN` are refused; school
   administrators are created by the platform console.
 - A legacy `PARENT` row is an **alias** during the transition. It can still be created by the console and linked to
   a learner, and it keeps access to the guardian surfaces, but nothing may create a new one by signup.

@@ -61,6 +61,18 @@ class EmailVerificationWebTests(
                 classes = """[{"name":"Grade 4 East","gradeLevel":"Grade 4"},{"name":"Grade 5 West","gradeLevel":"Grade 5"}]"""
             }
         )
+        // Teacher signup is allowed only after the school has an approved ICT admin.
+        val admin = UserEntity()
+        admin.phoneNumber = "0755300000"
+        admin.email = "school.admin@brainbox.test"
+        admin.passwordHash = passwordEncoder.encode("password123") ?: error("encode")
+        admin.name = "School Admin"
+        admin.role = Role.TEACHER
+        admin.subRole = SubRole.ICT_ADMIN
+        admin.schoolId = school.id
+        admin.isActive = true
+        admin.isVerified = true
+        userRepository.save(admin)
     }
 
     private fun request(
@@ -151,7 +163,7 @@ class EmailVerificationWebTests(
     }
 
     @Test
-    fun `signup requires a school and a configured grade and class`() {
+    fun `signup requires a school and a configured grade, and class roles are not public`() {
         // No school: refused before anything is created.
         mockMvc.perform(
             post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
@@ -162,7 +174,7 @@ class EmailVerificationWebTests(
                 )
         ).andExpect(status().isBadRequest)
 
-        // Class teacher with a class that is not in the school catalogue.
+        // Class teacher is an admin assignment, not a public signup choice.
         mockMvc.perform(
             post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
                 .content(
@@ -192,35 +204,19 @@ class EmailVerificationWebTests(
                 )
         ).andExpect(status().isBadRequest)
 
-        // The valid class-teacher shape is accepted.
-        val ok = signup(request("ok.t@brainbox.test", "0755300005", "CTEACHER", listOf("Grade 4"), "Grade 4 East"))
-        check(ok.user.teacherSubRole == "CTEACHER")
-        check(ok.user.className == "Grade 4 East")
+        // The valid teacher shape is accepted and carries no CTC.
+        val ok = signup(request("ok.t@brainbox.test", "0755300005", "TEACHER", listOf("Grade 4"), ""))
+        check(ok.user.teacherSubRole == "TEACHER")
+        check(ok.ctc == null)
     }
 
     @Test
-    fun `a second ICT admin and a closed school are refused with the server message`() {
-        val first = UserEntity()
-        first.phoneNumber = "0755300010"
-        first.email = "ict@brainbox.test"
-        first.passwordHash = passwordEncoder.encode("password123") ?: error("encode")
-        first.name = "ICT Admin"
-        first.role = Role.TEACHER
-        first.subRole = SubRole.ICT_ADMIN
-        first.schoolId = school.id
-        first.isActive = true
-        first.isVerified = true
-        userRepository.save(first)
-
-        val secondAdmin = mockMvc.perform(
-            post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
-                .content(
-                    objectMapper.writeValueAsString(
-                        request("second.admin@brainbox.test", "0755300011", "ICT_ADMIN", emptyList(), "")
-                    )
-                )
-        ).andExpect(status().isForbidden).andReturn().response.contentAsString
-        check(secondAdmin.contains("already has an ICT admin")) { "got " + secondAdmin }
+    fun `a later ICT admin is pending and a closed school is refused`() {
+        // A second ICT admin may self-signup; the existing approved admin decides the account.
+        val second = signup(request("second.admin@brainbox.test", "0755300011", "ICT_ADMIN", emptyList(), ""))
+        check(second.user.teacherSubRole == "ICT_ADMIN")
+        check(second.user.verificationStatus == "PENDING_VERIFICATION")
+        check(second.ctc == null)
 
         settingsRepository.saveAndFlush(SchoolSystemSettingsEntity().apply {
             schoolId = school.id
@@ -277,23 +273,12 @@ class EmailVerificationWebTests(
     }
 
     @Test
-    fun `the first ICT admin of a school can sign up but a school with no catalogue cannot take a class teacher`() {
+    fun `the first ICT admin of a school can sign up and stays pending`() {
         val admin = signup(request("first.admin@brainbox.test", "0755300040", "ICT_ADMIN", emptyList(), ""))
         check(admin.user.teacherSubRole == "ICT_ADMIN")
+        check(admin.user.verificationStatus == "PENDING_VERIFICATION")
         check(admin.emailVerificationRequired && admin.sessionToken == null)
-
-        val bare = schoolRepository.save(SchoolEntity().apply { name = "Bare School"; isActive = true })
-        val response = mockMvc.perform(
-            post("/auth/signup/teacher").contentType(MediaType.APPLICATION_JSON)
-                .content(
-                    objectMapper.writeValueAsString(
-                        request("bare.t@brainbox.test", "0755300041", "CTEACHER", listOf("Grade 4"), "Grade 4 East")
-                            .copy(schoolId = bare.id.toString())
-                    )
-                )
-        ).andReturn().response
-        check(response.status == 400) { "got " + response.status + " " + response.contentAsString }
-        check(response.contentAsString.contains("not set up")) { "got " + response.contentAsString }
+        check(admin.ctc == null)
     }
 
     @Test

@@ -86,6 +86,10 @@ class MessageEntity {
     @Column(name = "related_material_id", length = 36)
     var relatedMaterialId: String? = null
 
+    /** Set when the sender edits the message; both fan-out copies carry the same edit. */
+    @Column(name = "edited_at")
+    var editedAt: Instant? = null
+
     @Column(name = "created_at", nullable = false, updatable = false)
     var createdAt: Instant = Instant.now()
 }

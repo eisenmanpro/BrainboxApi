@@ -18,11 +18,20 @@ data class AskQuestionRequest(
     @field:NotBlank
     val subject: String,
     val tags: List<String>? = null,
+    /** Stable id for one ask attempt, so a replay after a lost response is idempotent. */
+    @field:Size(max = 64)
+    val clientQuestionId: String? = null,
 )
 
 data class AnswerRequest(
     @field:NotBlank
     val body: String,
+)
+
+/** Teacher moderation payload: [reason] is required when freezing. */
+data class DoubtFreezeRequest(
+    val frozen: Boolean,
+    val reason: String? = null,
 )
 
 data class DoubtQuestionPayload(
@@ -43,6 +52,14 @@ data class DoubtQuestionPayload(
     val acceptedAnswerId: String? = null,
     val currentUserVote: Int = 0,
     val isBookmarked: Boolean = false,
+    /** Snapshot of the asker's school/grade; filter dimensions for the cross-school forum. */
+    val schoolId: String? = null,
+    val schoolName: String? = null,
+    val gradeLevel: String? = null,
+    /** Teacher moderation state. Frozen questions are read-only for everyone. */
+    val isFrozen: Boolean = false,
+    val frozenReason: String? = null,
+    val frozenAt: Long? = null,
 )
 
 data class DoubtAnswerPayload(

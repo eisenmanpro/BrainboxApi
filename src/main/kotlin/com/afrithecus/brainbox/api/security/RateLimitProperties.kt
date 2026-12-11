@@ -8,4 +8,9 @@ data class RateLimitProperties(
     val enabled: Boolean = true,
     val capacity: Int = 120,
     val refillPerSecond: Int = 2,
+    /**
+     * Only enable behind a proxy that OVERWRITES X-Forwarded-For. Otherwise a client can
+     * spoof the header and mint a fresh bucket for every request.
+     */
+    val trustForwardedFor: Boolean = false,
 )

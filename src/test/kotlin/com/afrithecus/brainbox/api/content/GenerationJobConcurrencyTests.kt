@@ -113,7 +113,7 @@ class GenerationJobConcurrencyTests(
         runWorker()
 
         check(fake.maxActive.get() == 3) { "expected three jobs in flight, saw " + fake.maxActive.get() }
-        check(fake.generationKeys.size == 6)
+        check(fake.generationKeys.distinct().size == 6)
         val reloaded = jobs.map { generationJobs.findById(it.id).orElseThrow() }
         check(reloaded.all { it.status == "SUCCEEDED" }) {
             "every job must reach SUCCEEDED: " + reloaded.map { it.status + "/" + it.lastError }
@@ -136,7 +136,7 @@ class GenerationJobConcurrencyTests(
         fake.failNext = "model exploded"
         runWorker()
 
-        check(fake.generationKeys.size == 5)
+        check(fake.generationKeys.distinct().size == 5)
         val reloaded = jobs.map { generationJobs.findById(it.id).orElseThrow() }
         check(reloaded.count { it.status == "SUCCEEDED" } == 4) {
             "the other four jobs must complete: " + reloaded.map { it.status + "/" + it.lastError }

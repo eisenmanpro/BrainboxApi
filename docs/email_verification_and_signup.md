@@ -12,9 +12,8 @@ clients and the API all implement.
   "password": "at-least-8-chars",
   "email": "jane@example.com",
   "schoolId": "<uuid from /auth/signup/schools>",
-  "subRole": "TEACHER | CTEACHER | GRADE_COORDINATOR | ICT_ADMIN",
+  "subRole": "TEACHER | ICT_ADMIN",
   "grades": ["Grade 4"],
-  "className": "Grade 4 East",
   "subjects": ["Mathematics"],
   "tscNumber": "TSC-1",
   "stayLoggedIn": true
@@ -26,35 +25,33 @@ Rules enforced **server-side** (the client may not relax them):
 - `email` is required, normalised to lower-case and must be unique (case-insensitive).
 - `schoolId` is required and must be an active school from the public directory. A teacher
   can never create a school by typing a name.
-- `subRole` decides the fields:
-  - `ICT_ADMIN` (the "ICT Admin / HOI" card): no grades and no class. Only the **first** ICT
-    admin of a school may self-sign-up; a later one must be approved by the existing admin or
-    the platform team.
-  - `CTEACHER`: exactly one grade **and** one class, both from the school's catalogue.
-  - `GRADE_COORDINATOR`: a **class teacher with grade-wide duties** — exactly one grade **and**
-    one class from the catalogue, like a class teacher, and the signup creates the class row that
-    their Class Teacher Code enrols learners into. A grade has **exactly one** coordinator: a
-    second signup for the same school + grade is a **409** naming the grade, and rejecting,
-    freezing or deactivating the holder frees the slot. The check runs under a school-row lock,
-    so two concurrent requests cannot both win. The coordinator's elevated authority is
-    grade-scoped (own school + own grade; teaching access is additive): matrix and check order in
-    [coordinator_authority.md](coordinator_authority.md).
-  - `TEACHER`: one or more grades from the catalogue, no class.
-- A school with no configured classes cannot accept class-teacher signups: its ICT admin
+- Public signup has exactly **two** roles. Class teacher and coordinator are admin assignments,
+  not public choices: a new teacher always starts normal.
+  - `ICT_ADMIN` (the "ICT Admin / HOI" card): no grades and no class. The first admin of a
+    school may self-signup and stays `PENDING_VERIFICATION` until the platform console approves
+    it. A later ICT admin may also self-signup and stays pending until an approved ICT admin (or
+    the platform) approves it. A pending admin can read its own state but cannot approve anyone,
+    including itself.
+  - `TEACHER`: one or more grades from the catalogue, no class. The school must already have at
+    least one **VERIFIED** ICT admin; otherwise signup is **403** with the “contact your school
+    admin” message. This prevents a teacher from being stranded at a school with nobody who can
+    approve them.
+- A school with no configured classes cannot accept class-teacher assignments; its ICT admin
   configures the catalogue first (`PUT /admin/schools/{id}/config`, `classes[]`).
 - If the school's `registrationOpen` is false the request is **403** with the school name in
   the message; the client shows that message.
 - `studentCount` is not part of the contract: it is neither asked for nor returned.
-- The response has `success`, `user`, `ctc`, `ctcShareText`,
-  `emailVerificationRequired: true` and `maskedEmail` — and **`sessionToken: null`**.
-  No session exists until the emailed code is confirmed.
-- The CTC is issued at signup so it can be shared later, but `POST /auth/validate-ctc`
-  refuses it while the teacher is not `VERIFIED`.
+- The response has `success`, `user`, `emailVerificationRequired: true` and `maskedEmail` — and
+  **`sessionToken: null`**. `ctc`/`ctcShareText` are null for normal teachers and ICT admins:
+  a student-usable Class Teacher Code is issued when an admin assigns an owned class.
+- `POST /auth/validate-ctc` refuses a code whose teacher is not `VERIFIED`, is not a
+  `CTEACHER`/`GRADE_COORDINATOR`, or does not own exactly one active class. The same predicate
+  governs learner signup.
 
 ## 2. Signup directory — public reads
 
 - `GET /auth/signup/schools` → `[{id, name, registrationOpen}]`
-- `GET /auth/signup/schools/{schoolId}` → `{id, name, registrationOpen, grades[], classes[{name, gradeLevel}]}`
+- `GET /auth/signup/schools/{schoolId}` → `{id, name, registrationOpen, hasApprovedIctAdmin, grades[], classes[{name, gradeLevel}]}`
 
 Only names and ids are published. No learner counts, staff counts or learner data.
 
@@ -104,8 +101,12 @@ address when a real transport is configured.
 - `EMAIL_NOT_VERIFIED` — accounts that still owe the email code;
 - `ACCOUNT_PENDING` — **staff** accounts awaiting ICT-admin approval (`user.role=TEACHER`).
 
-`/auth/**`, public reads and provider webhooks stay reachable. The client's waiting screen is a
-courtesy; a pending teacher cannot read school data by calling the API directly.
+The account-surface routes stay reachable: login, signup, email verification, recovery, refresh,
+`me`, logout and change-password. Data-equivalent `/auth` routes — `teachers/**`, `students/**`,
+`rotate-ctc` and `ctc/**` — are closed for a pending account. This is what stops a pending first
+ICT admin from approving itself or reading the learner queue. Public reads and provider webhooks
+stay reachable. The client's waiting screen is a courtesy; a pending teacher cannot read school
+data by calling the API directly.
 
 ## 6. Verification
 

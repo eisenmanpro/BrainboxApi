@@ -181,10 +181,24 @@ class AdminIdentityWebTests(
                 .content("""{"name":"Grace Teacher","email":"grace@ctc.test","phoneNumber":"0722777001","subject":"Mathematics"}""")
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val teacher = objectMapper.readValue(created, TeacherPayload::class.java)
-        check(teacher.teacherCode!!.length == 6)
+        check(teacher.teacherCode == null) { "a normal teacher has no CTC until a class is assigned" }
         check(teacher.subject == "Mathematics")
 
-        val joined = signup("0722000007", extra = """"schoolName":"CTC High","teacherCode":"${teacher.teacherCode}"""")
+        // Assigning an owned class promotes the teacher and issues the student-usable code.
+        mockMvc.perform(
+            post("/admin/schools/${schoolId}/classes").header("Authorization", bearer(admin.sessionToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"name":"Grade 4 East","gradeLevel":"Grade 4","subject":"Mathematics","teacherUserId":"${teacher.id}"}""")
+        ).andExpect(status().isOk)
+
+        val list = mockMvc.perform(
+            get("/admin/schools/${schoolId}/teachers").header("Authorization", bearer(admin.sessionToken))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val assigned = objectMapper.readValue(list, Array<TeacherPayload>::class.java).single { it.id == teacher.id }
+        check(assigned.teacherCode != null)
+        check(assigned.teacherCode!!.length == 6)
+
+        val joined = signup("0722000007", extra = """"schoolName":"CTC High","teacherCode":"${assigned.teacherCode}"""")
         check(joined.user.joinedTeacherId == teacher.id)
     }
 
@@ -200,6 +214,16 @@ class AdminIdentityWebTests(
                 .content("""{"name":"Gone Teacher","email":"gone@revoke.test","phoneNumber":"0722777002"}""")
         ).andExpect(status().isOk).andReturn().response.contentAsString
         val teacher = objectMapper.readValue(created, TeacherPayload::class.java)
+        mockMvc.perform(
+            post("/admin/schools/${schoolId}/classes").header("Authorization", bearer(admin.sessionToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"name":"Grade 4 West","gradeLevel":"Grade 4","subject":"Mathematics","teacherUserId":"${teacher.id}"}""")
+        ).andExpect(status().isOk)
+        val list = mockMvc.perform(
+            get("/admin/schools/${schoolId}/teachers").header("Authorization", bearer(admin.sessionToken))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val assigned = objectMapper.readValue(list, Array<TeacherPayload>::class.java).single { it.id == teacher.id }
+        val oldCode = assigned.teacherCode
 
         mockMvc.perform(
             delete("/admin/schools/${schoolId}/teachers/${teacher.id}").header("Authorization", bearer(admin.sessionToken))
@@ -207,7 +231,7 @@ class AdminIdentityWebTests(
 
         mockMvc.perform(
             post("/auth/signup").contentType(MediaType.APPLICATION_JSON)
-                .content("""{"name":"Late Joiner","phoneNumber":"0722000009","password":"password123","role":"STUDENT","teacherCode":"${teacher.teacherCode}"}""")
+                .content("""{"name":"Late Joiner","phoneNumber":"0722000009","password":"password123","role":"STUDENT","teacherCode":"${oldCode}"}""")
         ).andExpect(status().isBadRequest)
     }
 

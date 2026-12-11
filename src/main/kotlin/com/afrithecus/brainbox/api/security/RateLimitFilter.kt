@@ -42,9 +42,11 @@ class RateLimitFilter(
     }
 
     private fun clientKey(request: HttpServletRequest): String {
-        val forwarded = request.getHeader("X-Forwarded-For")
-        if (!forwarded.isNullOrBlank()) {
-            return forwarded.substringBefore(',').trim()
+        // Trust the forwarding header only when the deployment asserts a proxy overwrites it.
+        // A public deployment that trusts every caller lets an attacker spoof a new IP per try.
+        if (properties.trustForwardedFor) {
+            val forwarded = request.getHeader("X-Forwarded-For")
+            if (!forwarded.isNullOrBlank()) return forwarded.substringBefore(',').trim()
         }
         return request.remoteAddr ?: "unknown"
     }

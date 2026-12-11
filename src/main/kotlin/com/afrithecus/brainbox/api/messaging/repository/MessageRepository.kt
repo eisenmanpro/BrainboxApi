@@ -14,6 +14,11 @@ interface MessageRepository : JpaRepository<MessageEntity, UUID> {
     /** The fan-out copies of one send (used for delivery receipts and thread replies). */
     fun findAllByMsgGroupAndFolder(msgGroup: String, folder: Folder): List<MessageEntity>
 
+    /** Every copy of one send, used by edit and delete-for-everyone. */
+    fun findAllByMsgGroup(msgGroup: String): List<MessageEntity>
+
+    fun deleteAllByMsgGroup(msgGroup: String)
+
     /** Batch delivery-receipt lookup for a page of sent messages. */
     fun findAllByMsgGroupInAndFolder(msgGroups: Collection<String>, folder: Folder): List<MessageEntity>
 

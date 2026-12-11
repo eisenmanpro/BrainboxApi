@@ -14,6 +14,8 @@ interface ModerationOutcomeRepository : JpaRepository<ModerationOutcomeEntity, U
         contentVersion: Int,
     ): ModerationOutcomeEntity?
 
+    fun findAllByContentTypeAndState(contentType: String, state: String): List<ModerationOutcomeEntity>
+
     fun deleteAllByContentTypeAndContentId(contentType: String, contentId: UUID)
 
     /** O1 job trace: the newest decision for one content row. */

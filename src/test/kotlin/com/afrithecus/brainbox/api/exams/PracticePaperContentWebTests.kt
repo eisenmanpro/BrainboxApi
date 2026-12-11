@@ -96,7 +96,7 @@ class PracticePaperContentWebTests(
     }
 
     @Test
-    fun `practice paper content carries cover and marking scheme`() {
+    fun `learner practice paper content carries cover and marks but never keys`() {
         val admin = adminToken()
         val paperId = seedExam(admin, "PRACTICE_PAPER", "KCSE 2024 Mathematics Paper 1")
         val student = signup("0779400010")
@@ -119,13 +119,32 @@ class PracticePaperContentWebTests(
         check(section.type == "STANDARD")
         check(section.questions.size == 2)
         check(section.questions.first().number == 1)
-        check(section.questions.first().correctAnswer == "4")
-        check(section.questions.last().correctAnswer == "5x")
+        check(section.questions.first().correctAnswer == "")
+        check(section.questions.last().correctAnswer == "")
+        check(section.questions.all { it.explanation.isEmpty() })
 
         check(content.markingScheme.totalMarks == 5)
         check(content.markingScheme.passingScore == 3)
-        check(content.markingScheme.questionAnswers[section.questions.first().id] == "4")
+        check(content.markingScheme.questionAnswers.isEmpty())
         check(content.markingScheme.questionMarks[section.questions.last().id] == 3)
+
+        mockMvc.perform(
+            get("/teacher/practice-papers/${paperId}/content").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isForbidden)
+    }
+
+    @Test
+    fun `teacher practice paper preview carries keys`() {
+        val admin = adminToken()
+        val paperId = seedExam(admin, "PRACTICE_PAPER", "Teacher Preview Paper")
+        val content = objectMapper.readValue(
+            mockMvc.perform(get("/teacher/practice-papers/${paperId}/content").header("Authorization", auth(admin)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            ExamContentPayload::class.java,
+        )
+        check(content.sections.single().questions.first().correctAnswer == "4")
+        check(content.markingScheme.questionAnswers.values.contains("4"))
+        check(content.markingScheme.questionAnswers.values.contains("5x"))
     }
 
     @Test

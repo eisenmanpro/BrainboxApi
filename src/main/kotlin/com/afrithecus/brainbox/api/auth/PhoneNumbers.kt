@@ -21,6 +21,12 @@ object PhoneNumbers {
         return local.takeIf { KENYAN.matches(it) }
     }
 
+    /** A safe display form ("0712***78") for recovery copy; never returns the full number. */
+    fun mask(raw: String?): String? {
+        val normalized = normalize(raw ?: return null) ?: return null
+        return normalized.take(4) + "***" + normalized.takeLast(2)
+    }
+
     /** E.164 form (+2547...) for gateways that want a leading plus (Africa's Talking). */
     fun toE164(raw: String): String? = normalize(raw)?.let { "+254" + it.substring(1) }
 

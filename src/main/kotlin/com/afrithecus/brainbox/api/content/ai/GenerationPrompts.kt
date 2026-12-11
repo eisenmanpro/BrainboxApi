@@ -7,6 +7,8 @@ package com.afrithecus.brainbox.api.content.ai
  */
 internal object GenerationPrompts {
 
+    private const val MAX_REVISION_CONTEXT = 12_000
+
     val GENERATION_SYSTEM = """
         You are a curriculum-aligned content generator. Reply with a single
         strict JSON object and nothing else. The schema is:
@@ -31,9 +33,12 @@ internal object GenerationPrompts {
           "license": string|null
         }
         A "figure" above is a declarative diagram the server renders; never emit
-        SVG or HTML. It is optional and worth adding only when it teaches more than
-        the prose. Put at most one figure per step or question. The allowed shapes,
-        all with optional "title" and "caption" strings, are:
+        SVG or HTML. Include a figure whenever the concept has a spatial,
+        quantitative, process or comparison dimension and a diagram teaches more
+        than prose alone. African classroom materials should not be walls of text.
+        If a figure genuinely adds nothing, it may be omitted unless the request
+        explicitly requires one. Put at most one figure per step or question. The
+        allowed shapes, all with optional "title" and "caption" strings, are:
         - { "kind": "TABLE", "headers": [string], "rows": [[string]] } (max 6 columns, 20 rows)
         - { "kind": "BAR", "categories": [string], "values": [number], "xLabel": string?, "yLabel": string?, "showValues": bool } (max 12 bars)
         - { "kind": "LINE", "categories": [string], "series": [ { "name": string?, "values": [number] } ], "xLabel": string?, "yLabel": string? } (max 4 series)
@@ -79,6 +84,11 @@ internal object GenerationPrompts {
           ("stepIndex") and give it a non-null "correctAnswer", so a lesson is
           not a wall of prose. A STUDY_GUIDE covers the whole subject-grade
           band, not a single topic.
+        The teacher's notes in the user message are the highest-priority
+        instruction. Follow them even when they choose a style, structure,
+        figure plan or emphasis you would not otherwise pick. They never
+        override the safety rules, the answer-key rules or the required JSON
+        schema above.
         Never include markdown fences or commentary.
     """.trimIndent()
 
@@ -140,8 +150,30 @@ internal object GenerationPrompts {
         appendLine("Language: " + request.language)
         appendLine("Standard version: " + request.standardVersion)
         request.difficulty?.let { appendLine("Difficulty (1-5): " + it) }
+        request.cbcStrand?.let { appendLine("CBC strand: " + it) }
+        request.cbcSubStrand?.let { appendLine("CBC sub-strand: " + it) }
         request.curriculumContext?.takeIf { it.isNotBlank() }?.let { appendLine("Curriculum grounding: " + it) }
-        request.notes?.let { appendLine("Notes: " + it) }
+        if (request.figureTypes.isNotEmpty()) {
+            appendLine("Figure kinds requested: " + request.figureTypes.joinToString(", "))
+        }
+        request.figureCount?.let { appendLine("Figure count: " + it) }
+        request.includeImages?.let { appendLine("External photographs allowed: " + it) }
+        request.requireFigure?.let {
+            if (it) appendLine("Figure requirement: at least one figure MUST be present.")
+        }
+        request.revisionContext?.takeIf { it.isNotBlank() }?.let {
+            appendLine()
+            appendLine("CURRENT VERSION TO CORRECT (a reviewer has seen this version and asked for a better one):")
+            appendLine(it.trim().take(MAX_REVISION_CONTEXT))
+            appendLine("Fix the reported problems without changing unrelated details that already work.")
+            appendLine()
+        }
+        request.notes?.takeIf { it.isNotBlank() }?.let {
+            appendLine()
+            appendLine("TEACHER NOTES (highest priority - follow these instructions exactly):")
+            appendLine(it.trim())
+            appendLine()
+        }
         appendLine("Return only the JSON object described by the system message.")
     }
 

@@ -5,8 +5,8 @@ import tools.jackson.databind.JsonNode
 /**
  * Practice-paper content payload (doc 02 §4.2). Raw JSON matching the Android
  * ExamContent contract; sections carry a discriminant "type" tag so the client
- * parser can pick the right sealed subtype. Answer keys travel inside
- * markingScheme for v1 offline self-grading (doc 02 §4.2 obligation 3).
+ * parser can pick the right sealed subtype. Learner payloads omit answer keys;
+ * teacher previews and the post-attempt result are served separately.
  */
 data class ExamContentPayload(
     val examId: String,

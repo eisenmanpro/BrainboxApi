@@ -26,6 +26,18 @@ class CbcStrandEntity : BaseEntity() {
     @Column(nullable = false, length = 64)
     var subject: String = ""
 
+    /**
+     * Stable subject code from [com.afrithecus.brainbox.api.curriculum.entity.SubjectEntity.code].
+     * Null on rows written before V71; callers fall back to [subject] only for
+     * those legacy rows. New lookups never match by display name.
+     */
+    @Column(name = "subject_code", length = 32)
+    var subjectCode: String? = null
+
+    /** False for rows retained only so historical analytics still resolve. */
+    @Column(name = "is_active", nullable = false)
+    var isActive: Boolean = true
+
     @Column(name = "sort_order", nullable = false)
     var sortOrder: Int = 0
 

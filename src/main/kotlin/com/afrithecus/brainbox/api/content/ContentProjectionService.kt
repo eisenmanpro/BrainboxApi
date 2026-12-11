@@ -468,7 +468,7 @@ class ContentProjectionService(
         return SYSTEM_AUTHOR_ID
     }
 
-    private companion object {
+    companion object {
         const val REVIEWED = "REVIEWED"
         const val PUBLISHED = "PUBLISHED"
         const val DRAFT = "DRAFT"

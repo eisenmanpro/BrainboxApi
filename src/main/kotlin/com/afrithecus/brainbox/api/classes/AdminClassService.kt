@@ -47,6 +47,8 @@ class AdminClassService(
     private val classGroupRepository: ClassGroupRepository,
     private val classGroupMemberRepository: ClassGroupMemberRepository,
     private val teacherRoleInvariant: TeacherRoleInvariant,
+    private val teacherCodes: com.afrithecus.brainbox.api.identity.TeacherCodeService,
+    private val enrollment: com.afrithecus.brainbox.api.identity.LearnerEnrollmentService,
 ) {
 
     @Transactional
@@ -72,6 +74,7 @@ class AdminClassService(
         // Ownership is nullable: a class can be created unassigned and a demoted class
         // teacher releases it back to this pool. The admin can assign a teacher later.
         val teacher = request.teacherUserId?.takeIf { it.isNotBlank() }?.let { requireTeacher(schoolId, it) }
+        teacher?.let { ensureOwnershipRole(it, grade) }
         val entity = classRepository.save(TeacherClassEntity().apply {
             this.schoolId = schoolId
             this.name = name
@@ -82,6 +85,7 @@ class AdminClassService(
             isActive = true
         })
         schoolConfigService.syncClassCatalogue(schoolId)
+        teacher?.let { teacherCodes.ensureActiveCode(it.id) }
         auditLogService.record(schoolId, actor, "Created class " + name + " (" + grade + ")")
         return payload(entity, teacher, 0)
     }
@@ -92,6 +96,7 @@ class AdminClassService(
         val actor = access.require(current, schoolId)
         val entity = ownClass(schoolId, classIdRaw)
         val previousName = entity.name
+        val previousOwnerId = entity.teacherUserId
         request.name?.takeIf { it.isNotBlank() }?.let { name ->
             val clean = requireName(name)
             if (!clean.equals(entity.name, ignoreCase = true)) requireNameAvailable(schoolId, clean, excludingId = entity.id)
@@ -100,8 +105,22 @@ class AdminClassService(
         request.gradeLevel?.takeIf { it.isNotBlank() }?.let { entity.gradeLevel = requireGrade(it) }
         request.stream?.let { entity.stream = it.trim().takeIf { value -> value.isNotEmpty() } }
         request.subject?.takeIf { it.isNotBlank() }?.let { entity.subject = it.trim() }
-        request.teacherUserId?.let { raw -> entity.teacherUserId = requireTeacher(schoolId, raw).id }
+        request.teacherUserId?.let { raw ->
+            val newTeacher = requireTeacher(schoolId, raw)
+            ensureOwnershipRole(newTeacher, entity.gradeLevel)
+            entity.teacherUserId = newTeacher.id
+        }
         classRepository.saveAndFlush(entity)
+        val newOwnerId = entity.teacherUserId
+        if (newOwnerId != previousOwnerId) {
+            if (previousOwnerId != null && teacherRoleInvariant.normalizeById(previousOwnerId)) {
+                teacherCodes.deactivate(previousOwnerId)
+            }
+            if (newOwnerId != null) {
+                teacherCodes.ensureActiveCode(newOwnerId)
+                enrollment.syncClassOwner(entity.id, newOwnerId)
+            }
+        }
         schoolConfigService.syncClassCatalogue(
             schoolId,
             removedNames = if (previousName.equals(entity.name, ignoreCase = true)) emptyList() else listOf(previousName),
@@ -118,10 +137,17 @@ class AdminClassService(
         val actor = access.require(current, schoolId)
         val entity = ownClass(schoolId, classIdRaw)
         val teacher = requireTeacher(schoolId, request.teacherId)
+        ensureOwnershipRole(teacher, entity.gradeLevel)
         val previousTeacherId = entity.teacherUserId
         entity.teacherUserId = teacher.id
         classRepository.saveAndFlush(entity)
-        previousTeacherId?.takeIf { it != teacher.id }?.let { teacherRoleInvariant.normalizeById(it) }
+        val demotedPrevious = previousTeacherId?.takeIf { it != teacher.id }
+            ?.let { teacherRoleInvariant.normalizeById(it) } == true
+        if (demotedPrevious) previousTeacherId?.let { teacherCodes.deactivate(it) }
+        // The incoming owner gets a student-usable code, and every learner in the class
+        // follows the class to that teacher (joinedTeacherId + referredByTeacherCode).
+        teacherCodes.ensureActiveCode(teacher.id)
+        enrollment.syncClassOwner(entity.id, teacher.id)
         // Learners and marks stay attached to the class row, so the incoming teacher
         // inherits the roster automatically. Class chat groups are creator-owned, but a
         // group that targets the class's learners/parents belongs to the role: both the
@@ -152,7 +178,8 @@ class AdminClassService(
         val previousOwnerId = entity.teacherUserId
         classRepository.delete(entity)
         classRepository.flush()
-        previousOwnerId?.let { teacherRoleInvariant.normalizeById(it) }
+        val demoted = previousOwnerId?.let { teacherRoleInvariant.normalizeById(it) } == true
+        if (demoted) previousOwnerId?.let { teacherCodes.deactivate(it) }
         schoolConfigService.syncClassCatalogue(schoolId, removedNames = listOf(entity.name))
         auditLogService.record(schoolId, actor, "Deleted class " + entity.name)
     }
@@ -218,6 +245,21 @@ class AdminClassService(
         val taken = classRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
             .any { it.id != excludingId && it.name.trim().equals(name, ignoreCase = true) }
         if (taken) throw conflict("A class named " + name + " already exists at this school")
+    }
+
+    /**
+     * Assigning an owned class is the admin action that turns a normal teacher into a class
+     * teacher. An ICT admin runs the console and never owns a class.
+     */
+    private fun ensureOwnershipRole(teacher: UserEntity, gradeLevel: String) {
+        if (teacher.subRole == com.afrithecus.brainbox.api.identity.model.SubRole.ICT_ADMIN) {
+            throw conflict("An ICT admin cannot own a class. Assign a teaching account instead.")
+        }
+        if (teacher.subRole == null) {
+            teacher.subRole = com.afrithecus.brainbox.api.identity.model.SubRole.CTEACHER
+            teacher.gradeLevel = gradeLevel
+            userRepository.save(teacher)
+        }
     }
 
     private fun requireTeacher(schoolId: UUID, raw: String): UserEntity {

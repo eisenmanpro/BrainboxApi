@@ -1,6 +1,7 @@
 package com.afrithecus.brainbox.api.security
 
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
+import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.identity.repository.UserSessionRepository
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
@@ -20,6 +21,7 @@ import org.springframework.web.filter.OncePerRequestFilter
 class AuthTokenFilter(
     private val jwtTokenService: JwtTokenService,
     private val userSessionRepository: UserSessionRepository,
+    private val userRepository: UserRepository,
 ) : OncePerRequestFilter() {
 
     override fun doFilterInternal(
@@ -40,10 +42,13 @@ class AuthTokenFilter(
                     ) {
                         return@onSuccess
                     }
+                    // Roles are read from the current row, not the token: an admin promotion or
+                    // demotion takes effect on the next request, not after the 24h access TTL.
+                    val user = userRepository.findById(claims.userId).orElse(null) ?: return@onSuccess
                     val principal = CurrentUser(
-                        userId = claims.userId,
-                        role = claims.role,
-                        subRole = claims.subRole,
+                        userId = user.id,
+                        role = user.role,
+                        subRole = user.subRole,
                         sessionId = claims.sessionId,
                         deviceId = claims.deviceId,
                     )

@@ -2,8 +2,11 @@ package com.afrithecus.brainbox.api.identity
 
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
+import com.afrithecus.brainbox.api.identity.model.AccountStatus
+import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.SchoolSystemSettingsRepository
+import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.identity.web.SignupClassPayload
 import com.afrithecus.brainbox.api.identity.web.SignupSchoolDetailPayload
 import com.afrithecus.brainbox.api.identity.web.SignupSchoolPayload
@@ -20,6 +23,7 @@ class SignupDirectoryService(
     private val schoolRepository: SchoolRepository,
     private val settingsRepository: SchoolSystemSettingsRepository,
     private val schoolConfigService: SchoolConfigService,
+    private val userRepository: UserRepository,
 ) {
 
     @Transactional(readOnly = true)
@@ -43,6 +47,11 @@ class SignupDirectoryService(
             id = school.id.toString(),
             name = school.name,
             registrationOpen = registrationOpen(id),
+            hasApprovedIctAdmin = userRepository.existsBySchoolIdAndSubRoleAndVerificationStatus(
+                id,
+                SubRole.ICT_ADMIN,
+                AccountStatus.VERIFIED,
+            ),
             grades = classes.map { it.gradeLevel }.distinct(),
             classes = classes,
         )

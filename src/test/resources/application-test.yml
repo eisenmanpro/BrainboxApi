@@ -35,6 +35,10 @@ app:
   auth:
     email-verification:
       enabled: true
+    # Legacy test fixtures still create learners by school name. The production default is
+    # true and the CTC-only signup is covered by a dedicated test that overrides this.
+    student-signup:
+      require-ctc: false
   # O1 rollup scheduling is off in tests; the O1 tests drive OpsRollupService
   # directly so the hourly job cannot race them.
   ops:
