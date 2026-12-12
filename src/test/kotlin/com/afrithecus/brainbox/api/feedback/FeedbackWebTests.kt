@@ -87,7 +87,11 @@ class FeedbackWebTests(
         val teacher = user(Role.TEACHER, "Class Teacher", "0755060001")
         val other = user(Role.TEACHER, "Other Teacher", "0755060002")
         val student = user(Role.STUDENT, "Alice Learner", "0755060003")
+        val student2 = user(Role.STUDENT, "Brian Learner", "0755060005")
+        val student3 = user(Role.STUDENT, "Cynthia Learner", "0755060006")
         teach(teacher, student)
+        teach(teacher, student2)
+        teach(teacher, student3)
         val t = token(teacher)
 
         val template = FeedbackTemplatePayload(
@@ -136,10 +140,11 @@ class FeedbackWebTests(
         )
         check(history.size == 1)
 
-        // Bulk submit stores each row.
+        // Bulk submit stores each row (one per learner; the same learner can
+        // only be recorded once per day).
         val bulk = listOf(
-            feedback.copy(id = "fb_2", studentId = student.id.toString()),
-            feedback.copy(id = "fb_3", studentId = student.id.toString()),
+            feedback.copy(id = "fb_2", studentId = student2.id.toString()),
+            feedback.copy(id = "fb_3", studentId = student3.id.toString()),
         )
         val bulkSaved = objectMapper.readValue(
             mockMvc.perform(post("/teacher/feedback/bulk").header("Authorization", auth(t))
@@ -153,7 +158,7 @@ class FeedbackWebTests(
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             Array<TeacherFeedbackPayload>::class.java,
         )
-        check(filtered.size == 3)
+        check(filtered.size == 1)
 
         // Learner delivery, read and acknowledgement.
         val studentToken = token(student)
@@ -162,7 +167,7 @@ class FeedbackWebTests(
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             Array<TeacherFeedbackPayload>::class.java,
         )
-        check(inbox.size == 3)
+        check(inbox.size == 1)
         check(inbox.all { it.deliveryState == "DELIVERED" })
         val read = objectMapper.readValue(
             mockMvc.perform(post("/student/feedback/fb_1/read").header("Authorization", auth(studentToken)))
@@ -256,6 +261,57 @@ class FeedbackWebTests(
         check(result.failed.size == 1)
         check(result.failed.single().studentId == outsider.id.toString())
         check(result.sent.any { it.textFeedback == "Personal note for the second learner" })
+    }
+
+    @Test
+    fun `a teacher records at most one feedback per learner per day`() {
+        val teacher = user(Role.TEACHER, "Daily Teacher", "0755060040")
+        val colleague = user(Role.TEACHER, "Daily Colleague", "0755060041")
+        val learner = user(Role.STUDENT, "Daily Learner", "0755060042")
+        teach(teacher, learner)
+        teach(colleague, learner)
+        val t = token(teacher)
+        val ct = token(colleague)
+
+        mockMvc.perform(post("/teacher/feedback").header("Authorization", auth(t))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(TeacherFeedbackPayload(
+                id = "fb_daily_1",
+                studentId = learner.id.toString(),
+                textFeedback = "First record of the day",
+            ))))
+            .andExpect(status().isOk)
+
+        // A new id for the same learner on the same day is a conflict.
+        mockMvc.perform(post("/teacher/feedback").header("Authorization", auth(t))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(TeacherFeedbackPayload(
+                id = "fb_daily_2",
+                studentId = learner.id.toString(),
+                textFeedback = "Second record of the day",
+            ))))
+            .andExpect(status().isConflict)
+
+        // Replaying the first client id remains idempotent, not a second record.
+        mockMvc.perform(post("/teacher/feedback").header("Authorization", auth(t))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(TeacherFeedbackPayload(
+                id = "fb_daily_1",
+                studentId = learner.id.toString(),
+                textFeedback = "First record of the day",
+            ))))
+            .andExpect(status().isOk)
+
+        // The limit is per user, not per learner: a colleague may also record
+        // one entry for the same learner today.
+        mockMvc.perform(post("/teacher/feedback").header("Authorization", auth(ct))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(TeacherFeedbackPayload(
+                id = "fb_daily_colleague",
+                studentId = learner.id.toString(),
+                textFeedback = "Colleague observation",
+            ))))
+            .andExpect(status().isOk)
     }
 
     @Test

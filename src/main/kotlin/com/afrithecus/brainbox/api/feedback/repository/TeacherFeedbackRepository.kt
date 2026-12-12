@@ -15,6 +15,13 @@ interface TeacherFeedbackRepository : JpaRepository<TeacherFeedbackEntity, UUID>
         studentId: UUID,
     ): List<TeacherFeedbackEntity>
 
+    fun existsByTeacherIdAndStudentIdAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
+        teacherId: UUID,
+        studentId: UUID,
+        start: java.time.Instant,
+        end: java.time.Instant,
+    ): Boolean
+
     fun findAllByStudentIdOrderByCreatedAtDesc(studentId: UUID): List<TeacherFeedbackEntity>
 
     fun findAllByStudentIdInOrderByCreatedAtDesc(studentIds: Collection<UUID>): List<TeacherFeedbackEntity>

@@ -191,8 +191,13 @@ class LearningService(
         if (blocks.isEmpty()) return null
         val first = blocks.first()
         val textBlock = blocks.firstOrNull {
-            it.contentType != ContentType.DIAGRAM && it.contentType != ContentType.QUIZ && !it.content.isNullOrBlank()
-        } ?: blocks.firstOrNull { !it.content.isNullOrBlank() }
+            val body = it.content?.trim().orEmpty()
+            it.contentType != ContentType.DIAGRAM &&
+                it.contentType != ContentType.QUIZ &&
+                body.isNotEmpty() &&
+                !body.startsWith("http://") &&
+                !body.startsWith("https://")
+        }
         val excerpt = textBlock?.content?.let(::plainPreviewText)?.takeIf { it.isNotEmpty() }
         return LearningPreviewPayload(
             materialId = (textBlock ?: first).id.toString(),
@@ -203,10 +208,14 @@ class LearningService(
         )
     }
 
-    /** Strip HTML/SVG tags and markdown heading marks so a card never renders raw markup. */
+    /** Strip HTML/SVG tags and inline markdown so a card never renders raw markup. */
     private fun plainPreviewText(raw: String): String =
         raw.replace(Regex("<[^>]*>"), " ")
             .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s*"), "")
+            .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+            .replace(Regex("`([^`]+)`"), "$1")
+            .replace(Regex("(?m)^\\s*[-*+]\\s+"), "")
+            .replace(Regex("(?m)^\\s*\\d+[.)]\\s+"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
 

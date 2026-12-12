@@ -4,6 +4,7 @@ import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.common.error.ApiException
+import com.afrithecus.brainbox.api.common.error.conflict
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.exams.QuestionCodec
@@ -22,9 +23,12 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.notification.NotificationService
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.time.Clock
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 
 /**
@@ -42,6 +46,7 @@ class FeedbackService(
     private val teacherClasses: TeacherClassRepository,
     private val memberships: ClassMembershipRepository,
     private val clock: Clock,
+    @Value("\${app.school-zone:Africa/Nairobi}") private val schoolZone: String,
 ) {
 
     private val now: java.time.Instant get() = clock.instant()
@@ -125,6 +130,11 @@ class FeedbackService(
         val rosterOnly = student.accountKind == AccountKind.ROSTER_ONLY
         if (!rosterOnly) LearnerAccess.requireFull(student, "feedback")
         val isNew = existing == null
+        // One feedback record per learner per day. Replaying the same client id
+        // is still an upsert (isNew=false), so offline retries stay idempotent.
+        if (isNew && alreadyRecordedToday(teacher.id, studentId)) {
+            throw conflict("You already recorded feedback for this learner today. Only one entry per learner per day is allowed.")
+        }
         entity.studentId = studentId
         entity.submissionId = request.submissionId.trim().takeIf { it.isNotEmpty() }
         entity.textFeedback = request.textFeedback?.trim()?.takeIf { it.isNotEmpty() }
@@ -188,7 +198,7 @@ class FeedbackService(
                     ),
                 )
             } catch (e: ApiException) {
-                failed += BulkFeedbackFailure(student.studentId, e.message ?: "Failed")
+                failed += BulkFeedbackFailure(student.studentId, e.message)
             } catch (e: Exception) {
                 failed += BulkFeedbackFailure(student.studentId, "Failed to send feedback")
             }
@@ -311,6 +321,19 @@ class FeedbackService(
      * learner through one of their active classes; a roster-only learner is linked
      * by provisioned_class_id, a full learner by class membership.
      */
+    private fun alreadyRecordedToday(teacherId: UUID, studentId: UUID): Boolean {
+        val zone = ZoneId.of(schoolZone)
+        val today = LocalDate.ofInstant(now, zone)
+        val start = today.atStartOfDay(zone).toInstant()
+        val end = today.plusDays(1).atStartOfDay(zone).toInstant()
+        return feedbackRepository.existsByTeacherIdAndStudentIdAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
+            teacherId,
+            studentId,
+            start,
+            end,
+        )
+    }
+
     private fun requireTeaches(teacher: UserEntity, student: UserEntity) {
         val classIds = teacherClasses
             .findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(teacher.id)
