@@ -569,6 +569,25 @@ class ConferenceWebTests(
     }
 
     @Test
+    fun `a new slot whose end is already past is rejected instead of auto-completing`() {
+        val teacher = user(Role.TEACHER, "Past Slot Teacher", "0755120233")
+        val t = token(teacher)
+        mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(t))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(ConferenceSlotPayload(
+                id = "past_slot",
+                title = "Already over",
+                date = System.currentTimeMillis() - 3_600_000L,
+                startTime = "09:00",
+                endTime = "09:30",
+                durationMinutes = 30,
+                maxBookings = 1,
+                audienceTarget = "WHOLE_SCHOOL",
+            ))))
+            .andExpect(status().isBadRequest)
+    }
+
+    @Test
     fun `a coordinator can create a slot without a role-length conflict`() {
         val coordinator = user(
             Role.TEACHER,

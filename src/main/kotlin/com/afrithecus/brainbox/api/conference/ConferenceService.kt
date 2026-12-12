@@ -441,6 +441,9 @@ class ConferenceService(
         }
         entity.createdByRole = createdByRole
         entity.linkedLiveClassId = request.linkedLiveClassId?.trim()?.takeIf { it.isNotEmpty() }
+        if (isNew && !slotStart(entity).plus(Duration.ofMinutes(minutes.toLong())).isAfter(clock.instant())) {
+            throw invalidArgument("Slot time must be in the future")
+        }
     }
 
     private fun validateAudienceScope(slot: ConferenceSlotEntity, teacher: UserEntity, audienceIds: List<UUID>, isNew: Boolean = true) {
