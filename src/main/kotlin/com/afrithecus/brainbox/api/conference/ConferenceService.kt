@@ -420,7 +420,11 @@ class ConferenceService(
         entity.isRecurring = request.isRecurring
         entity.recurrenceRule = rule?.uppercase()
         entity.status = validateSlotStatus(request.status)
-        entity.cancellationReason = request.cancellationReason?.trim()?.takeIf { it.isNotEmpty() }
+        val cancellationReason = request.cancellationReason?.trim()?.takeIf { it.isNotEmpty() }
+        if (cancellationReason != null && cancellationReason.length > SLOT_CANCEL_REASON_MAX) {
+            throw invalidArgument("Cancellation reason must be at most " + SLOT_CANCEL_REASON_MAX + " characters")
+        }
+        entity.cancellationReason = cancellationReason
         entity.audienceTarget = validateAudience(request.audienceTarget)
         entity.audienceGradeLevel = canonicalGrade(request.audienceGradeLevel)
         entity.audienceClassId = request.audienceClassId?.trim()?.takeIf { it.isNotEmpty() }?.let {
@@ -431,7 +435,11 @@ class ConferenceService(
             .distinct()
         entity.audienceUserIds = audienceIds.takeIf { it.isNotEmpty() }?.joinToString(",")
         validateAudienceScope(entity, teacher, audienceIds, isNew)
-        entity.createdByRole = request.createdByRole.trim().ifEmpty { "TEACHER" }
+        val createdByRole = request.createdByRole.trim().ifEmpty { "TEACHER" }
+        if (createdByRole.length > SLOT_CREATED_BY_ROLE_MAX) {
+            throw invalidArgument("createdByRole must be at most " + SLOT_CREATED_BY_ROLE_MAX + " characters")
+        }
+        entity.createdByRole = createdByRole
         entity.linkedLiveClassId = request.linkedLiveClassId?.trim()?.takeIf { it.isNotEmpty() }
     }
 
@@ -863,6 +871,8 @@ class ConferenceService(
         const val DISCUSSION_ID_MAX = 80
         const val DEFAULT_MEET_BASE_URL = "https://meet.jit.si"
         const val SLOT_TITLE_MAX = 120
+        const val SLOT_CANCEL_REASON_MAX = 300
+        const val SLOT_CREATED_BY_ROLE_MAX = 32
         const val MAX_BOOKINGS_MAX = 50
         const val DURATION_MIN_MINUTES = 15
         const val DURATION_MAX_MINUTES = 1440

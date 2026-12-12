@@ -11,6 +11,7 @@ import com.afrithecus.brainbox.api.conference.web.ConferenceSlotPayload
 import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.notification.web.AppNotificationPayload
@@ -55,6 +56,7 @@ class ConferenceWebTests(
         parentId: UUID? = null,
         schoolId: UUID? = null,
         grade: String? = if (role == Role.STUDENT) "Grade 4" else null,
+        subRole: SubRole? = null,
     ): UserEntity =
         userRepository.save(UserEntity().apply {
             phoneNumber = phone
@@ -64,6 +66,7 @@ class ConferenceWebTests(
             this.role = role
             this.parentUserId = parentId
             this.schoolId = schoolId
+            this.subRole = subRole
             gradeLevel = grade
             isActive = true
             isVerified = true
@@ -563,5 +566,68 @@ class ConferenceWebTests(
         check(notifications.any { it.title.contains(learner.name, ignoreCase = true) || it.message.contains(learner.name, ignoreCase = true) }) {
             "notification did not name the learner: " + notifications.joinToString { it.title + " | " + it.message }
         }
+    }
+
+    @Test
+    fun `a coordinator can create a slot without a role-length conflict`() {
+        val coordinator = user(
+            Role.TEACHER,
+            "Grade Coordinator",
+            "0755120231",
+            subRole = SubRole.GRADE_COORDINATOR,
+        )
+        val created = objectMapper.readValue(
+            mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(token(coordinator)))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(ConferenceSlotPayload(
+                    id = "coordinator_slot",
+                    title = "Whole school briefing",
+                    date = System.currentTimeMillis() + 86_400_000L,
+                    startTime = "14:00",
+                    endTime = "14:30",
+                    durationMinutes = 30,
+                    maxBookings = 1,
+                    audienceTarget = "WHOLE_SCHOOL",
+                    createdByRole = "GRADE_COORDINATOR",
+                ))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            ConferenceSlotPayload::class.java,
+        )
+        check(created.createdByRole == "GRADE_COORDINATOR")
+    }
+
+    @Test
+    fun `a cancellation reason up to 300 characters survives and longer is a clear 400`() {
+        val teacher = user(Role.TEACHER, "Cancel Reason Teacher", "0755120232")
+        val t = token(teacher)
+        val base = ConferenceSlotPayload(
+            id = "cancel_reason_slot",
+            title = "Cancel reason slot",
+            date = System.currentTimeMillis() + 86_400_000L,
+            startTime = "15:00",
+            endTime = "15:30",
+            durationMinutes = 30,
+            maxBookings = 1,
+            audienceTarget = "WHOLE_SCHOOL",
+        )
+        val created = objectMapper.readValue(
+            mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(t))
+                .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(base)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            ConferenceSlotPayload::class.java,
+        )
+        val reason = "x".repeat(300)
+        val cancelled = objectMapper.readValue(
+            mockMvc.perform(put("/teacher/conference/slot").header("Authorization", auth(t))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(created.copy(status = "CANCELLED", cancellationReason = reason))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            ConferenceSlotPayload::class.java,
+        )
+        check(cancelled.cancellationReason == reason)
+        mockMvc.perform(put("/teacher/conference/slot").header("Authorization", auth(t))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(created.copy(status = "CANCELLED", cancellationReason = reason + "x"))))
+            .andExpect(status().isBadRequest)
     }
 }

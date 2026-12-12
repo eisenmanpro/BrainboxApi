@@ -57,7 +57,7 @@ class ConferenceSlotEntity : BaseEntity() {
     @Column(nullable = false, length = 16)
     var status: String = "OPEN"
 
-    @Column(name = "cancellation_reason", length = 255)
+    @Column(name = "cancellation_reason", length = 300)
     var cancellationReason: String? = null
 
     @Column(name = "audience_target", nullable = false, length = 32)
@@ -75,7 +75,7 @@ class ConferenceSlotEntity : BaseEntity() {
     @Column(name = "audience_user_ids", columnDefinition = "text")
     var audienceUserIds: String? = null
 
-    @Column(name = "created_by_role", nullable = false, length = 16)
+    @Column(name = "created_by_role", nullable = false, length = 32)
     var createdByRole: String = "TEACHER"
 
     @Column(name = "linked_live_class_id", length = 80)
