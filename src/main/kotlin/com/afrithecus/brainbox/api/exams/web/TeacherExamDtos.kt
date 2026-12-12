@@ -43,11 +43,15 @@ data class TeacherQuestionPayload(
 
 data class TeacherExamPayload(
     val id: String = "",
+    /** Server UUID; the learner routes and deep links use this. */
+    val serverId: String = "",
     val classId: String = "",
     val teacherId: String = "",
     val schoolId: String = "",
     val title: String = "",
     val subject: String = "",
+    /** DIGITAL | QUIZ | PRACTICE_PAPER; null preserves the stored type (older clients). */
+    val examType: String? = null,
     val gradeLevel: Int = 0,
     val durationMinutes: Int = 0,
     val totalPoints: Int = 0,

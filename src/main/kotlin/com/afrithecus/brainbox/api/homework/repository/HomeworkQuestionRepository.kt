@@ -8,5 +8,7 @@ interface HomeworkQuestionRepository : JpaRepository<HomeworkQuestionEntity, UUI
 
     fun findAllByHomeworkIdOrderByOrderIndexAsc(homeworkId: String): List<HomeworkQuestionEntity>
 
+    fun findByHomeworkIdAndClientId(homeworkId: String, clientId: String): HomeworkQuestionEntity?
+
     fun deleteByHomeworkId(homeworkId: String)
 }

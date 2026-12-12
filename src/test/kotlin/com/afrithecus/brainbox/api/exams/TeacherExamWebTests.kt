@@ -232,6 +232,17 @@ class TeacherExamWebTests(
             Array<TeacherExamPayload>::class.java,
         )
         check(listed.size == 1)
+        val single = objectMapper.readValue(
+            mockMvc.perform(get("/teacher/exams/exam_crud_1").header("Authorization", auth(t1)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            TeacherExamPayload::class.java,
+        )
+        check(single.id == "exam_crud_1")
+        check(single.questions.single().correctAnswer == "__IDX__1__")
+        mockMvc.perform(get("/teacher/exams/exam_crud_1").header("Authorization", auth(t2)))
+            .andExpect(status().isForbidden)
+        mockMvc.perform(get("/teacher/exams/exam_missing").header("Authorization", auth(t1)))
+            .andExpect(status().isNotFound)
 
         // Update is idempotent per id and round-trips the changed title.
         val updated = postExam(

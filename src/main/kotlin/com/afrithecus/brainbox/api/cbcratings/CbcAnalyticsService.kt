@@ -12,6 +12,7 @@ import com.afrithecus.brainbox.api.cbcratings.web.CbcStrandInfoPayload
 import com.afrithecus.brainbox.api.cbcratings.web.CbcStrandMasteryPayload
 import com.afrithecus.brainbox.api.cbcratings.web.CbcStrandRatingPayload
 import com.afrithecus.brainbox.api.cbcratings.web.PaperExamResultPayload
+import com.afrithecus.brainbox.api.cbcratings.web.StrandAssessmentPayload
 import com.afrithecus.brainbox.api.cbcratings.web.StrandMasteryDetailPayload
 import com.afrithecus.brainbox.api.cbcratings.web.StudentStrandRatingPayload
 import com.afrithecus.brainbox.api.cbcratings.web.SubjectTeacherPerformancePayload
@@ -55,6 +56,7 @@ class CbcAnalyticsService(
     private val feedbackRepository: TeacherFeedbackRepository,
     private val attendanceRepository: AttendanceRecordRepository,
     private val traditionalExamService: TraditionalExamService,
+    private val assessmentRollup: CbcAssessmentRollupService,
     private val clock: Clock,
 ) {
 
@@ -140,18 +142,44 @@ class CbcAnalyticsService(
             val subject = strands[rating.strandCode]?.subject.orEmpty()
             scope == null || subjectMatches(scope, subject, clazz.gradeLevel, clazz.schoolId)
         }
-        val mastery = visibleRatings.groupBy { it.strandCode }.entries.map { (code, rows) ->
-            val name = strands[code]?.name ?: code
-            val scores = rows.map { ratingScore(it.rating) }
+        // Graded homework and tagged exam questions are evidence too. They arrive with
+        // their own strand metadata (a tagged sub-strand may not have a rating yet), so
+        // the report can move a strand before anybody enters a manual CBC rating.
+        val evidence = assessmentRollup.evidence(clazz, canonicalTerm(term))
+        val visibleEvidence = evidence.filter { row ->
+            scope == null || subjectMatches(scope, row.subject.orEmpty(), clazz.gradeLevel, clazz.schoolId)
+        }
+        val evidenceByStrand = visibleEvidence.groupBy { it.strandCode }
+        val ratingsByStrand = visibleRatings.groupBy { it.strandCode }
+        val subjectByStrand = linkedMapOf<String, String>()
+        strands.forEach { (code, strand) -> subjectByStrand[code] = strand.subject }
+        visibleEvidence.forEach { subjectByStrand.putIfAbsent(it.strandCode, it.subject.orEmpty()) }
+        val mastery = (ratingsByStrand.keys + evidenceByStrand.keys).mapNotNull { code ->
+            val rows = ratingsByStrand[code].orEmpty()
+            val evidenceRows = evidenceByStrand[code].orEmpty()
+            if (rows.isEmpty() && evidenceRows.isEmpty()) return@mapNotNull null
+            val name = strands[code]?.name ?: evidenceRows.firstOrNull()?.strandName ?: code
+            val perLearner = linkedMapOf<UUID, MutableList<Double>>()
+            rows.forEach { perLearner.getOrPut(it.studentId) { mutableListOf() } += ratingScore(it.rating) }
+            evidenceRows.forEach { perLearner.getOrPut(it.learnerId) { mutableListOf() } += it.score }
+            val learnerAverages = perLearner.mapValues { it.value.average() }
+            val scores = rows.map { ratingScore(it.rating) } + evidenceRows.map { it.score }
             val average = scores.average()
+            val sources = linkedSetOf<String>()
+            if (rows.isNotEmpty()) sources.add("CBC_RATING")
+            if (evidenceRows.isNotEmpty()) evidenceRows.map { it.source }.forEach(sources::add)
             CbcStrandMasteryPayload(
                 strandCode = code,
                 strandName = name,
                 classAverage = round2(average),
-                studentBreakdown = rows.associate { it.studentId.toString() to masteryLevel(ratingScore(it.rating)) },
-                studentRatings = rows.associate { it.studentId.toString() to letterRating(it.rating) },
+                studentBreakdown = learnerAverages.mapValues { masteryLevel(it.value) }
+                    .entries.associate { it.key.toString() to it.value },
+                studentRatings = learnerAverages.mapValues { letterRatingFromScore(it.value) }
+                    .entries.associate { it.key.toString() to it.value },
                 isWeakStrand = average < WEAK_THRESHOLD,
                 recommendation = if (average < WEAK_THRESHOLD) "Reteach and practise " + name else null,
+                sources = sources.toList(),
+                sampleSize = scores.size,
             )
         }.sortedBy { it.classAverage }
         val overall = if (mastery.isEmpty()) 0.0 else mastery.map { it.classAverage }.average()
@@ -169,7 +197,7 @@ class CbcAnalyticsService(
                 ),
             )
         } else {
-            subjectImpactForScope(teacher, clazz, scope, strands, mastery, studentIds.size)
+            subjectImpactForScope(teacher, clazz, scope, subjectByStrand, mastery, studentIds.size)
         }
         return CbcClassReportPayload(
             classId = clazz.id.toString(),
@@ -282,6 +310,36 @@ class CbcAnalyticsService(
             ratingRepository.findAllByStudentIdInAndStrandCode(studentIds, strand.code)
         }
         val names = userRepository.findAllById(studentIds).associate { it.id to it.name }
+        val evidenceRows = assessmentRollup.evidence(clazz, null)
+            .filter { it.strandCode.equals(strand.code, ignoreCase = true) }
+        val ratedIds = ratings.map { it.studentId }.toSet()
+        val derivedRatings = evidenceRows
+            .groupBy { it.learnerId }
+            .filterKeys { it !in ratedIds }
+            .map { (learnerId, rows) ->
+                val average = rows.map { it.score }.average()
+                StudentStrandRatingPayload(
+                    studentId = learnerId.toString(),
+                    studentName = names[learnerId] ?: "",
+                    rating = letterRatingFromScore(average),
+                    lastUpdated = rows.maxOf { it.at }.toEpochMilli(),
+                    source = "ASSESSMENT",
+                    score = round2(average),
+                )
+            }
+            .sortedBy { it.studentName.lowercase() }
+        val assessmentHistory = evidenceRows
+            .groupBy { it.source + "|" + it.title }
+            .map { (key, rows) ->
+                StrandAssessmentPayload(
+                    id = key,
+                    title = rows.first().title,
+                    date = rows.maxOf { it.at }.toEpochMilli(),
+                    averageScore = round2(rows.map { it.score }.average()),
+                    type = rows.first().source,
+                )
+            }
+            .sortedByDescending { it.date }
         return StrandMasteryDetailPayload(
             strandCode = strand.code,
             strandName = strand.name,
@@ -294,8 +352,10 @@ class CbcAnalyticsService(
                     studentName = names[it.studentId] ?: "",
                     rating = it.rating,
                     lastUpdated = it.ratedAt.toEpochMilli(),
+                    source = "CBC_RATING",
                 )
-            },
+            } + derivedRatings,
+            assessmentHistory = assessmentHistory,
         )
     }
 
@@ -412,7 +472,7 @@ class CbcAnalyticsService(
         teacher: UserEntity,
         clazz: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity,
         scope: Set<String>,
-        strands: Map<String, com.afrithecus.brainbox.api.cbcratings.entity.CbcStrandEntity>,
+        subjectByStrand: Map<String, String>,
         mastery: List<CbcStrandMasteryPayload>,
         learnerCount: Int,
     ): List<SubjectTeacherPerformancePayload> {
@@ -422,7 +482,7 @@ class CbcAnalyticsService(
             .map { (label, entries) ->
                 val codes = entries.map { it.key }.toSet()
                 val subjectStrands = mastery.filter { strand ->
-                    subjectMatches(codes, strands[strand.strandCode]?.subject.orEmpty(), clazz.gradeLevel, clazz.schoolId)
+                    subjectMatches(codes, subjectByStrand[strand.strandCode].orEmpty(), clazz.gradeLevel, clazz.schoolId)
                 }
                 val average = if (subjectStrands.isEmpty()) 0.0 else subjectStrands.map { it.classAverage }.average()
                 SubjectTeacherPerformancePayload(
@@ -481,10 +541,10 @@ class CbcAnalyticsService(
     }
 
     /** Report-vocabulary letter for a stored rating (F50): ME and AE stay distinguishable. */
-    private fun letterRating(rating: String): String = when (rating.trim().uppercase()) {
-        "EXCEEDING" -> "EE"
-        "MEETING" -> "ME"
-        "APPROACHING" -> "AE"
+    private fun letterRatingFromScore(score: Double): String = when {
+        score >= 90 -> "EE"
+        score >= 70 -> "ME"
+        score >= 50 -> "AE"
         else -> "BE"
     }
 

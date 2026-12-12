@@ -188,9 +188,14 @@ data class MaterialInsightPayload(
     val generatedAt: Long,
     // Reach
     val assignedLearners: Int = 0,
+    /** Assigned learners who received the material through a class/homework/exam link. */
     val deliveredLearners: Int = 0,
     val openedLearners: Int = 0,
     val completedLearners: Int = 0,
+    /** Assigned learners with no view, progress, or submission in the window. */
+    val notOpenedLearners: Int = 0,
+    /** Names for [notOpenedLearners], so a teacher can follow up by name. */
+    val notOpenedStudentNames: List<String> = emptyList(),
     // Engagement
     val uniqueViewers: Int = 0,
     val viewDays: Int = 0,
@@ -341,6 +346,7 @@ data class MaterialInsightSummaryPayload(
     val assignedLearners: Int = 0,
     val openedLearners: Int = 0,
     val completedLearners: Int = 0,
+    val notOpenedLearners: Int = 0,
     val uniqueViewers: Int = 0,
     val viewDays: Int = 0,
     val averageTimeSpentSeconds: Long? = null,
@@ -364,6 +370,7 @@ data class MaterialInsightSummaryItem(
     val assignedLearners: Int = 0,
     val openedLearners: Int = 0,
     val completedLearners: Int = 0,
+    val notOpenedLearners: Int = 0,
     val completionRate: Double = 0.0,
     val averageQuizScore: Double? = null,
     val averageTimeSpentSeconds: Long? = null,

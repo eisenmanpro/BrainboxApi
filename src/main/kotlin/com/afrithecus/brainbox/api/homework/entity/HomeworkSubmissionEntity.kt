@@ -43,6 +43,10 @@ class HomeworkSubmissionEntity {
     @Column(name = "answers_json", columnDefinition = "text")
     var answersJson: String? = null
 
+    /** Exam submission that delivered this homework, when it links to an exam. */
+    @Column(name = "linked_exam_submission_id")
+    var linkedExamSubmissionId: UUID? = null
+
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 16)
     var status: SubmissionStatus = SubmissionStatus.PENDING

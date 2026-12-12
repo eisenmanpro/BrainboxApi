@@ -21,6 +21,10 @@ class HomeworkQuestionEntity {
     @Column(name = "homework_id", nullable = false, length = 128)
     var homeworkId: String = ""
 
+    /** Stable client id so an edit upserts instead of recreating the question. */
+    @Column(name = "client_id", length = 128)
+    var clientId: String? = null
+
     @Column(nullable = false)
     var text: String = ""
 

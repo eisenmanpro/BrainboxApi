@@ -262,6 +262,17 @@ class MaterialInsightService(
             MaterialInsightSourcePayload("MESSAGE", "Messages", messageCount + groupCount, true, "${messageCount} direct · ${groupCount} group"),
         )
 
+        // "Not opened" is assigned minus the learners with any activity in the window.
+        // Names are resolved here so the analytics screen can list who to follow up with
+        // instead of only showing a bare count.
+        val openedIds = viewerIds.toSet()
+        val notOpenedIds = assigned.filter { it !in openedIds }
+        val notOpenedNames = if (notOpenedIds.isEmpty()) {
+            emptyList()
+        } else {
+            userRepository.findAllById(notOpenedIds).map { it.name }.filter { it.isNotBlank() }.sorted()
+        }
+
         val trend = trend(progress.map { it.lastViewedAt }, views.map { it.createdAt }, window)
 
         return MaterialInsightPayload(
@@ -272,6 +283,8 @@ class MaterialInsightService(
             deliveredLearners = assigned.size,
             openedLearners = uniqueViewers,
             completedLearners = completions,
+            notOpenedLearners = notOpenedIds.size,
+            notOpenedStudentNames = notOpenedNames,
             uniqueViewers = uniqueViewers,
             viewDays = views.size,
             completions = completions,
@@ -306,7 +319,7 @@ class MaterialInsightService(
     @Transactional(readOnly = true)
     fun summary(teacher: UserEntity, range: String = DEFAULT_RANGE): MaterialInsightSummaryPayload {
         val window = window(range)
-        val posts = postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id)
+        val posts = postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id).filter { it.sourceExamId == null }
         val blocks = if (posts.isEmpty()) emptyList() else contentRepository.findAllByPostIdIn(posts.map { it.id })
             .groupBy { it.postId }
             .mapNotNull { (_, rows) -> rows.minByOrNull { it.orderIndex } }
@@ -324,6 +337,7 @@ class MaterialInsightService(
                 assignedLearners = payload.assignedLearners,
                 openedLearners = payload.openedLearners,
                 completedLearners = payload.completedLearners,
+                notOpenedLearners = payload.notOpenedLearners,
                 completionRate = payload.completionRate,
                 averageQuizScore = payload.averageQuizScore,
                 averageTimeSpentSeconds = payload.averageTimeSpentSeconds,
@@ -374,6 +388,7 @@ class MaterialInsightService(
             assignedLearners = payloads.sumOf { it.assignedLearners },
             openedLearners = payloads.sumOf { it.openedLearners },
             completedLearners = payloads.sumOf { it.completedLearners },
+            notOpenedLearners = payloads.sumOf { it.notOpenedLearners },
             uniqueViewers = payloads.sumOf { it.uniqueViewers },
             viewDays = payloads.sumOf { it.viewDays },
             averageTimeSpentSeconds = if (trackedLearners == 0 || trackedSeconds <= 0) null else trackedSeconds / trackedLearners,

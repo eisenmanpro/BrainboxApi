@@ -16,4 +16,6 @@ interface LearningPostRepository : JpaRepository<LearningPostEntity, UUID> {
 
     fun findAllByCreatedByIn(createdBy: Collection<UUID>): List<LearningPostEntity>
     fun findAllByStatusAndPublishAtLessThanEqual(status: String, at: Instant): List<LearningPostEntity>
+
+    fun findBySourceExamId(sourceExamId: UUID): LearningPostEntity?
 }

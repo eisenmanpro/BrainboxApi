@@ -207,6 +207,21 @@ class HomeworkWebTests(
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""{"feedback":"Redo Q3"}""")
         ).andExpect(status().isOk)
+        val returned = objectMapper.readValue(
+            mockMvc.perform(get("/homework/hw_12345").header("Authorization", auth(student1.sessionToken!!)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            StudentHomeworkPayload::class.java,
+        )
+        check(returned.status == "RETURNED")
+        check(returned.feedback == "Redo Q3")
+        // The single-submission read is part of the Android contract.
+        val one = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/homework/submission/${submissionId}").header("Authorization", auth(teacher.sessionToken!!))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            SubmissionPayload::class.java,
+        )
+        check(one.id == submissionId)
         mockMvc.perform(
             post("/homework/hw_12345/submit").header("Authorization", auth(student1.sessionToken!!))
                 .contentType(MediaType.APPLICATION_JSON)
@@ -286,6 +301,161 @@ class HomeworkWebTests(
     )
 
     @Test
+    fun `server-synced drafts survive and are deleted independently`() {
+        val host = signupStudent("0775000023", "HW High")
+        val teacher = newTeacher(host.user.schoolId!!, "0775777005")
+        val payload = """{"id":"hw_draft_sync","title":"Incomplete draft","description":"Still writing"}"""
+        mockMvc.perform(
+            post("/teacher/homework/drafts").header("Authorization", auth(teacher.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"id":"hw_draft_sync","payload":${objectMapper.writeValueAsString(payload)}}""")
+        ).andExpect(status().isOk)
+        val list = mockMvc.perform(
+            get("/teacher/homework/drafts").header("Authorization", auth(teacher.sessionToken!!))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        check(list.contains("hw_draft_sync"))
+        mockMvc.perform(
+            delete("/teacher/homework/drafts/hw_draft_sync").header("Authorization", auth(teacher.sessionToken!!))
+        ).andExpect(status().isNoContent)
+    }
+
+    @Test
+    fun `class filter and reminder authorization are scoped to the roster`() {
+        val host = signupStudent("0775000020", "HW High")
+        val teacher = newTeacher(host.user.schoolId!!, "0775777004")
+        val student = signupStudent("0775000021", "HW High")
+        val outsider = signupStudent("0775000022", "HW High")
+        val classId = createClass(teacher, listOf(student))
+        upsert(teacher, hwRequest("hw_scope_1", classId, assigned = emptyList()))
+
+        val filtered = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/homework?classId=$classId").header("Authorization", auth(teacher.sessionToken!!))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<HomeworkPayload>::class.java,
+        )
+        check(filtered.size == 1 && filtered.single().id == "hw_scope_1")
+
+        mockMvc.perform(
+            post("/teacher/homework/hw_scope_1/remind/${outsider.user.id}")
+                .header("Authorization", auth(teacher.sessionToken!!))
+        ).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun `linked exam question set grades from the real exam submission`() {
+        val host = signupStudent("0775000030", "HW High")
+        val teacher = newTeacher(host.user.schoolId!!, "0775777006")
+        val student = signupStudent("0775000031", "HW High")
+        val classId = createClass(teacher, listOf(student))
+
+        val examBody = """
+            {"id":"exam_link_1","examType":"QUIZ","classId":"$classId","title":"Fractions Quiz",
+             "subject":"MATHEMATICS","gradeLevel":3,"durationMinutes":30,"totalPoints":2,"difficulty":3,
+             "questions":[{"id":"q1","questionText":"2+2?","questionType":"MCQ","points":2,
+                           "options":["3","4"],"correctAnswer":"4"}],
+             "isPublished":true,"scope":"SCHOOL_GRADE_CLASS","term":"TERM_1"}
+        """.trimIndent()
+        val examJson = objectMapper.readTree(
+            mockMvc.perform(
+                post("/teacher/exams").header("Authorization", auth(teacher.sessionToken!!))
+                    .contentType(MediaType.APPLICATION_JSON).content(examBody)
+            ).andExpect(status().isOk).andReturn().response.contentAsString
+        )
+        val serverExamId = examJson.get("serverId").asString()
+        check(serverExamId.isNotBlank())
+
+        // The published quiz is in the learner's Quizzes tab and the learning hub.
+        val quizTab = mockMvc.perform(
+            get("/exams/hub/list?tab=quizzes").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        check(quizTab.contains(serverExamId))
+        val hubSearch = objectMapper.readTree(
+            mockMvc.perform(
+                get("/learning/search?q=Fractions").header("Authorization", auth(student.sessionToken!!))
+            ).andExpect(status().isOk).andReturn().response.contentAsString
+        )
+        var quizPostId: String? = null
+        for (node in hubSearch) {
+            if (node.get("title")?.asString() == "Fractions Quiz") {
+                quizPostId = node.get("id")?.asString()
+                break
+            }
+        }
+        check(quizPostId != null)
+        val quizContent = mockMvc.perform(
+            get("/learning/post/$quizPostId/content").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        check(quizContent.contains("answersWithheld"))
+        check(!quizContent.contains("correctAnswer"))
+
+        val session = objectMapper.readTree(
+            mockMvc.perform(get("/exams/$serverExamId/session").header("Authorization", auth(student.sessionToken!!)))
+                .andExpect(status().isOk).andReturn().response.contentAsString
+        )
+        val questionId = session.get("questions").get(0).get("id").asString()
+        mockMvc.perform(
+            post("/exams/$serverExamId/session/submit").header("Authorization", auth(student.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"$questionId":"4"}""")
+        ).andExpect(status().isOk)
+
+        val linkedHomework = HomeworkUpsertRequest(
+            id = "hw_link_1",
+            classId = classId,
+            title = "Fractions quiz homework",
+            description = "Complete the linked fractions quiz and submit here.",
+            subject = "MATHEMATICS",
+            gradeLevel = 3,
+            dueDate = System.currentTimeMillis() + 24L * 3600 * 1000,
+            submissionType = "EXAM_QUESTION_SET",
+            relatedExamId = serverExamId,
+            gradingMode = "AUTO_IMMEDIATE",
+            assignedStudentIds = listOf(student.user.id),
+        )
+        upsert(teacher, linkedHomework)
+
+        val submitted = objectMapper.readValue(
+            mockMvc.perform(
+                post("/homework/hw_link_1/submit").header("Authorization", auth(student.sessionToken!!))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("""{"clientSubmissionId":"sub_link_1"}""")
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            StudentHomeworkPayload::class.java,
+        )
+        check(submitted.status == "GRADED")
+        check(submitted.grade == 100)
+        check(submitted.linkedExam?.percentage == 100)
+    }
+
+    @Test
+    fun `legacy post_exam publish shim publishes a quiz draft`() {
+        val host = signupStudent("0775000032", "HW High")
+        val teacher = newTeacher(host.user.schoolId!!, "0775777007")
+        val student = signupStudent("0775000033", "HW High")
+        val classId = createClass(teacher, listOf(student))
+        val examBody = """
+            {"id":"exam_legacy_1","examType":"QUIZ","classId":"$classId","title":"Legacy Quiz",
+             "subject":"MATHEMATICS","gradeLevel":3,"durationMinutes":20,"totalPoints":1,"difficulty":2,
+             "questions":[{"id":"q1","questionText":"1+1?","questionType":"MCQ","points":1,
+                           "options":["1","2"],"correctAnswer":"2"}],
+             "isPublished":false,"scope":"SCHOOL_GRADE_CLASS","term":"TERM_1"}
+        """.trimIndent()
+        mockMvc.perform(
+            post("/teacher/exams").header("Authorization", auth(teacher.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON).content(examBody)
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            post("/teacher/content/material/post_exam_legacy_1/publish")
+                .header("Authorization", auth(teacher.sessionToken!!))
+        ).andExpect(status().isOk)
+        val quizTab = mockMvc.perform(
+            get("/exams/hub/list?tab=quizzes").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        check(quizTab.contains("Legacy Quiz"))
+    }
+
+    @Test
     fun `question set auto grades immediately and post completion`() {
         val host = signupStudent("0775000010", "HW High")
         val teacher = newTeacher(host.user.schoolId!!, "0775777003")
@@ -299,15 +469,32 @@ class HomeworkWebTests(
         check(created.questions?.size == 3)
         check(createdBody.contains("correctAnswer")) // teacher keeps keys
 
-        // Student payload exposes the type but never question keys.
+        // An older client (Android) edits without sending questions; the stored set
+        // must survive instead of being deleted and recreated.
+        val androidEditResponse = mockMvc.perform(
+            put("/teacher/homework/hw_q1").header("Authorization", auth(teacher.sessionToken!!))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(immediate.copy(questions = null)))
+        ).andReturn().response
+        check(androidEditResponse.status == 200) { androidEditResponse.contentAsString }
+        val afterAndroidEdit = objectMapper.readValue(
+            mockMvc.perform(get("/teacher/homework/hw_q1").header("Authorization", auth(teacher.sessionToken!!)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            HomeworkPayload::class.java,
+        )
+        check(afterAndroidEdit.questions?.size == 3)
+
+        // Student payload exposes the type and sanitized questions, never keys.
         val studentDetailRaw = mockMvc.perform(
             get("/homework/hw_q1").header("Authorization", auth(student.sessionToken!!))
         ).andExpect(status().isOk).andReturn().response.contentAsString
         check(!studentDetailRaw.contains("correctAnswer"))
-        check(!studentDetailRaw.contains("2+2?"))
+        check(!studentDetailRaw.contains("explanation"))
         val studentDetail = objectMapper.readValue(studentDetailRaw, StudentHomeworkPayload::class.java)
         check(studentDetail.type == "EXAM_QUESTION_SET")
         check(studentDetail.status == "PENDING")
+        check(studentDetail.questions?.size == 3)
+        check(studentDetail.questions!!.any { it.text.startsWith("2+2") })
 
         // answers reference the real question ids; all correct -> 100%
         val answers = mutableMapOf<String, String>()

@@ -17,6 +17,7 @@ import com.afrithecus.brainbox.api.exams.model.QuestionType
 import com.afrithecus.brainbox.api.exams.repository.ExamQuestionRepository
 import com.afrithecus.brainbox.api.exams.repository.ExamRepository
 import com.afrithecus.brainbox.api.exams.repository.ExamSectionRepository
+import com.afrithecus.brainbox.api.exams.repository.ExamSubmissionRepository
 import com.afrithecus.brainbox.api.exams.repository.TeacherQuestionBankRepository
 import com.afrithecus.brainbox.api.exams.web.TeacherExamPayload
 import com.afrithecus.brainbox.api.exams.web.TeacherExamSectionPayload
@@ -47,6 +48,7 @@ class TeacherExamService(
     private val examRepository: ExamRepository,
     private val questionRepository: ExamQuestionRepository,
     private val sectionRepository: ExamSectionRepository,
+    private val submissionRepository: ExamSubmissionRepository,
     private val bankRepository: TeacherQuestionBankRepository,
     private val classRepository: TeacherClassRepository,
     private val contentRepository: LearningContentRepository,
@@ -56,12 +58,20 @@ class TeacherExamService(
     private val clock: Clock,
     private val termService: SchoolTermService,
     private val accessPolicy: com.afrithecus.brainbox.api.classes.TeacherAccessPolicy,
+    private val quizProjection: QuizProjectionService,
 ) {
 
     @Transactional(readOnly = true)
     fun list(teacher: UserEntity): List<TeacherExamPayload> {
         requireTeacher(teacher)
         return examRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id).map(::toPayload)
+    }
+
+    /** One owned exam by client id or server UUID; keys are teacher-visible. */
+    @Transactional(readOnly = true)
+    fun get(teacher: UserEntity, examId: String): TeacherExamPayload {
+        requireTeacher(teacher)
+        return toPayload(requireOwnedExam(teacher, examId))
     }
 
     /** Idempotent upsert keyed on the client-supplied exam id. */
@@ -83,6 +93,7 @@ class TeacherExamService(
         replaceSections(exam, request)
         replaceQuestions(exam, request)
         refreshTotals(exam)
+        quizProjection.project(exam)
         return toPayload(exam)
     }
 
@@ -95,6 +106,7 @@ class TeacherExamService(
         replaceSections(exam, request)
         replaceQuestions(exam, request)
         refreshTotals(exam)
+        quizProjection.project(exam)
         return toPayload(exam)
     }
 
@@ -103,6 +115,10 @@ class TeacherExamService(
     fun delete(teacher: UserEntity, examId: String) {
         requireTeacher(teacher)
         val exam = ownExam(teacher, examId) ?: return
+        if (submissionRepository.findAllByExamId(exam.id).isNotEmpty()) {
+            throw conflict("This exam has submissions; archive it instead of deleting it")
+        }
+        quizProjection.archive(exam.id)
         examRepository.delete(exam)
         examRepository.flush()
     }
@@ -117,6 +133,7 @@ class TeacherExamService(
         exam.status = ExamStatus.PUBLISHED
         if (exam.scope == ExamScope.GLOBAL) exam.reviewState = "UNREVIEWED"
         examRepository.saveAndFlush(exam)
+        quizProjection.project(exam)
         return toPayload(exam)
     }
 
@@ -226,11 +243,13 @@ class TeacherExamService(
         val sections = sectionRepository.findAllByExamIdOrderBySortOrderAsc(exam.id)
         return TeacherExamPayload(
             id = exam.clientId ?: exam.id.toString(),
+            serverId = exam.id.toString(),
             classId = exam.classId?.toString() ?: "",
             teacherId = exam.createdBy.toString(),
             schoolId = exam.schoolId?.toString() ?: "",
             title = exam.title,
             subject = exam.subject,
+            examType = exam.examType.name,
             gradeLevel = exam.gradeLevel ?: 0,
             durationMinutes = exam.durationMinutes,
             totalPoints = if (exam.totalPoints > 0) exam.totalPoints else questions.sumOf { it.points },
@@ -302,6 +321,7 @@ class TeacherExamService(
         exam.title = title
         exam.subject = subject
         exam.classId = classId
+        exam.examType = parseExamType(request.examType, exam.examType)
         exam.gradeLevel = request.gradeLevel.takeIf { it > 0 }
         exam.durationMinutes = request.durationMinutes.coerceAtLeast(0)
         exam.difficulty = request.difficulty.coerceIn(1, 5)
@@ -455,6 +475,14 @@ class TeacherExamService(
     private fun parseQuestionType(raw: String): QuestionType =
         runCatching { QuestionType.valueOf(raw.trim().uppercase()) }.getOrNull()
             ?: throw invalidArgument("Unknown question type: " + raw)
+
+    private fun parseExamType(raw: String?, current: ExamType): ExamType {
+        val value = raw?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return current
+        val parsed = runCatching { ExamType.valueOf(value) }.getOrNull()
+            ?: throw invalidArgument("Unknown exam type: " + raw)
+        if (parsed == ExamType.TRADITIONAL) throw invalidArgument("Traditional exams are authored elsewhere")
+        return parsed
+    }
 
     private companion object {
         val TERMS = setOf("TERM_1", "TERM_2", "TERM_3")

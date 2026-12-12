@@ -126,6 +126,7 @@ class ExamSessionService(
 
         val results = questions.map { question ->
             val userValue = answersBody.get(question.id.toString())
+                ?: question.clientId?.let { answersBody.get(it) }
             val outcome = autoGrader.grade(question, userValue)
             score += outcome.pointsEarned
             if (outcome.isCorrect) correctCount++
@@ -198,8 +199,8 @@ class ExamSessionService(
 
     private fun examForUser(userId: UUID, examIdRaw: String): ExamEntity {
         val id = runCatching { UUID.fromString(examIdRaw) }.getOrNull()
-            ?: throw invalidArgument("exam id is not a valid identifier")
-        val exam = examRepository.findById(id).orElse(null) ?: throw notFound("Exam not found")
+        val exam = (id?.let { examRepository.findById(it).orElse(null) } ?: examRepository.findByClientId(examIdRaw))
+            ?: throw notFound("Exam not found")
         val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
         val visible = when (exam.scope) {
             ExamScope.GLOBAL -> true

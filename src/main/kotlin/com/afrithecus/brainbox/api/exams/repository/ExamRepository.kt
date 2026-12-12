@@ -22,6 +22,9 @@ interface ExamRepository : JpaRepository<ExamEntity, UUID> {
     /** Exams authored for one class (GB-04's class-scoped exam-submission read). */
     fun findAllByClassId(classId: UUID): List<ExamEntity>
 
+    /** School-scoped exams (classId null) for a grade's strand rollup. */
+    fun findAllBySchoolIdAndStatus(schoolId: UUID, status: ExamStatus): List<ExamEntity>
+
     /** Personal practice papers belong to exactly one learner (§B7). */
     fun findAllByOwnerUserIdAndScopeOrderByCreatedAtDesc(
         ownerUserId: UUID,

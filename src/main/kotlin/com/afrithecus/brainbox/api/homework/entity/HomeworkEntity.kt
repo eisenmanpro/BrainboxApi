@@ -80,6 +80,13 @@ class HomeworkEntity {
     @Column(name = "related_document_id", length = 64)
     var relatedDocumentId: String? = null
 
+    /**
+     * Published exam (digital quiz or practice paper) that delivers a graded
+     * question set. Question-set homework may use this instead of inline questions.
+     */
+    @Column(name = "related_exam_id", length = 64)
+    var relatedExamId: String? = null
+
     /** Learning material block id assigned as reading/context for this homework. */
     @Column(name = "related_material_id", length = 64)
     var relatedMaterialId: String? = null

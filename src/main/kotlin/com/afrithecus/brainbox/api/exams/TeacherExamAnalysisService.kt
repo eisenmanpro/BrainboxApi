@@ -190,7 +190,7 @@ class TeacherExamAnalysisService(
             for (question in questions) {
                 if (!requiresReview(question)) continue
                 if ((submission.id to question.id) in reviewed) continue
-                val studentAnswer = answers[question.id.toString()]?.let(::answerText) ?: ""
+                val studentAnswer = (answers[question.id.toString()] ?: question.clientId?.let { answers[it] })?.let(::answerText) ?: ""
                 items += TeacherReviewQueueItemPayload(
                     submissionId = submission.id.toString(),
                     examId = exam.clientId ?: exam.id.toString(),
@@ -321,10 +321,12 @@ class TeacherExamAnalysisService(
         return questions.map { question ->
             val id = question.id.toString()
             val review = reviews[submission.id to question.id]
+            val storedResult = stored[id] ?: question.clientId?.let { stored[it] }
+            val answer = answers[id] ?: question.clientId?.let { answers[it] }
             val marked = when {
                 review != null -> Marked(review.mark, review.mark >= question.points)
-                stored[id] != null -> Marked(stored[id]!!.pointsEarned, stored[id]!!.isCorrect)
-                else -> autoGrader.grade(question, answers[id])
+                storedResult != null -> Marked(storedResult.pointsEarned, storedResult.isCorrect)
+                else -> autoGrader.grade(question, answer)
                     .let { Marked(it.pointsEarned, it.isCorrect) }
             }
             QuestionGradingDetailPayload(
@@ -390,6 +392,7 @@ class TeacherExamAnalysisService(
             var skipped = 0
             submissions.forEach { submission ->
                 val node = answers(submission)[question.id.toString()]
+                    ?: question.clientId?.let { answers(submission)[it] }
                 when {
                     node == null || node.isNull -> skipped++
                     autoGrader.grade(question, node).isCorrect -> correct++
@@ -442,7 +445,7 @@ class TeacherExamAnalysisService(
                 val id = item.get("questionId")?.asString()
                 val obj = mapper.createObjectNode()
                 obj.put("questionId", id)
-                if (id == questionId.toString()) {
+                if (id == questionId.toString() || (question.clientId != null && id == question.clientId)) {
                     found = true
                     obj.put("isCorrect", mark >= question.points)
                     obj.put("pointsEarned", mark)
@@ -457,7 +460,7 @@ class TeacherExamAnalysisService(
         }
         if (!found) {
             val obj = mapper.createObjectNode()
-            obj.put("questionId", questionId.toString())
+            obj.put("questionId", question.clientId ?: questionId.toString())
             obj.put("isCorrect", mark >= question.points)
             obj.put("pointsEarned", mark)
             obj.put("reviewed", true)

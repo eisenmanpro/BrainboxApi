@@ -95,7 +95,11 @@ class ExamResultProjector(
     )
 
     private fun project(json: String?, questions: List<ExamQuestionEntity>): Projection {
-        val meta = questions.associateBy { it.id.toString() }
+        val meta = LinkedHashMap<String, ExamQuestionEntity>()
+        questions.forEach { q ->
+            meta[q.id.toString()] = q
+            q.clientId?.takeIf { it.isNotBlank() }?.let { meta[it] = q }
+        }
         val entries = parse(json)
         val earned = LinkedHashMap<String, Int>()
         val possible = LinkedHashMap<String, Int>()

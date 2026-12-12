@@ -89,7 +89,8 @@ class ExamCatalogService(
     @Transactional(readOnly = true)
     fun detail(userId: UUID, examIdRaw: String): ExamDetail {
         val user = loadUser(userId)
-        val exam = examRepository.findById(parseId(examIdRaw)).orElse(null)
+        val id = runCatching { UUID.fromString(examIdRaw) }.getOrNull()
+        val exam = (id?.let { examRepository.findById(it).orElse(null) } ?: examRepository.findByClientId(examIdRaw))
             ?: throw notFound("Exam not found")
         if (exam.status != ExamStatus.PUBLISHED || !isVisible(exam, user)) {
             throw notFound("Exam not found")

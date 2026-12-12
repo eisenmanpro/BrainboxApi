@@ -31,6 +31,12 @@ class TeacherExamController(
     fun list(@AuthenticationPrincipal currentUser: CurrentUser): List<TeacherExamPayload> =
         service.list(teacher(currentUser))
 
+    @GetMapping("/{examId}")
+    fun get(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+        @PathVariable examId: String,
+    ): TeacherExamPayload = service.get(teacher(currentUser), examId)
+
     @PostMapping
     fun create(
         @AuthenticationPrincipal currentUser: CurrentUser,

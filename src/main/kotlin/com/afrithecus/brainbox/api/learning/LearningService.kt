@@ -108,6 +108,8 @@ class LearningService(
             ?: throw notFound("Learning material not found")
         val post = postRepository.findById(content.postId).orElse(null)
             ?: throw notFound("Learning material not found")
+        // An archived quiz projection is not a shared draft; its source exam is gone.
+        if (post.sourceExamId != null && !post.isPublished) throw notFound("Learning material not found")
         // A message/group share is an explicit grant, so a shared draft must be
         // readable before it is published. Unrelated users still fail isVisible().
         if (!isVisible(post, user)) throw notFound("Learning material not found")

@@ -91,6 +91,7 @@ class TeacherContentService(
     private val versionRepository: MaterialVersionRepository,
     private val materialInsightService: MaterialInsightService,
     private val materialAccess: MaterialAccessService,
+    private val quizProjection: com.afrithecus.brainbox.api.exams.QuizProjectionService,
     private val mapper: ObjectMapper,
     private val clock: Clock,
 ) {
@@ -98,7 +99,7 @@ class TeacherContentService(
     @Transactional(readOnly = true)
     fun posts(teacher: UserEntity): List<TeacherPostPayload> {
         requireTeacher(teacher)
-        val rows = postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id)
+        val rows = postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id).filter { it.sourceExamId == null }
         val names = userRepository.findAllById(rows.map { it.createdBy }.distinct()).associate { it.id to it.name }
         return rows.map { postPayload(it, names[it.createdBy] ?: "") }
     }
@@ -106,7 +107,9 @@ class TeacherContentService(
     @Transactional(readOnly = true)
     fun content(teacher: UserEntity, type: String?): List<TeacherContentPayload> {
         requireTeacher(teacher)
-        val postIds = postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id).map { it.id }
+        val postIds = postRepository.findAllByCreatedByOrderByCreatedAtDesc(teacher.id)
+            .filter { it.sourceExamId == null }
+            .map { it.id }
         if (postIds.isEmpty()) return emptyList()
         val filter = type?.takeIf { it.isNotBlank() }?.let { materialType(it) }
         val rows = contentRepository.findAllByPostIdIn(postIds)
@@ -587,6 +590,25 @@ class TeacherContentService(
     @Transactional
     fun publishMaterial(teacher: UserEntity, materialIdRaw: String, publishDate: Long?): TeacherContentPayload {
         requireTeacher(teacher)
+        // A quick quiz publishes through the legacy post_{examId} id. The exam is
+        // the source of truth; this route must create/upsert its hub projection
+        // instead of treating the id as a material UUID (assumptions §134).
+        if (materialIdRaw.startsWith("post_")) {
+            val clientId = materialIdRaw.removePrefix("post_")
+            val exam = examRepository.findByClientId(clientId)
+                ?: runCatching { UUID.fromString(clientId) }.getOrNull()?.let { examRepository.findById(it).orElse(null) }
+                ?: throw notFound("Quiz not found")
+            if (exam.createdBy != teacher.id) throw ApiException(ApiErrorCode.FORBIDDEN, "Not your quiz")
+            if (exam.status != com.afrithecus.brainbox.api.exams.model.ExamStatus.PUBLISHED) {
+                exam.status = com.afrithecus.brainbox.api.exams.model.ExamStatus.PUBLISHED
+                examRepository.saveAndFlush(exam)
+            }
+            quizProjection.project(exam)
+            val post = postRepository.findBySourceExamId(exam.id) ?: throw notFound("Quiz content not found")
+            val content = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id).firstOrNull()
+                ?: throw notFound("Quiz content not found")
+            return contentPayload(content)
+        }
         val content = ownContent(teacher, materialIdRaw)
         val post = postRepository.findById(content.postId).orElseThrow { notFound("Post not found") }
         val now = clock.instant()

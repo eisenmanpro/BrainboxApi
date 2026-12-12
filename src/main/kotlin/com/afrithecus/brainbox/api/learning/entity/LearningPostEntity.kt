@@ -104,4 +104,8 @@ class LearningPostEntity : BaseEntity() {
 
     @Column(name = "created_by", nullable = false)
     var createdBy: UUID = UUID.randomUUID()
+
+    /** Exam this post projects into the learning hub (published quizzes only). */
+    @Column(name = "source_exam_id")
+    var sourceExamId: UUID? = null
 }

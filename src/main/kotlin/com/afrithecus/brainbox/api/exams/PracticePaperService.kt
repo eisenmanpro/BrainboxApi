@@ -99,6 +99,7 @@ class PracticePaperService(
         var correctCount = 0
         val results = questions.map { question ->
             val userValue = answers.get(question.id.toString())
+                ?: question.clientId?.let { answers.get(it) }
             val outcome = autoGrader.grade(question, userValue)
             score += outcome.pointsEarned
             if (outcome.isCorrect) correctCount += 1

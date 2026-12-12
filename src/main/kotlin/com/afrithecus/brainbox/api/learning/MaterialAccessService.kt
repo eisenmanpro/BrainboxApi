@@ -45,6 +45,12 @@ class MaterialAccessService(
             )
         ) return true
 
+        // A quiz hub card is readable exactly when its source exam is readable.
+        post.sourceExamId?.let { examId ->
+            val exam = exams.findById(examId).orElse(null)
+            if (exam != null && exam.status == ExamStatus.PUBLISHED && examGrants(exam, user)) return true
+        }
+
         val materialIds = contents.findAllByPostIdOrderByOrderIndexAsc(post.id).map { it.id.toString() }
         if (materialIds.isEmpty()) return false
 
