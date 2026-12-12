@@ -14,7 +14,11 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 
-/** Live classes (doc 05 §4): list/detail/register/attendance/polls. */
+/**
+ * Student/participant live-class surface (doc 05 §4): list/detail/register/
+ * attendance/polls/chat/participants. Every read is scoped to the stored
+ * visibility; the caller cannot enumerate another school's or class's session.
+ */
 @RestController
 @RequestMapping("/live")
 class LiveClassController(
@@ -23,25 +27,34 @@ class LiveClassController(
 ) {
 
     @GetMapping("/now")
-    fun liveNow(): List<LiveClassPayload> = service.ongoing()
+    fun liveNow(@AuthenticationPrincipal current: CurrentUser): List<LiveClassPayload> =
+        service.ongoing(current)
 
     @GetMapping("/upcoming")
-    fun upcoming(): List<LiveClassPayload> = service.upcoming()
+    fun upcoming(@AuthenticationPrincipal current: CurrentUser): List<LiveClassPayload> =
+        service.upcoming(current)
 
     @GetMapping("/ongoing")
-    fun ongoing(): List<LiveClassPayload> = service.ongoing()
+    fun ongoing(@AuthenticationPrincipal current: CurrentUser): List<LiveClassPayload> =
+        service.ongoing(current)
 
     @GetMapping("/completed")
-    fun completed(): List<LiveClassPayload> = service.completed()
+    fun completed(@AuthenticationPrincipal current: CurrentUser): List<LiveClassPayload> =
+        service.completed(current)
 
     @GetMapping("/replays")
-    fun replays(): List<RecordedReplayPayload> = service.replays()
+    fun replays(@AuthenticationPrincipal current: CurrentUser): List<RecordedReplayPayload> =
+        service.replays(current)
 
     @GetMapping("/spotlight")
-    fun spotlight(): TeacherSpotlightPayload = service.spotlight()
+    fun spotlight(@AuthenticationPrincipal current: CurrentUser): TeacherSpotlightPayload =
+        service.spotlight(current)
 
     @GetMapping("/class/{classId}")
-    fun detail(@PathVariable classId: String): LiveClassPayload = service.detail(classId)
+    fun detail(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable classId: String,
+    ): LiveClassPayload = service.detail(current, classId)
 
     @PostMapping("/class/{classId}/register")
     fun register(
@@ -57,7 +70,17 @@ class LiveClassController(
     ): Map<String, String> = service.recordAttendance(current, classId, request)
 
     @GetMapping("/class/{classId}/polls")
-    fun polls(@PathVariable classId: String): List<LivePollPayload> = service.polls(classId)
+    fun polls(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable classId: String,
+    ): List<LivePollPayload> = service.polls(current, classId)
+
+    /** The persisted transcript for anyone who may see the class (chat permission applied on send). */
+    @GetMapping("/class/{classId}/messages")
+    fun messages(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable classId: String,
+    ): List<ChatMessagePayload> = hosting.messages(current, classId)
 
     @PostMapping("/class/{classId}/messages")
     fun sendMessage(
@@ -65,6 +88,13 @@ class LiveClassController(
         @PathVariable classId: String,
         @RequestBody message: ChatMessagePayload,
     ): ChatMessagePayload = hosting.sendMessage(current, classId, message)
+
+    /** Participant roster for the learner/teacher preview surface. */
+    @GetMapping("/class/{classId}/participants")
+    fun participants(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable classId: String,
+    ): List<LiveClassParticipantPayload> = hosting.participantsFor(current, classId)
 
     @PostMapping("/class/{classId}/poll")
     fun createPoll(

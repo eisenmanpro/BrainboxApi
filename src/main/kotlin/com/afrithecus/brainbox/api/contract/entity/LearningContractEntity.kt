@@ -21,6 +21,21 @@ class LearningContractEntity : BaseEntity() {
     @Column(name = "child_id", nullable = false)
     var childId: UUID = UUID.randomUUID()
 
+    @Column(nullable = false, length = 200)
+    var title: String = ""
+
+    @Column(name = "class_id")
+    var classId: UUID? = null
+
+    @Column(name = "grade_level", length = 64)
+    var gradeLevel: String? = null
+
+    @Column(name = "review_cadence", nullable = false, length = 16)
+    var reviewCadence: String = "WEEKLY"
+
+    @Column(columnDefinition = "text")
+    var notes: String? = null
+
     @Column(nullable = false, length = 32)
     var term: String = ""
 

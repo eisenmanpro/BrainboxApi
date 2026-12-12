@@ -149,6 +149,8 @@ data class AttendanceStudentDetailPayload(
     val present: Int = 0,
     val late: Int = 0,
     val absent: Int = 0,
+    val absentWithPermission: Int = 0,
+    val lateWithPermission: Int = 0,
     val excused: Int = 0,
     val days: List<AttendanceStudentDayPayload> = emptyList(),
 )

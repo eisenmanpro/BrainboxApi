@@ -139,6 +139,8 @@ class PracticePaperService(
     fun content(userId: UUID, examIdRaw: String): ExamContentPayload {
         val exam = practicePaperForReader(userId, examIdRaw)
         val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
+        // A learner-facing view never carries answer keys; the teacher preview path
+        // (teacherContent) is the only one that includes them.
         return buildContent(exam, user, includeKeys = false)
     }
 

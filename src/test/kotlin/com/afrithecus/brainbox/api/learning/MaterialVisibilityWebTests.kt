@@ -13,7 +13,10 @@ import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
 import com.afrithecus.brainbox.api.exams.TeacherExamService
+import com.afrithecus.brainbox.api.exams.ExamCatalogService
+import com.afrithecus.brainbox.api.exams.ExamSessionService
 import com.afrithecus.brainbox.api.exams.web.TeacherExamPayload
+import com.afrithecus.brainbox.api.exams.web.TeacherQuestionPayload
 import com.afrithecus.brainbox.api.homework.TeacherHomeworkService
 import com.afrithecus.brainbox.api.homework.web.HomeworkUpsertRequest
 import com.afrithecus.brainbox.api.learning.LearningService
@@ -54,6 +57,8 @@ class MaterialVisibilityWebTests(
     @Autowired private val homeworkService: TeacherHomeworkService,
     @Autowired private val learningService: LearningService,
     @Autowired private val examService: TeacherExamService,
+    @Autowired private val examCatalog: ExamCatalogService,
+    @Autowired private val examSessions: ExamSessionService,
     @Autowired private val schools: SchoolRepository,
 ) {
     private fun teacher(phone: String): UserEntity = users.save(UserEntity().apply {
@@ -267,5 +272,113 @@ class MaterialVisibilityWebTests(
             Array<LearningPostPayload>::class.java,
         )
         check(publicFeed.any { it.id == postId }) { "a global material must reach other teachers" }
+    }
+
+    @Test
+    fun `a targeted quiz stays hidden from the rest of the class and does not grant its material`() {
+        val school = schools.save(SchoolEntity().apply { name = "Targeting School"; isActive = true })
+        val owner = teacher("0744000201")
+        owner.schoolId = school.id
+        users.save(owner)
+        val assigned = learner("0744000994", school.id)
+        val other = learner("0744000995", school.id)
+        val clazz = classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = owner.id
+            schoolId = school.id
+            name = "8B"
+            gradeLevel = "8"
+            subject = "Mathematics"
+            isActive = true
+        })
+        classSubjects.save(TeacherClassSubjectEntity().apply {
+            schoolId = school.id
+            teacherId = owner.id
+            classId = clazz.id
+            subjectCode = "MATHEMATICS"
+            assignedBy = owner.id
+        })
+        listOf(assigned, other).forEach { learner ->
+            memberships.save(ClassMembershipEntity().apply {
+                classId = clazz.id
+                studentId = learner.id
+            })
+        }
+
+        val postId = UUID.randomUUID().toString()
+        val materialId = UUID.randomUUID().toString()
+        val ownerToken = token(owner)
+        mockMvc.perform(
+            post("/teacher/content/post").header("Authorization", auth(ownerToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(TeacherPostPayload(
+                    id = postId,
+                    title = "Targeted quiz reading",
+                    subject = "MATHEMATICS",
+                    gradeLevel = "8",
+                    description = "Private context for a targeted quiz.",
+                    scope = "SCHOOL_GRADE_CLASS",
+                    visibility = "PRIVATE",
+                )))
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            put("/teacher/content/material/" + materialId).header("Authorization", auth(ownerToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(MaterialUpdateRequest(
+                    TeacherPostPayload(
+                        id = postId,
+                        title = "Targeted quiz reading",
+                        subject = "MATHEMATICS",
+                        gradeLevel = "8",
+                        description = "Private context for a targeted quiz.",
+                        scope = "SCHOOL_GRADE_CLASS",
+                        visibility = "PRIVATE",
+                    ),
+                    TeacherContentPayload(
+                        id = materialId, postId = postId, type = "NOTES", title = "Targeted quiz reading",
+                        content = "Only the targeted learner may read this.", durationMinutes = 10, orderIndex = 0,
+                    ),
+                )))
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            post("/teacher/content/material/" + materialId + "/publish").header("Authorization", auth(ownerToken))
+        ).andExpect(status().isOk)
+
+        val created = examService.create(owner, TeacherExamPayload(
+            id = "exam_target_1",
+            classId = clazz.id.toString(),
+            title = "Targeted fractions quiz",
+            subject = "Mathematics",
+            examType = "QUIZ",
+            gradeLevel = 8,
+            durationMinutes = 20,
+            relatedMaterialId = materialId,
+            isPublished = true,
+            assignedStudentIds = listOf(assigned.id.toString()),
+            questions = listOf(TeacherQuestionPayload(
+                id = "q_target_1",
+                questionText = "2+2?",
+                questionType = "MCQ",
+                points = 1,
+                options = listOf("3", "4"),
+                correctAnswer = "4",
+            )),
+        ))
+        check(created.assignedStudentIds == listOf(assigned.id.toString()))
+
+        check(examCatalog.listByTab(assigned.id, "quizzes").any { it.title == "Targeted fractions quiz" }) {
+            "the target learner must see the quiz"
+        }
+        check(examCatalog.listByTab(other.id, "quizzes").none { it.title == "Targeted fractions quiz" }) {
+            "an unassigned classmate must not see a targeted quiz"
+        }
+        check(runCatching { examSessions.start(other.id, created.serverId) }.isFailure) {
+            "an unassigned classmate must not start a targeted quiz by id"
+        }
+        check(learningService.detail(assigned, postId).id == postId) {
+            "the targeted learner must reach the linked material"
+        }
+        check(runCatching { learningService.detail(other, postId) }.isFailure) {
+            "the quiz grant must not leak the linked material to a classmate"
+        }
     }
 }

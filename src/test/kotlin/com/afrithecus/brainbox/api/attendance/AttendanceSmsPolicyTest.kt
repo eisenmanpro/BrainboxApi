@@ -183,6 +183,15 @@ class AttendanceSmsPolicyTest {
     fun `only absent justifies a paid message`() {
         check(decide(status = AttendanceStatus.LATE).skipReason == AttendanceSmsPolicy.SkipReason.STATUS_NOT_ABSENT)
         check(decide(status = AttendanceStatus.PRESENT).skipReason == AttendanceSmsPolicy.SkipReason.STATUS_NOT_ABSENT)
+        check(
+            decide(status = AttendanceStatus.ABSENT_WITH_PERMISSION).skipReason ==
+                AttendanceSmsPolicy.SkipReason.STATUS_NOT_ABSENT,
+        )
+        check(
+            decide(status = AttendanceStatus.LATE_WITH_PERMISSION).skipReason ==
+                AttendanceSmsPolicy.SkipReason.STATUS_NOT_ABSENT,
+        )
+        check(decide(status = AttendanceStatus.EXCUSED).skipReason == AttendanceSmsPolicy.SkipReason.STATUS_NOT_ABSENT)
     }
 
     @Test

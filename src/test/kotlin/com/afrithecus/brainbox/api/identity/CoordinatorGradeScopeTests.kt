@@ -172,7 +172,24 @@ class CoordinatorGradeScopeTests(
             studentName = grade9Student.name, date = now, status = "PRESENT",
         )
         expectForbidden { attendance.submit(current, listOf(foreign)) }
-        val own = foreign.copy(id = "att_4", classId = grade4Class.id.toString(), studentId = grade4Student.id.toString())
+        // Attendance is Monday–Friday only; use a fixed weekday inside the current month.
+        val schoolDay = java.time.LocalDate.now()
+            .let { day ->
+                when (day.dayOfWeek) {
+                    java.time.DayOfWeek.SATURDAY -> day.minusDays(1)
+                    java.time.DayOfWeek.SUNDAY -> day.minusDays(2)
+                    else -> day
+                }
+            }
+            .atStartOfDay(java.time.ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
+        val own = foreign.copy(
+            id = "att_4",
+            classId = grade4Class.id.toString(),
+            studentId = grade4Student.id.toString(),
+            date = schoolDay,
+        )
         check(attendance.submit(current, listOf(own)).isNotEmpty())
     }
 

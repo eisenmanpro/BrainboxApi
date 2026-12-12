@@ -10,6 +10,7 @@ import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.model.SubscriptionStatus
 import com.afrithecus.brainbox.api.identity.model.SubscriptionTier
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.notification.model.NotificationType
 import com.afrithecus.brainbox.api.notification.repository.NotificationRepository
 import com.afrithecus.brainbox.api.notification.web.AppNotificationPayload
 import com.afrithecus.brainbox.api.notification.web.CreateNewsRequest
@@ -149,6 +150,30 @@ class NotificationNewsWebTests(
         mockMvc.perform(delete("/notifications?userId=${admin.id}").header("Authorization", auth(adminToken)))
             .andExpect(status().isNoContent)
         check(notifications(adminToken, admin.id.toString(), "&includeArchived=true").isEmpty())
+    }
+
+    @Test
+    fun `batch fan-out writes one row per recipient and dedupes on replay`() {
+        val one = newUser("0779000020", "notify.batch.one@test", Role.STUDENT)
+        val two = newUser("0779000021", "notify.batch.two@test", Role.STUDENT)
+        val ids = listOf(one.id, two.id, one.id)
+        notificationService.notifyUsers(
+            userIds = ids,
+            title = "Batch",
+            message = "One row each",
+            type = NotificationType.MESSAGE,
+            dedupeKey = "batch:test:1",
+        )
+        // Replaying the same fan-out must not duplicate the in-app row.
+        notificationService.notifyUsers(
+            userIds = ids,
+            title = "Batch",
+            message = "One row each",
+            type = NotificationType.MESSAGE,
+            dedupeKey = "batch:test:1",
+        )
+        check(notificationRepository.findAllByUserIdAndDedupeKeyStartingWith(one.id, "batch:test:").size == 1)
+        check(notificationRepository.findAllByUserIdAndDedupeKeyStartingWith(two.id, "batch:test:").size == 1)
     }
 
     @Test

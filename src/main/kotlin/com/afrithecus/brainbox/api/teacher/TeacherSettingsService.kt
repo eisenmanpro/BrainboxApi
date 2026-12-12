@@ -13,6 +13,8 @@ import com.afrithecus.brainbox.api.identity.model.SubRole
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.TeacherCodeRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.profile.entity.UserSettingsEntity
+import com.afrithecus.brainbox.api.profile.repository.UserSettingsRepository
 import com.afrithecus.brainbox.api.teacher.entity.TeacherSettingsEntity
 import com.afrithecus.brainbox.api.teacher.repository.TeacherSettingsRepository
 import com.afrithecus.brainbox.api.teacher.web.TeacherNotificationPrefsPayload
@@ -32,6 +34,7 @@ import java.util.UUID
 class TeacherSettingsService(
     private val settingsRepository: TeacherSettingsRepository,
     private val userRepository: UserRepository,
+    private val userSettingsRepository: UserSettingsRepository,
     private val schoolRepository: SchoolRepository,
     private val teacherCodeRepository: TeacherCodeRepository,
     private val classRepository: TeacherClassRepository,
@@ -58,6 +61,7 @@ class TeacherSettingsService(
         // governed write lives only on the change-request gate.
         applySettings(entity, request)
         settingsRepository.saveAndFlush(entity)
+        syncPushSettings(teacher.id, entity)
         val name = request.name.trim()
         if (name.isNotEmpty() && name != teacher.name) {
             teacher.name = name
@@ -167,6 +171,23 @@ class TeacherSettingsService(
         entity.parentMessages = request.notificationPreferences.parentMessages
         entity.staffBulletin = request.notificationPreferences.staffBulletin
         entity.emailNotifications = request.notificationPreferences.emailNotifications
+    }
+
+    /**
+     * The web notification screen edits teacher_settings, while push delivery is
+     * decided from user_settings. Mirror only the fields that map to a real push
+     * category, so a toggle the teacher just changed is the rule the notifier reads.
+     */
+    private fun syncPushSettings(userId: UUID, teacherSettings: TeacherSettingsEntity) {
+        val userSettings = userSettingsRepository.findByUserId(userId)
+            ?: UserSettingsEntity().apply { this.userId = userId }
+        userSettings.pushNotificationsEnabled = teacherSettings.notificationsEnabled
+        userSettings.emailNotificationsEnabled = teacherSettings.emailNotifications
+        userSettings.pushAssignmentDue = teacherSettings.assignmentSubmissionAlerts
+        userSettings.pushQuizResults = teacherSettings.newExamPublish
+        userSettings.pushMessages = teacherSettings.parentMessages
+        userSettings.pushStaffBulletin = teacherSettings.staffBulletin
+        userSettingsRepository.save(userSettings)
     }
 
     private fun profilePayload(teacher: UserEntity): TeacherProfilePayload {

@@ -11,4 +11,6 @@ interface LearningContractRepository : JpaRepository<LearningContractEntity, UUI
     fun findAllByTeacherIdOrderByLastUpdatedDesc(teacherId: UUID): List<LearningContractEntity>
 
     fun findAllByChildIdOrderByLastUpdatedDesc(childId: UUID): List<LearningContractEntity>
+
+    fun findAllByClassIdOrderByLastUpdatedDesc(classId: UUID): List<LearningContractEntity>
 }

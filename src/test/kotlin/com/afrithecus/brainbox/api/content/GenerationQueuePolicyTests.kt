@@ -58,7 +58,9 @@ class GenerationQueuePolicyTests(
     fun setUp() {
         fake.requests.clear()
         fake.failNext = null
-        fake.clean = false
+        // Queue-policy tests are not exercising the quality gate; use a clean result
+        // so one poll makes one provider call.
+        fake.clean = true
         fake.verificationRequests.clear()
         fake.verificationCalls = 0
         fake.verifyFailNext = null
@@ -126,7 +128,7 @@ class GenerationQueuePolicyTests(
         val resumed = reload(job.id)
         check(resumed.status == "SUCCEEDED")
         check(resumed.attempts == 1)
-        check(fake.requests.size == 1)
+        check(fake.requests.size == 1) { "provider requests=" + fake.requests.size }
         check(contentUnits.findByGenerationKey(key) != null)
     }
 
@@ -145,14 +147,14 @@ class GenerationQueuePolicyTests(
         val stillQueued = reload(batch.id)
         check(stillQueued.status == "QUEUED")
         check(stillQueued.attempts == 0)
-        check(fake.requests.size == 1)
+        check(fake.requests.size == 1) { "provider requests after user drain=" + fake.requests.size }
 
         // Switch the enabled source: now the batch job drains.
         moderationPolicy.setContentWorkerSources(listOf(GenerationJobSource.BATCH))
         worker.poll()
 
         check(reload(batch.id).status == "SUCCEEDED")
-        check(fake.requests.size == 2)
+        check(fake.requests.size == 2) { "provider requests after batch drain=" + fake.requests.size }
     }
 
     @Test

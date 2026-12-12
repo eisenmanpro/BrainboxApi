@@ -9,4 +9,7 @@ interface ClassGroupPollRepository : JpaRepository<ClassGroupPollEntity, UUID> {
     fun findAllByGroupIdOrderByCreatedAtAsc(groupId: UUID): List<ClassGroupPollEntity>
 
     fun findByClientId(clientId: String): ClassGroupPollEntity?
+
+    /** Offline poll-create replay is idempotent inside one group only. */
+    fun findByGroupIdAndClientId(groupId: UUID, clientId: String): ClassGroupPollEntity?
 }

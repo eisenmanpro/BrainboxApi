@@ -136,6 +136,7 @@ class FeedbackService(
         entity.sourceKind = request.sourceKind?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
         entity.sourceId = request.sourceId?.trim()?.takeIf { it.isNotEmpty() }
         entity.templateId = request.templateId?.trim()?.takeIf { it.isNotEmpty() }
+        entity.cbcStrandTag = request.cbcStrandTag?.trim()?.takeIf { it.isNotEmpty() }
         if (isNew) {
             entity.deliveryState = if (rosterOnly) "STORED" else "DELIVERED"
             entity.deliveredAt = if (rosterOnly) null else now
@@ -290,6 +291,7 @@ class FeedbackService(
         sourceKind = entity.sourceKind,
         sourceId = entity.sourceId,
         templateId = entity.templateId,
+        cbcStrandTag = entity.cbcStrandTag,
         teacherName = userRepository.findById(entity.teacherId).map { it.name }.orElse(null),
         studentName = userRepository.findById(entity.studentId).map { it.name }.orElse(null),
         createdAt = entity.createdAt.toEpochMilli(),

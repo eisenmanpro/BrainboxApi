@@ -16,4 +16,6 @@ interface TeacherFeedbackRepository : JpaRepository<TeacherFeedbackEntity, UUID>
     ): List<TeacherFeedbackEntity>
 
     fun findAllByStudentIdOrderByCreatedAtDesc(studentId: UUID): List<TeacherFeedbackEntity>
+
+    fun findAllByStudentIdInOrderByCreatedAtDesc(studentIds: Collection<UUID>): List<TeacherFeedbackEntity>
 }

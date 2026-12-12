@@ -229,7 +229,6 @@ class StudentHomeworkService(
             classId = hw.classId.toString(),
             scope = hw.scope.name,
             gradeLevel = hw.gradeLevel.takeIf { it > 0 }?.toString(),
-            assignedStudentIds = codec.parseList(hw.assignedStudentIds) ?: emptyList(),
             gradingMode = hw.gradingMode?.name,
             cbcStrandTag = hw.cbcStrandTag,
             clientSubmissionId = submission?.clientSubmissionId,

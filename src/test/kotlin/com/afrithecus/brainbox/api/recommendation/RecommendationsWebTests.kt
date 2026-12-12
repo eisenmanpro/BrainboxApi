@@ -9,6 +9,7 @@ import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.entity.LearningPostEntity
 import com.afrithecus.brainbox.api.learning.entity.LearningProgressEntity
 import com.afrithecus.brainbox.api.learning.model.LearningScope
+import com.afrithecus.brainbox.api.learning.model.MaterialVisibility
 import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningProgressRepository
 import com.afrithecus.brainbox.api.mastery.entity.TopicMasteryEntity
@@ -76,6 +77,7 @@ class RecommendationsWebTests(
             this.title = title
             this.subject = subject
             scope = LearningScope.GLOBAL
+            visibility = MaterialVisibility.GLOBAL
             isPublished = true
             viewCount = views
             createdBy = learner.id
@@ -132,7 +134,7 @@ class RecommendationsWebTests(
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             RecommendationsResponseDto::class.java,
         )
-        check(response.trending.isNotEmpty())
+        check(response.trending.isNotEmpty()) { "trending empty; recommendations=" + response.recommendations.size }
         val types = response.recommendations.map { it.type }.toSet()
         check("CONTINUE_LEARNING" in types) { "types=" + types }
         check("TOPIC_BASED" in types) { "types=" + types }
@@ -152,7 +154,7 @@ class RecommendationsWebTests(
             ).andExpect(status().isOk).andReturn().response.contentAsString,
             Array<RecommendationDto>::class.java,
         )
-        check(trending.isNotEmpty() && trending.all { it.type == "TRENDING" })
+        check(trending.isNotEmpty() && trending.all { it.type == "TRENDING" }) { "trending=" + trending.size + " types=" + trending.map { it.type } }
 
         val body = "{\"userId\":\"" + peer.id + "\",\"postId\":\"" + postWeak!!.id +
             "\",\"interactionType\":\"complete\",\"timeSpentSeconds\":240,\"interactionScore\":100.0,\"timestamp\":1748822400000}"

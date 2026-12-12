@@ -190,6 +190,11 @@ class ExamSessionService(
 
     // ------------------------------------------------------------ internals
 
+    private fun assignedIds(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { mapper.readValue(raw, Array<String>::class.java).toList() }.getOrElse { emptyList() }
+    }
+
     private fun requireSessionable(exam: ExamEntity) {
         if (exam.status != ExamStatus.PUBLISHED) throw notFound("Exam not found")
         if (exam.examType == ExamType.TRADITIONAL) {
@@ -202,6 +207,8 @@ class ExamSessionService(
         val exam = (id?.let { examRepository.findById(it).orElse(null) } ?: examRepository.findByClientId(examIdRaw))
             ?: throw notFound("Exam not found")
         val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
+        val assigned = assignedIds(exam.assignedStudentIds)
+        if (assigned.isNotEmpty() && !assigned.contains(user.id.toString())) throw notFound("Exam not found")
         val visible = when (exam.scope) {
             ExamScope.GLOBAL -> true
             // A personal practice paper belongs to the learner who generated it.

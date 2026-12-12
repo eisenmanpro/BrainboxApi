@@ -26,10 +26,20 @@ data class ConferenceSlotPayload(
     val status: String = "OPEN",
     val cancellationReason: String? = null,
     val audienceTarget: String = "WHOLE_SCHOOL",
+    val audienceGradeLevel: String? = null,
+    val audienceClassId: String? = null,
+    val audienceUserIds: List<String> = emptyList(),
     val createdByRole: String = "TEACHER",
     val linkedLiveClassId: String? = null,
     val createdAt: Long = 0,
     val isBooked: Boolean = false,
+)
+
+/** Result of a reminder request so the UI can distinguish sent from throttled. */
+data class ConferenceReminderResultPayload(
+    val sent: Boolean,
+    val reason: String? = null,
+    val lastSentAt: Long? = null,
 )
 
 data class ConferenceBookingPayload(

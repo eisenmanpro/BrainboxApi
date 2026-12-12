@@ -1,11 +1,11 @@
 package com.afrithecus.brainbox.api.live
 
+import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.common.error.conflict
 import com.afrithecus.brainbox.api.common.error.invalidArgument
 import com.afrithecus.brainbox.api.common.error.notFound
-import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
@@ -29,6 +29,10 @@ import com.afrithecus.brainbox.api.live.web.MaterialPayload
 import com.afrithecus.brainbox.api.live.web.RecordedReplayPayload
 import com.afrithecus.brainbox.api.live.web.TeacherSpotlightPayload
 import com.afrithecus.brainbox.api.live.web.UpdateLiveClassStatusRequest
+import com.afrithecus.brainbox.api.notification.NotificationService
+import com.afrithecus.brainbox.api.notification.model.NotificationPriority
+import com.afrithecus.brainbox.api.notification.model.NotificationType
+import com.afrithecus.brainbox.api.notification.model.NotificationUrgency
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
@@ -52,29 +56,38 @@ class LiveClassService(
     private val signaling: com.afrithecus.brainbox.api.live.ws.LiveSignalingHandler,
     private val classRepository: LiveClassRepository,
     private val registrationRepository: LiveRegistrationRepository,
+    private val membershipRepository: ClassMembershipRepository,
     private val attendanceRepository: LiveAttendanceRepository,
     private val pollRepository: LivePollRepository,
     private val pollVoteRepository: LivePollVoteRepository,
     private val userRepository: UserRepository,
+    private val access: LiveClassAccessService,
+    private val notificationService: NotificationService,
     private val mapper: ObjectMapper,
     private val clock: Clock,
 ) {
 
     @Transactional(readOnly = true)
-    fun upcoming(): List<LiveClassPayload> =
-        classRepository.findAllByStatusOrderByScheduledStartAsc(LiveClassStatus.SCHEDULED).map { payload(it, includeScheduleLabels = true) }
+    fun upcoming(current: CurrentUser): List<LiveClassPayload> =
+        visible(classRepository.findAllByStatusOrderByScheduledStartAsc(LiveClassStatus.SCHEDULED), current)
+            .map { payload(it, includeScheduleLabels = true) }
 
     @Transactional(readOnly = true)
-    fun ongoing(): List<LiveClassPayload> =
-        classRepository.findAllByStatusOrderByScheduledStartAsc(LiveClassStatus.LIVE).map { payload(it) }
+    fun ongoing(current: CurrentUser): List<LiveClassPayload> =
+        visible(classRepository.findAllByStatusOrderByScheduledStartAsc(LiveClassStatus.LIVE), current)
+            .map { payload(it) }
 
     @Transactional(readOnly = true)
-    fun completed(): List<LiveClassPayload> =
-        classRepository.findAllByStatusOrderByScheduledStartAsc(LiveClassStatus.COMPLETED).map { payload(it) }
+    fun completed(current: CurrentUser): List<LiveClassPayload> =
+        visible(classRepository.findAllByStatusOrderByScheduledStartAsc(LiveClassStatus.COMPLETED), current)
+            .map { payload(it) }
 
     @Transactional(readOnly = true)
-    fun replays(): List<RecordedReplayPayload> =
-        classRepository.findAllByStatusAndRecordingUrlIsNotNullOrderByScheduledStartDesc(LiveClassStatus.COMPLETED)
+    fun replays(current: CurrentUser): List<RecordedReplayPayload> =
+        visible(
+            classRepository.findAllByStatusAndRecordingUrlIsNotNullOrderByScheduledStartDesc(LiveClassStatus.COMPLETED),
+            current,
+        )
             .map { clazz ->
                 val views = registrationRepository.countByClassId(clazz.id)
                 RecordedReplayPayload(
@@ -90,8 +103,8 @@ class LiveClassService(
             }
 
     @Transactional(readOnly = true)
-    fun spotlight(): TeacherSpotlightPayload {
-        val classes = classRepository.findAllByOrderByScheduledStartDesc()
+    fun spotlight(current: CurrentUser): TeacherSpotlightPayload {
+        val classes = visible(classRepository.findAllByOrderByScheduledStartDesc(), current)
         if (classes.isEmpty()) {
             return TeacherSpotlightPayload("", "", "", emptyList(), 0f, 0, 0, "")
         }
@@ -116,12 +129,14 @@ class LiveClassService(
     }
 
     @Transactional(readOnly = true)
-    fun detail(classIdRaw: String): LiveClassPayload =
-        payload(requireClass(classIdRaw), includeScheduleLabels = true)
+    fun detail(current: CurrentUser, classIdRaw: String): LiveClassPayload {
+        val clazz = requireVisible(current, classIdRaw)
+        return payload(clazz, includeScheduleLabels = true)
+    }
 
     @Transactional
     fun register(current: CurrentUser, classIdRaw: String): Map<String, String> {
-        val clazz = requireClass(classIdRaw)
+        val clazz = requireVisible(current, classIdRaw)
         if (clazz.status == LiveClassStatus.CANCELLED) throw conflict("Class was cancelled")
         if (registrationRepository.findByClassIdAndStudentId(clazz.id, current.userId) != null) {
             return mapOf("status" to "success", "message" to "Already registered")
@@ -137,10 +152,10 @@ class LiveClassService(
 
     @Transactional
     fun recordAttendance(current: CurrentUser, classIdRaw: String, request: AttendanceRequest): Map<String, String> {
-        val clazz = requireClass(classIdRaw)
+        val clazz = requireVisible(current, classIdRaw)
         val targetId = request.userId?.let { parseUuid(it, "user id") } ?: current.userId
         if (targetId != current.userId) {
-            requireHost(current, clazz)
+            access.requireHost(current, clazz)
         }
         val requestedStatus = (request.status ?: if (request.isPresent == false) "ABSENT" else "PRESENT").trim().uppercase()
         if (requestedStatus !in setOf("PRESENT", "ABSENT", "LATE")) {
@@ -175,8 +190,11 @@ class LiveClassService(
     }
 
     @Transactional(readOnly = true)
-    fun polls(classIdRaw: String): List<LivePollPayload> =
-        pollRepository.findAllByClassIdOrderByCreatedAtAsc(requireClass(classIdRaw).id).map(::pollPayload)
+    fun polls(current: CurrentUser, classIdRaw: String): List<LivePollPayload> {
+        val clazz = requireVisible(current, classIdRaw)
+        return pollRepository.findAllByClassIdOrderByCreatedAtAsc(clazz.id)
+            .map { pollPayload(it, current.userId) }
+    }
 
     /** Host-only poll create (the teacher surface). */
     @Transactional
@@ -187,7 +205,7 @@ class LiveClassService(
         clientPollId: String? = null,
     ): LivePollPayload {
         val clazz = requireClass(classIdRaw)
-        requireHost(current, clazz)
+        access.requireHost(current, clazz)
         return createPollFor(clazz, current, request, clientPollId)
     }
 
@@ -202,7 +220,7 @@ class LiveClassService(
         request: CreatePollRequest,
         clientPollId: String? = null,
     ): LivePollPayload {
-        val clazz = requireClass(classIdRaw)
+        val clazz = requireVisible(current, classIdRaw)
         requireParticipant(current, clazz)
         return createPollFor(clazz, current, request, clientPollId)
     }
@@ -227,7 +245,7 @@ class LiveClassService(
         if (stableUuid != null) {
             pollRepository.findById(stableUuid).orElse(null)?.let { existing ->
                 if (existing.classId != clazz.id) throw invalidArgument("clientPollId is already in use")
-                return pollPayload(existing)
+                return pollPayload(existing, current.userId)
             }
         }
 
@@ -238,14 +256,14 @@ class LiveClassService(
             this.question = request.question.trim()
             this.options = mapper.writeValueAsString(options)
         })
-        val payload = pollPayload(poll)
-        signaling.broadcastPoll(clazz.id, payload)
-        return payload
+        val broadcastPayload = pollPayload(poll)
+        signaling.broadcastPoll(clazz.id, broadcastPayload)
+        return pollPayload(poll, current.userId)
     }
 
     @Transactional
     fun vote(current: CurrentUser, classIdRaw: String, pollIdRaw: String, optionIndex: Int): LivePollPayload {
-        val clazz = requireClass(classIdRaw)
+        val clazz = requireVisible(current, classIdRaw)
         val poll = pollRepository.findById(parseUuid(pollIdRaw, "poll id")).orElse(null) ?: throw notFound("Poll not found")
         if (poll.classId != clazz.id) throw notFound("Poll not found")
         if (!poll.isActive) throw conflict("Poll is closed")
@@ -263,10 +281,10 @@ class LiveClassService(
             existing.votedAt = clock.instant()
             pollVoteRepository.save(existing)
         }
-        val payload = pollPayload(poll)
+        val broadcastPayload = pollPayload(poll)
         // Live tally: every vote is pushed, so the class does not wait for the 15 s read.
-        signaling.broadcastPoll(clazz.id, payload)
-        return payload
+        signaling.broadcastPoll(clazz.id, broadcastPayload)
+        return pollPayload(poll, current.userId)
     }
 
     /**
@@ -276,12 +294,11 @@ class LiveClassService(
      */
     @Transactional
     fun endPoll(current: CurrentUser, classIdRaw: String, pollIdRaw: String): LivePollPayload {
-        val clazz = requireClass(classIdRaw)
+        val clazz = requireVisible(current, classIdRaw)
         val poll = pollRepository.findById(parseUuid(pollIdRaw, "poll id")).orElse(null)
             ?: throw notFound("Poll not found")
         if (poll.classId != clazz.id) throw notFound("Poll not found")
-        val isHost = clazz.teacherId == current.userId ||
-            userRepository.findById(current.userId).orElse(null)?.role == Role.ADMIN
+        val isHost = clazz.teacherId == current.userId || current.role == Role.ADMIN
         if (!isHost && poll.createdBy != current.userId) {
             throw ApiException(ApiErrorCode.FORBIDDEN, "Only the host or the poll's author can close this poll")
         }
@@ -289,9 +306,8 @@ class LiveClassService(
             poll.isActive = false
             pollRepository.save(poll)
         }
-        val payload = pollPayload(poll)
-        signaling.broadcastPoll(clazz.id, payload)
-        return payload
+        signaling.broadcastPoll(clazz.id, pollPayload(poll))
+        return pollPayload(poll, current.userId)
     }
 
     @Transactional
@@ -314,6 +330,7 @@ class LiveClassService(
             thumbnailUrl = request.thumbnailUrl
             materials = mapper.writeValueAsString(request.materials)
         })
+        notifyAudience(clazz, "Live class scheduled", clazz.title + " is scheduled.", "schedule", clazz.scheduledStart)
         return payload(clazz)
     }
 
@@ -326,6 +343,7 @@ class LiveClassService(
         val clazz = requireClass(classIdRaw)
         val next = runCatching { LiveClassStatus.valueOf(request.status.trim().uppercase()) }.getOrNull()
             ?: throw invalidArgument("Unknown live class status: " + request.status)
+        val previous = clazz.status
         val now = clock.instant()
         when (next) {
             LiveClassStatus.LIVE -> {
@@ -343,7 +361,15 @@ class LiveClassService(
         clazz.status = next
         request.joinUrl?.let { clazz.joinUrl = it }
         request.recordingUrl?.let { clazz.recordingUrl = it }
-        return payload(classRepository.save(clazz))
+        val saved = classRepository.save(clazz)
+        if (next == LiveClassStatus.LIVE && previous != LiveClassStatus.LIVE) {
+            notifyAudience(saved, "Live class started", saved.title + " is live now.", "start", now)
+        } else if (next == LiveClassStatus.COMPLETED && previous != LiveClassStatus.COMPLETED) {
+            notifyAudience(saved, "Live class ended", saved.title + " has ended.", "end", now)
+        } else if (next == LiveClassStatus.CANCELLED && previous != LiveClassStatus.CANCELLED) {
+            notifyAudience(saved, "Live class cancelled", saved.title + " was cancelled.", "cancel", now)
+        }
+        return payload(saved)
     }
 
     // ------------------------------------------------------------ internals
@@ -387,7 +413,7 @@ class LiveClassService(
         )
     }
 
-    private fun pollPayload(poll: LivePollEntity): LivePollPayload {
+    private fun pollPayload(poll: LivePollEntity, viewerId: UUID? = null): LivePollPayload {
         val options = parseList(poll.options)
         val votes = pollVoteRepository.findAllByPollId(poll.id)
         val counts = votes.groupingBy { it.optionIndex }.eachCount()
@@ -405,6 +431,8 @@ class LiveClassService(
             isActive = poll.isActive,
             createdBy = poll.createdBy.toString(),
             createdAt = poll.createdAt.toEpochMilli(),
+            myVoteIndex = viewerId?.let { id -> votes.firstOrNull { it.userId == id }?.optionIndex },
+            totalVotes = votes.size,
         )
     }
 
@@ -424,23 +452,64 @@ class LiveClassService(
     private fun requireClass(classIdRaw: String): LiveClassEntity =
         classRepository.findById(parseUuid(classIdRaw, "class id")).orElse(null) ?: throw notFound("Live class not found")
 
-    private fun requireHost(current: CurrentUser, clazz: LiveClassEntity) {
-        if (clazz.teacherId == current.userId) return
-        val user = userRepository.findById(current.userId).orElse(null)
-        if (user?.role == Role.ADMIN) return
-        throw ApiException(ApiErrorCode.FORBIDDEN, "Only the class teacher can do this")
+    /** Admin-authored schedule/lifecycle changes notify the same class audience. */
+    private fun notifyAudience(
+        clazz: LiveClassEntity,
+        title: String,
+        message: String,
+        event: String,
+        at: Instant,
+    ) {
+        val recipients = linkedSetOf<UUID>()
+        clazz.schoolClassId?.let { id -> membershipRepository.findAllByClassId(id).forEach { recipients += it.studentId } }
+        registrationRepository.findAllByClassId(clazz.id).forEach { recipients += it.studentId }
+        parseIdList(clazz.participantIds).forEach { recipients += it }
+        recipients.remove(clazz.teacherId)
+        if (recipients.isEmpty()) return
+        val dedupe = "live-class:" + clazz.id + ":" + event + ":" + at.toEpochMilli()
+        recipients.forEach { userId ->
+            notificationService.notifyUser(
+                userId = userId,
+                title = title,
+                message = message,
+                type = NotificationType.LIVE_CLASS,
+                urgency = if (event == "start") NotificationUrgency.HIGH else NotificationUrgency.NORMAL,
+                priority = NotificationPriority.NORMAL,
+                actionRoute = "live-class-viewer/" + clazz.id,
+                actionLabel = "Open class",
+                metadata = mapOf("classId" to clazz.id.toString(), "event" to event),
+                dedupeKey = dedupe,
+            )
+        }
+    }
+
+    private fun parseIdList(json: String?): List<UUID> {
+        if (json.isNullOrBlank()) return emptyList()
+        val node = runCatching { mapper.readTree(json) }.getOrNull() ?: return emptyList()
+        if (!node.isArray) return emptyList()
+        return (0 until node.size()).mapNotNull { index ->
+            runCatching { UUID.fromString(node.get(index).asString()) }.getOrNull()
+        }
+    }
+
+    /** Class visibility is a data rule, not a client hint: filter every learner list. */
+    private fun visible(rows: List<LiveClassEntity>, current: CurrentUser): List<LiveClassEntity> =
+        rows.filter { access.canAccess(current, it) }
+
+    fun requireVisible(current: CurrentUser, classIdRaw: String): LiveClassEntity {
+        val clazz = requireClass(classIdRaw)
+        access.requireAccess(current, clazz)
+        return clazz
     }
 
     /**
-     * The host, an admin, or a learner registered for this class. Registration is what
-     * joining a live class records, so it is the participant check the learner surface
-     * uses; everybody else must not open a poll in someone else's class.
+     * The host, an admin, or a learner who actually belongs to this class (class roster
+     * membership, or the registration row the learner surface writes). Visibility alone
+     * is not enough to open a poll in another person's class.
      */
     private fun requireParticipant(current: CurrentUser, clazz: LiveClassEntity) {
-        if (clazz.teacherId == current.userId) return
-        val user = userRepository.findById(current.userId).orElse(null)
-        if (user?.role == Role.ADMIN) return
-        if (registrationRepository.findByClassIdAndStudentId(clazz.id, current.userId) != null) return
+        if (clazz.teacherId == current.userId || current.role == Role.ADMIN) return
+        if (access.isMemberOrRegistered(current.userId, clazz)) return
         throw ApiException(ApiErrorCode.FORBIDDEN, "Join this class before opening a poll")
     }
 

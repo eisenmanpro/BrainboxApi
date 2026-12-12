@@ -52,31 +52,40 @@ class MessagingController(
     fun thread(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable threadId: String,
-    ): List<MessagePayload> = service.thread(user(currentUser), threadId)
+        @RequestParam(defaultValue = "100") limit: Int,
+        /** Oldest createdAt already on screen; returns the next older page. */
+        @RequestParam(required = false) before: Long?,
+    ): List<MessagePayload> = service.thread(user(currentUser), threadId, limit, before)
 
     @GetMapping("/{userId}")
     fun list(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable userId: String,
         @RequestParam(defaultValue = "inbox") folder: String,
+        @RequestParam(defaultValue = "100") limit: Int,
+        @RequestParam(required = false) before: Long?,
     ): List<MessagePayload> {
         if (userId != currentUser.userId.toString()) {
             throw ApiException(ApiErrorCode.FORBIDDEN, "Cannot read another user's messages")
         }
-        return service.list(currentUser.userId, folder)
+        return service.list(currentUser.userId, folder, limit, before)
     }
 
     @GetMapping("/{userId}/sent")
     fun sent(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable userId: String,
-    ): List<MessagePayload> = service.list(requireSelf(currentUser, userId), "sent")
+        @RequestParam(defaultValue = "100") limit: Int,
+        @RequestParam(required = false) before: Long?,
+    ): List<MessagePayload> = service.list(requireSelf(currentUser, userId), "sent", limit, before)
 
     @GetMapping("/{userId}/outbox")
     fun outbox(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable userId: String,
-    ): List<MessagePayload> = service.list(requireSelf(currentUser, userId), "outbox")
+        @RequestParam(defaultValue = "100") limit: Int,
+        @RequestParam(required = false) before: Long?,
+    ): List<MessagePayload> = service.list(requireSelf(currentUser, userId), "outbox", limit, before)
 
     @PostMapping("/send")
     fun send(

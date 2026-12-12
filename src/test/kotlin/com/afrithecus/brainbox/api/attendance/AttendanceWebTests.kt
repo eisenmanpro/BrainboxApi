@@ -46,10 +46,13 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.annotation.Transactional
+import org.apache.pdfbox.Loader
+import org.apache.pdfbox.text.PDFTextStripper
 import tools.jackson.databind.ObjectMapper
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.temporal.TemporalAdjusters
 import java.util.UUID
@@ -152,7 +155,27 @@ class AttendanceWebTests(
 
     private fun auth(token: String) = "Bearer " + token
 
-    private fun midnightToday(): Long = LocalDate.now(zone).atStartOfDay(zone).toInstant().toEpochMilli()
+    private fun downloadPdf(pdf: PdfResultPayload, token: String): ByteArray {
+        val filename = pdf.fileUrl.substringAfterLast("/media/")
+        return mockMvc.perform(get("/media/${filename}").header("Authorization", auth(token)))
+            .andExpect(status().isOk).andReturn().response.contentAsByteArray
+    }
+
+    private fun pdfText(bytes: ByteArray): String = Loader.loadPDF(bytes).use { PDFTextStripper().getText(it) }
+
+    /**
+     * A weekday to file against. Weekend CI runs must not hit the new
+     * Monday-Friday submit guard, so Saturday/Sunday snap back to Friday.
+     */
+    private fun schoolDayToday(): LocalDate {
+        var day = LocalDate.now(zone)
+        while (day.dayOfWeek == DayOfWeek.SATURDAY || day.dayOfWeek == DayOfWeek.SUNDAY) {
+            day = day.minusDays(1)
+        }
+        return day
+    }
+
+    private fun midnightToday(): Long = schoolDayToday().atStartOfDay(zone).toInstant().toEpochMilli()
 
     private fun record(clazz: TeacherClassEntity, student: UserEntity, status: String, date: Long, notes: String? = null): AttendanceRecordPayload =
         AttendanceRecordPayload(
@@ -205,7 +228,7 @@ class AttendanceWebTests(
             post("/teacher/attendance").header("Authorization", auth(teacherToken))
                 .contentType(MediaType.APPLICATION_JSON).content(replay)
         ).andExpect(status().isOk)
-        check(recordRepository.findAllByClassIdAndAttendanceDate(clazz.id, LocalDate.now(zone)).size == 2)
+        check(recordRepository.findAllByClassIdAndAttendanceDate(clazz.id, schoolDayToday()).size == 2)
 
         val alerts = objectMapper.readValue(
             mockMvc.perform(get("/notifications").param("userId", parent.id.toString()).header("Authorization", auth(parentToken)))
@@ -355,9 +378,14 @@ class AttendanceWebTests(
             ).andExpect(status().isOk).andReturn().response.contentAsString,
             AttendanceAnalyticsPayload::class.java,
         )
-        check(analytics.trendPoints.size == 14)
+        // Weekend rows never participate, so the trend is the recorded weekdays only.
+        val expectedTrendDays = (0..13).count {
+            val day = today.minusDays(it.toLong())
+            day.dayOfWeek != DayOfWeek.SATURDAY && day.dayOfWeek != DayOfWeek.SUNDAY
+        }
+        check(analytics.trendPoints.size == expectedTrendDays)
         check(analytics.averageAttendance in 0.0..100.0)
-        check(analytics.weeklyHeatmap.keys.all { it in 1..7 })
+        check(analytics.weeklyHeatmap.keys.all { it in 1..5 })
         check(analytics.monthlyHeatmap.isNotEmpty())
         check(analytics.chronicAbsenteeismAlerts.any { it.studentId == alice.id.toString() && it.severity == "HIGH" })
         check(analytics.chronicAbsenteeismAlerts.none { it.studentId == bob.id.toString() })
@@ -445,7 +473,8 @@ class AttendanceWebTests(
         bobAtt.leftAt = Instant.now()
         liveAttendanceRepository.save(bobAtt)
 
-        val day = today.atStartOfDay(zone).toInstant().toEpochMilli()
+        // Auto-mark obeys the same learning-day guard as submit.
+        val day = schoolDayToday().atStartOfDay(zone).toInstant().toEpochMilli()
         val auto = objectMapper.readValue(
             mockMvc.perform(
                 post("/teacher/classes/${clazz.id}/attendance/auto-mark")
@@ -460,9 +489,11 @@ class AttendanceWebTests(
         check(auto.single().status == "PRESENT")
         check(auto.single().isAutoFromLiveClass)
 
+        val autoMarkedDay = schoolDayToday()
         for (offset in 10 downTo 1) {
             val d = today.minusDays(offset.toLong())
-            seed(clazz, alice, d, if (offset == 4) "LATE" else "PRESENT")
+            // The auto-mark request already filed Alice PRESENT for the snapped school day.
+            if (d != autoMarkedDay) seed(clazz, alice, d, if (offset == 4) "LATE" else "PRESENT")
             seed(clazz, bob, d, if (offset % 2 == 0) "ABSENT" else "PRESENT")
         }
         submission(teacher, alice, 82, today.minusDays(5))
@@ -502,7 +533,7 @@ class AttendanceWebTests(
         enroll(clazz, bob)
 
         val today = LocalDate.now(zone)
-        val statuses = listOf("PRESENT", "PRESENT", "EXCUSED", "ABSENT", "PRESENT")
+        val statuses = listOf("PRESENT", "PRESENT", "ABSENT_WITH_PERMISSION", "ABSENT", "PRESENT")
         statuses.forEachIndexed { index, status ->
             seed(clazz, alice, today.minusDays((statuses.size - 1 - index).toLong()), status)
         }
@@ -520,7 +551,7 @@ class AttendanceWebTests(
         )
         check(records.size == 5)
         check(records.first().date >= records.last().date)
-        check(records.any { it.status == "EXCUSED" })
+        check(records.any { it.status == "ABSENT_WITH_PERMISSION" })
         check(records.first { it.status == "ABSENT" }.isPresent.not())
 
         val performance = objectMapper.readValue(
@@ -693,6 +724,184 @@ class AttendanceWebTests(
         // The deactivated learner cannot log in at all, so only the active parent's feed is
         // observable; it must stay empty because the learner they alias is deactivated.
         check(attendanceAlerts(parent, token(parent)).isEmpty())
+    }
+
+    // ---------------------------------------------------- permission statuses / weekdays / export
+
+    @Test
+    fun `absent and late with permission are explicit and keep the rate honest`() {
+        val parent = user(Role.PARENT, "Permission Parent", "0722000900")
+        val alice = user(Role.STUDENT, "Alice Permission", "0722000901", parentId = parent.id)
+        val bob = user(Role.STUDENT, "Bob Permission", "0722000902")
+        val teacher = user(Role.TEACHER, "Permission Teacher", "0722000903", subRole = SubRole.CTEACHER)
+        val clazz = teacherClass(teacher, "Grade 5 Permission")
+        enroll(clazz, alice)
+        enroll(clazz, bob)
+        val teacherToken = token(teacher)
+        val day = midnightToday()
+
+        val body = objectMapper.writeValueAsString(
+            listOf(
+                record(clazz, alice, "ABSENT_WITH_PERMISSION", day, "Medical appointment"),
+                record(clazz, bob, "LATE_WITH_PERMISSION", day, "Transport delay approved"),
+            ),
+        )
+        mockMvc.perform(
+            post("/teacher/attendance").header("Authorization", auth(teacherToken))
+                .contentType(MediaType.APPLICATION_JSON).content(body)
+        ).andExpect(status().isOk)
+
+        val read = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/classes/${clazz.id}/attendance").param("date", day.toString()).header("Authorization", auth(teacherToken))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<AttendanceRecordPayload>::class.java,
+        )
+        check(read.first { it.studentId == alice.id.toString() }.status == "ABSENT_WITH_PERMISSION")
+        check(read.first { it.studentId == bob.id.toString() }.status == "LATE_WITH_PERMISSION")
+
+        // AP leaves the denominator; LP counts as present: 1 attended / 1 counted = 100%.
+        // A learner with an authorised absence is not punished, so the honest rate is 100%.
+        val analytics = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/classes/${clazz.id}/attendance/analytics/range")
+                    .param("startDate", day.toString()).param("endDate", day.toString())
+                    .header("Authorization", auth(teacherToken))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            AttendanceAnalyticsPayload::class.java,
+        )
+        check(analytics.averageAttendance == 100.0) { analytics.averageAttendance.toString() }
+        check(analytics.weeklyHeatmap.keys.all { it in 1..5 })
+
+        // Neither permission mark is an absence alert, so no paid SMS is justified.
+        check(attendanceAlerts(parent, token(parent)).isEmpty())
+
+        // A stale offline EXCUSED is accepted but persisted as ABSENT_WITH_PERMISSION.
+        val legacy = objectMapper.writeValueAsString(
+            listOf(record(clazz, alice, "EXCUSED", day), record(clazz, bob, "PRESENT", day)),
+        )
+        mockMvc.perform(
+            post("/teacher/attendance").header("Authorization", auth(teacherToken))
+                .contentType(MediaType.APPLICATION_JSON).content(legacy)
+        ).andExpect(status().isOk)
+        val afterLegacy = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/classes/${clazz.id}/attendance").param("date", day.toString()).header("Authorization", auth(teacherToken))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<AttendanceRecordPayload>::class.java,
+        )
+        check(afterLegacy.first { it.studentId == alice.id.toString() }.status == "ABSENT_WITH_PERMISSION")
+    }
+
+    @Test
+    fun `a weekend register is rejected`() {
+        val alice = user(Role.STUDENT, "Weekend Learner", "0722000911")
+        val teacher = user(Role.TEACHER, "Weekend Teacher", "0722000912", subRole = SubRole.CTEACHER)
+        val clazz = teacherClass(teacher, "Grade 5 Weekend")
+        enroll(clazz, alice)
+        val saturday = LocalDate.now(zone).with(TemporalAdjusters.nextOrSame(DayOfWeek.SATURDAY))
+        val saturdayMillis = saturday.atStartOfDay(zone).toInstant().toEpochMilli()
+        val body = objectMapper.writeValueAsString(listOf(record(clazz, alice, "PRESENT", saturdayMillis)))
+        mockMvc.perform(
+            post("/teacher/attendance").header("Authorization", auth(token(teacher)))
+                .contentType(MediaType.APPLICATION_JSON).content(body)
+        ).andExpect(status().isBadRequest)
+        check(recordRepository.findAllByClassIdAndAttendanceDate(clazz.id, saturday).isEmpty())
+
+        // Auto-mark follows the same learning-day rule.
+        val live = LiveClassEntity()
+        live.teacherId = teacher.id
+        live.teacherName = teacher.name
+        live.schoolId = schoolId
+        live.schoolClassId = clazz.id
+        live.title = "Weekend Live"
+        live.subject = "Mathematics"
+        live.description = ""
+        live.scheduledStart = Instant.now()
+        live.scheduledEnd = Instant.now().plusSeconds(3600)
+        liveClassRepository.save(live)
+        mockMvc.perform(
+            post("/teacher/classes/${clazz.id}/attendance/auto-mark")
+                .param("liveClassId", live.id.toString())
+                .param("date", saturdayMillis.toString())
+                .header("Authorization", auth(token(teacher)))
+        ).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun `month-range register PDF has the week grid, legend and a continued page`() {
+        val teacher = user(Role.TEACHER, "Register Teacher", "0722000920", subRole = SubRole.CTEACHER)
+        val clazz = teacherClass(teacher, "Grade 6 Register")
+        val learners = (1..14).map { index ->
+            user(Role.STUDENT, "Register Learner " + index, "072200093" + index.toString().padStart(1, '0')).also {
+                enroll(clazz, it)
+            }
+        }
+        // The most recent weekday is inside the exported month and not in the future.
+        var first = LocalDate.now(zone)
+        while (first.dayOfWeek == DayOfWeek.SATURDAY || first.dayOfWeek == DayOfWeek.SUNDAY) first = first.minusDays(1)
+        val month = YearMonth.from(first)
+        seed(clazz, learners[0], first, "ABSENT_WITH_PERMISSION")
+        seed(clazz, learners[1], first, "LATE_WITH_PERMISSION")
+        seed(clazz, learners[2], first, "ABSENT")
+        seed(clazz, learners[3], first, "PRESENT")
+        seed(clazz, learners[4], first, "LATE")
+
+        val pdf = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/classes/${clazz.id}/attendance/export-pdf")
+                    .param("startMonth", month.toString()).param("endMonth", month.toString())
+                    .param("format", "REGISTER")
+                    .header("Authorization", auth(token(teacher)))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            PdfResultPayload::class.java,
+        )
+        check(pdf.fileName.contains("register"))
+        check(pdf.fileSize > 0)
+        val bytes = downloadPdf(pdf, token(teacher))
+        check(bytes.isNotEmpty())
+        check(bytes.decodeToString(0, 5) == "%PDF-")
+        check(bytes.size.toLong() == pdf.fileSize)
+
+        val text = pdfText(bytes)
+        check(text.contains("Week 1")) { text.take(400) }
+        check(text.contains("Week 5"))
+        check(text.contains("AP = Absent with Permission"))
+        check(text.contains("LP = Late with Permission"))
+        check(text.contains("Register Learner 1"))
+        check(text.contains("(continued)")) { "14 learners must spill onto a continued page" }
+        Loader.loadPDF(bytes).use { document ->
+            check(document.numberOfPages >= 2)
+        }
+    }
+
+    @Test
+    fun `month-range summary PDF keeps the aggregate format`() {
+        val alice = user(Role.STUDENT, "Summary Learner", "0722000940")
+        val teacher = user(Role.TEACHER, "Summary Teacher", "0722000941", subRole = SubRole.CTEACHER)
+        val clazz = teacherClass(teacher, "Grade 7 Summary")
+        enroll(clazz, alice)
+        var day = LocalDate.now(zone)
+        while (day.dayOfWeek == DayOfWeek.SATURDAY || day.dayOfWeek == DayOfWeek.SUNDAY) day = day.minusDays(1)
+        val month = YearMonth.from(day)
+        seed(clazz, alice, day, "ABSENT_WITH_PERMISSION")
+
+        val pdf = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/classes/${clazz.id}/attendance/export-pdf")
+                    .param("startMonth", month.toString()).param("endMonth", month.toString())
+                    .param("format", "SUMMARY")
+                    .header("Authorization", auth(token(teacher)))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            PdfResultPayload::class.java,
+        )
+        val bytes = downloadPdf(pdf, token(teacher))
+        check(bytes.isNotEmpty())
+        val text = pdfText(bytes)
+        check(text.contains("Attendance Summary"))
+        check(text.contains("AP"))
+        check(text.contains("LP"))
+        check(text.contains("Summary Learner"))
     }
 
     @Test

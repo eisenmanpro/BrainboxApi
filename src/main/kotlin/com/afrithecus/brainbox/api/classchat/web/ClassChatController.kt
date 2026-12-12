@@ -189,6 +189,13 @@ class ClassChatController(private val service: ClassChatService) {
         @RequestBody options: List<String>,
     ): LivePollPayload = service.createPoll(current, groupId, question, options, clientPollId)
 
+    @GetMapping("/{groupId}/polls/{pollId}/feedback")
+    fun pollFeedback(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable groupId: String,
+        @PathVariable pollId: String,
+    ) = service.pollFeedback(current, groupId, pollId)
+
     @GetMapping("/{groupId}/gradebook")
     fun gradebook(
         @AuthenticationPrincipal current: CurrentUser,
@@ -223,4 +230,11 @@ class ClassChatPollController(private val service: ClassChatService) {
         service.votePoll(current, pollId, optionIndex)
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build()
     }
+
+    /** Stop voting (author/moderator only). Repeat-safe. */
+    @PostMapping("/{pollId}/close")
+    fun close(
+        @AuthenticationPrincipal current: CurrentUser,
+        @PathVariable pollId: String,
+    ): LivePollPayload = service.closePoll(current, pollId)
 }

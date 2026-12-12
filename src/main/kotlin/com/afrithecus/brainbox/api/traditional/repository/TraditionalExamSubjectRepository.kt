@@ -11,6 +11,8 @@ interface TraditionalExamSubjectRepository : JpaRepository<TraditionalExamSubjec
 
     fun findAllByExamIdOrderByOrderIndexAsc(examId: UUID): List<TraditionalExamSubjectEntity>
 
+    fun findAllByExamIdIn(examIds: Collection<UUID>): List<TraditionalExamSubjectEntity>
+
     fun findByExamIdAndSubjectId(examId: UUID, subjectId: String): TraditionalExamSubjectEntity?
 
     @Modifying

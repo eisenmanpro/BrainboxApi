@@ -68,6 +68,14 @@ class UserSettingsEntity : BaseEntity() {
     @Column(name = "push_badges", nullable = false)
     var pushBadges: Boolean = true
 
+    /** Direct/group chat messages (maps to the web "Parent messages" toggle). */
+    @Column(name = "push_messages", nullable = false)
+    var pushMessages: Boolean = true
+
+    /** School-wide staff bulletins (maps to the web "Staff bulletin" toggle). */
+    @Column(name = "push_staff_bulletin", nullable = false)
+    var pushStaffBulletin: Boolean = true
+
     @Column(name = "sms_reports_enabled", nullable = false)
     var smsReportsEnabled: Boolean = true
 

@@ -31,7 +31,7 @@ class AttendanceRecordEntity : BaseEntity() {
     var attendanceDate: LocalDate = LocalDate.now()
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 16)
+    @Column(nullable = false, length = 32)
     var status: AttendanceStatus = AttendanceStatus.PRESENT
 
     @Column(columnDefinition = "text")

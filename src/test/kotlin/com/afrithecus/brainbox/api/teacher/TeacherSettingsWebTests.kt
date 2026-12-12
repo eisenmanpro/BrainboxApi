@@ -8,6 +8,7 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
+import com.afrithecus.brainbox.api.profile.repository.UserSettingsRepository
 import com.afrithecus.brainbox.api.teacher.web.TeacherProfilePayload
 import com.afrithecus.brainbox.api.teacher.web.TeacherSettingsPayload
 import org.junit.jupiter.api.Test
@@ -37,6 +38,7 @@ class TeacherSettingsWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val schoolRepository: SchoolRepository,
     @Autowired private val classRepository: TeacherClassRepository,
+    @Autowired private val userSettingsRepository: UserSettingsRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
     private fun teacher(phone: String, schoolId: UUID): UserEntity = userRepository.save(UserEntity().apply {
@@ -108,8 +110,15 @@ class TeacherSettingsWebTests(
                     tscNumber = "TSC-123",
                     themePreference = "light",
                     autoAttendance = false,
+                    notificationsEnabled = false,
                     defaultGradeWeighting = mapOf("EXAM" to 0.5, "HOMEWORK" to 0.5),
-                    notificationPreferences = defaults.notificationPreferences.copy(emailNotifications = true),
+                    notificationPreferences = defaults.notificationPreferences.copy(
+                        emailNotifications = true,
+                        parentMessages = false,
+                        staffBulletin = false,
+                        assignmentSubmissionAlerts = false,
+                        newExamPublish = false,
+                    ),
                 ))))
                 .andExpect(status().isOk).andReturn().response.contentAsString,
             TeacherSettingsPayload::class.java,
@@ -122,6 +131,17 @@ class TeacherSettingsWebTests(
         check(updated.autoAttendance.not())
         check(updated.defaultGradeWeighting["EXAM"] == 0.5)
         check(updated.notificationPreferences.emailNotifications)
+
+        // The notification screen edits teacher_settings, so the same save must mirror
+        // the categories NotificationService.shouldPush actually reads.
+        val pushSettings = userSettingsRepository.findByUserId(teacher.id)
+        check(pushSettings != null)
+        check(!pushSettings!!.pushNotificationsEnabled)
+        check(pushSettings!!.emailNotificationsEnabled)
+        check(!pushSettings!!.pushMessages)
+        check(!pushSettings!!.pushStaffBulletin)
+        check(!pushSettings!!.pushAssignmentDue)
+        check(!pushSettings!!.pushQuizResults)
 
         val reread = objectMapper.readValue(
             mockMvc.perform(get("/teacher/settings").header("Authorization", auth(t)))

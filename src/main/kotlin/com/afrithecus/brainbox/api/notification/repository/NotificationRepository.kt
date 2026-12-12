@@ -14,6 +14,11 @@ interface NotificationRepository : JpaRepository<NotificationEntity, UUID> {
 
     fun findByUserIdAndDedupeKey(userId: UUID, dedupeKey: String): NotificationEntity?
 
+    /** Batch dedupe lookup for a fan-out that writes the same key to many recipients. */
+    fun findAllByUserIdInAndDedupeKey(userIds: Collection<UUID>, dedupeKey: String): List<NotificationEntity>
+
+    fun findAllByUserIdAndDedupeKeyStartingWith(userId: UUID, prefix: String): List<NotificationEntity>
+
     fun findByIdAndUserId(id: UUID, userId: UUID): NotificationEntity?
 
     fun countByUserIdAndIsReadFalseAndIsArchivedFalse(userId: UUID): Long

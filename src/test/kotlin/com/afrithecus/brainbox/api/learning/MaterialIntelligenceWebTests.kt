@@ -1,8 +1,21 @@
 package com.afrithecus.brainbox.api.learning
 
 import com.afrithecus.brainbox.api.auth.web.AuthResponse
+import com.afrithecus.brainbox.api.classes.entity.ClassMembershipEntity
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
+import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
+import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
+import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
+import com.afrithecus.brainbox.api.homework.TeacherHomeworkService
+import com.afrithecus.brainbox.api.homework.entity.HomeworkSubmissionEntity
+import com.afrithecus.brainbox.api.homework.model.SubmissionStatus
+import com.afrithecus.brainbox.api.homework.repository.HomeworkSubmissionRepository
+import com.afrithecus.brainbox.api.homework.web.HomeworkUpsertRequest
+import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.learning.web.LearningSessionPayload
 import com.afrithecus.brainbox.api.learning.web.LearningSessionRequest
@@ -29,6 +42,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
+import java.time.Instant
 import java.util.UUID
 
 @SpringBootTest
@@ -40,6 +54,12 @@ class MaterialIntelligenceWebTests(
     @Autowired private val objectMapper: ObjectMapper,
     @Autowired private val userRepository: UserRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
+    @Autowired private val schools: SchoolRepository,
+    @Autowired private val classes: TeacherClassRepository,
+    @Autowired private val classSubjects: TeacherClassSubjectRepository,
+    @Autowired private val memberships: ClassMembershipRepository,
+    @Autowired private val homeworkService: TeacherHomeworkService,
+    @Autowired private val homeworkSubmissions: HomeworkSubmissionRepository,
 ) {
     private fun user(phone: String, role: Role): UserEntity = userRepository.save(UserEntity().apply {
         phoneNumber = phone
@@ -186,6 +206,71 @@ class MaterialIntelligenceWebTests(
         check(summary.items.single().materialId == materialId)
         check(summary.timeTracked)
         check(summary.items.single().openedLearners == 1)
+    }
+
+    @Test
+    fun `a linked homework submission counts as opened even without a view`() {
+        val school = schools.save(SchoolEntity().apply { name = "Engagement School"; isActive = true })
+        val teacher = user("0744110021", Role.TEACHER)
+        teacher.schoolId = school.id
+        userRepository.save(teacher)
+        val learner = user("0744110022", Role.STUDENT)
+        learner.schoolId = school.id
+        learner.gradeLevel = "8"
+        userRepository.save(learner)
+        val clazz = classes.save(TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            this.schoolId = school.id
+            name = "8 Engagement"
+            gradeLevel = "8"
+            subject = "Mathematics"
+            isActive = true
+        })
+        memberships.save(ClassMembershipEntity().apply {
+            classId = clazz.id
+            studentId = learner.id
+        })
+        classSubjects.save(TeacherClassSubjectEntity().apply {
+            this.schoolId = school.id
+            this.teacherId = teacher.id
+            this.classId = clazz.id
+            this.subjectCode = "mat"
+            this.assignedBy = teacher.id
+            this.source = "TEACHER"
+        })
+
+        val teacherToken = token(teacher)
+        val (_, materialId) = createMaterial(teacherToken, "Engagement reading", "PRIVATE")
+        val homework = homeworkService.upsert(teacher, HomeworkUpsertRequest(
+            id = "hw_insight_submit_1",
+            classId = clazz.id.toString(),
+            title = "Read before class",
+            description = "Read the linked material before the lesson.",
+            subject = "Mathematics",
+            gradeLevel = 8,
+            dueDate = System.currentTimeMillis() + 86_400_000,
+            submissionType = "FREE_TEXT",
+            relatedMaterialId = materialId,
+            isActive = true,
+        ))
+        homeworkSubmissions.save(HomeworkSubmissionEntity().apply {
+            homeworkId = homework.id
+            studentId = learner.id
+            submissionText = "I read it and answered the questions."
+            status = SubmissionStatus.PENDING
+            submittedAt = Instant.now()
+        })
+
+        val insight = read(
+            mockMvc.perform(get("/teacher/content/" + materialId + "/insights").param("range", "4w")
+                .header("Authorization", auth(teacherToken)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            MaterialInsightPayload::class.java,
+        )
+        check(insight.assignedLearners == 1) { "the class roster must be assigned reach" }
+        check(insight.openedLearners == 1) { "a homework submission is engagement without a view" }
+        check(insight.notOpenedLearners == 0)
+        check(insight.notOpenedStudentNames.isEmpty())
     }
 
     @Test

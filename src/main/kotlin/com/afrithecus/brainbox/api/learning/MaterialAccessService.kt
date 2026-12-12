@@ -75,6 +75,10 @@ class MaterialAccessService(
         if (exam.scope == ExamScope.PERSONAL) return false
         val sameSchool = user.schoolId != null && exam.schoolId != null && exam.schoolId == user.schoolId
         if (!sameSchool) return false
+        // A quiz linked to a targeted homework (or authored for named learners) does
+        // not leak its linked material to the rest of the class.
+        val assigned = parseIds(exam.assignedStudentIds)
+        if (assigned.isNotEmpty() && !assigned.contains(user.id.toString())) return false
         val classId = exam.classId ?: return true
         return memberships.findByClassIdAndStudentId(classId, user.id) != null
     }

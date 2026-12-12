@@ -27,10 +27,12 @@ import com.afrithecus.brainbox.api.notification.NotificationService
 import com.afrithecus.brainbox.api.notification.model.NotificationPriority
 import com.afrithecus.brainbox.api.notification.model.NotificationType
 import com.afrithecus.brainbox.api.notification.model.NotificationUrgency
+import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
 import java.time.Clock
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -67,6 +69,9 @@ class MessagingService(
     private companion object {
         val MESSAGE_CATEGORIES = setOf("GENERAL", "ACADEMIC", "ADMIN", "SUPPORT", "COUNSELING")
         const val SCOPE_OTHER_SCHOOL_ADMINS = "OTHER_SCHOOL_ADMINS"
+        const val DEFAULT_PAGE_SIZE = 100
+        const val DEFAULT_THREAD_PAGE_SIZE = 100
+        const val MAX_PAGE_SIZE = 200
     }
 
 
@@ -100,7 +105,7 @@ class MessagingService(
         if (relatedMaterialId != null) {
             materialShareGrants.grantToUsers(relatedMaterialId, listOf(recipient.id), sent.id.toString(), "MESSAGE")
         }
-        notifyRecipients(sender, listOf(recipient), threadId, sent.id, messageSubject, request.body)
+        notifyRecipients(sender, listOf(recipient), threadId, sent.id, msgGroup, messageSubject, request.body)
         return toPayload(sent, sender, recipient, statusOf(sent, emptyMap()))
     }
 
@@ -132,7 +137,7 @@ class MessagingService(
                 if (relatedMaterialId != null) {
                     materialShareGrants.grantToUsers(relatedMaterialId, listOf(recipient.id), sent.id.toString(), "MESSAGE")
                 }
-                notifyRecipients(teacher, listOf(recipient), threadId, sent.id, messageSubject, request.body)
+                notifyRecipients(teacher, listOf(recipient), threadId, sent.id, msgGroup, messageSubject, request.body)
                 return toPayload(sent, teacher, recipient, statusOf(sent, emptyMap()))
             }
             AudienceType.CLASS -> {
@@ -144,7 +149,7 @@ class MessagingService(
                 if (relatedMaterialId != null) {
                     materialShareGrants.grantToUsers(relatedMaterialId, students.map { it.id }, sent.id.toString(), "MESSAGE")
                 }
-                notifyRecipients(teacher, students, threadId, sent.id, messageSubject, request.body)
+                notifyRecipients(teacher, students, threadId, sent.id, msgGroup, messageSubject, request.body)
                 return toPayload(sent, teacher, null, statusOf(sent, emptyMap()))
             }
             AudienceType.CLASS_PARENTS -> {
@@ -156,7 +161,7 @@ class MessagingService(
                 if (relatedMaterialId != null) {
                     materialShareGrants.grantToUsers(relatedMaterialId, students.map { it.id }, sent.id.toString(), "MESSAGE")
                 }
-                notifyRecipients(teacher, students, threadId, sent.id, messageSubject, request.body)
+                notifyRecipients(teacher, students, threadId, sent.id, msgGroup, messageSubject, request.body)
                 return toPayload(sent, teacher, null, statusOf(sent, emptyMap()))
             }
         }
@@ -168,11 +173,26 @@ class MessagingService(
         if (senderId == PlatformSender.USER_ID) "SYSTEM" else sender?.role?.name
 
     @Transactional(readOnly = true)
-    fun list(userId: UUID, folder: String): List<MessagePayload> {
+    fun list(
+        userId: UUID,
+        folder: String,
+        limit: Int = DEFAULT_PAGE_SIZE,
+        before: Long? = null,
+    ): List<MessagePayload> {
         val f = parseFolder(folder)
-        val rows = when (f) {
-            Folder.inbox -> messageRepository.findAllByRecipientIdAndFolderOrderByCreatedAtDesc(userId, Folder.inbox)
-            else -> messageRepository.findAllBySenderIdAndFolderOrderByCreatedAtDesc(userId, f)
+        val page = PageRequest.of(0, limit.coerceIn(1, MAX_PAGE_SIZE))
+        // `before` is the oldest row already loaded; paging by timestamp survives new
+        // mail arriving at the top, unlike an offset page.
+        val cutoff = before?.let { Instant.ofEpochMilli(it) }
+        val rows = when {
+            f == Folder.inbox && cutoff != null ->
+                messageRepository.findAllByRecipientIdAndFolderAndCreatedAtBeforeOrderByCreatedAtDesc(userId, Folder.inbox, cutoff, page)
+            f == Folder.inbox ->
+                messageRepository.findAllByRecipientIdAndFolderOrderByCreatedAtDesc(userId, Folder.inbox, page)
+            cutoff != null ->
+                messageRepository.findAllBySenderIdAndFolderAndCreatedAtBeforeOrderByCreatedAtDesc(userId, f, cutoff, page)
+            else ->
+                messageRepository.findAllBySenderIdAndFolderOrderByCreatedAtDesc(userId, f, page)
         }
         if (rows.isEmpty()) return emptyList()
         val parties = userRepository.findAllById(
@@ -185,10 +205,25 @@ class MessagingService(
     }
 
     @Transactional(readOnly = true)
-    fun thread(viewer: UserEntity, threadIdRaw: String): List<MessagePayload> {
+    fun thread(
+        viewer: UserEntity,
+        threadIdRaw: String,
+        limit: Int = DEFAULT_THREAD_PAGE_SIZE,
+        before: Long? = null,
+    ): List<MessagePayload> {
         val threadId = threadIdRaw.trim().takeIf { it.isNotEmpty() }
             ?: throw invalidArgument("threadId is required")
-        val rows = messageRepository.findThread(threadId, viewer.id, Folder.sent, Folder.inbox)
+        val allRows = messageRepository.findThread(threadId, viewer.id, Folder.sent, Folder.inbox)
+        // Thread rows are oldest-first. "Load older" asks for the page ending before
+        // the oldest timestamp on screen; the initial read keeps the most recent page.
+        val filtered = allRows.filter {
+            before == null || it.createdAt.toEpochMilli() < before
+        }
+        val rows = if (allRows.size != filtered.size || filtered.size > limit.coerceIn(1, MAX_PAGE_SIZE)) {
+            filtered.takeLast(limit.coerceIn(1, MAX_PAGE_SIZE))
+        } else {
+            filtered
+        }
         if (rows.isEmpty()) return emptyList()
         val parties = userRepository.findAllById(
             rows.flatMap { listOfNotNull(it.senderId, it.recipientId) }.distinct(),
@@ -237,6 +272,7 @@ class MessagingService(
             message.readAt = clock.instant()
             messageRepository.save(message)
         }
+        notificationService.markReadByDedupe(user.id, "message:" + message.msgGroup)
     }
 
     /** Archive or restore one copy the caller owns (sender's SENT copy or recipient's INBOX copy). */
@@ -564,6 +600,7 @@ class MessagingService(
         recipients: List<UserEntity>,
         threadId: String,
         messageId: UUID,
+        msgGroup: String,
         subject: String?,
         body: String,
     ) {
@@ -571,26 +608,27 @@ class MessagingService(
         val title = "New message from " + sender.name
         val preview = subject?.trim()?.takeIf { it.isNotEmpty() }
             ?: body.trim().let { if (it.length > 140) it.take(140) + "..." else it }
-        recipients.map { it.id }.distinct().forEach { recipientId ->
-            notificationService.notifyUser(
-                userId = recipientId,
-                title = title,
-                message = preview,
-                type = NotificationType.MESSAGE,
-                urgency = NotificationUrgency.NORMAL,
-                priority = NotificationPriority.NORMAL,
-                // Android registers the route as message_thread/{threadId}; the web app
-                // normalises this to its own hyphenated route. Emitting the web spelling
-                // here made the Android notification action an unregistered route.
-                actionRoute = "message_thread/" + threadId,
-                actionLabel = "Open conversation",
-                metadata = mapOf(
-                    "threadId" to threadId,
-                    "messageId" to messageId.toString(),
-                    "senderId" to sender.id.toString(),
-                ),
-            )
-        }
+        // One batch write for a class fan-out: dedupe and settings are read once,
+        // not once per recipient.
+        notificationService.notifyUsers(
+            userIds = recipients.map { it.id }.distinct(),
+            title = title,
+            message = preview,
+            type = NotificationType.MESSAGE,
+            urgency = NotificationUrgency.NORMAL,
+            priority = NotificationPriority.NORMAL,
+            // Android registers the route as message_thread/{threadId}; the web app
+            // normalises this to its own hyphenated route. Emitting the web spelling
+            // here made the Android notification action an unregistered route.
+            actionRoute = "message_thread/" + threadId,
+            actionLabel = "Open conversation",
+            metadata = mapOf(
+                "threadId" to threadId,
+                "messageId" to messageId.toString(),
+                "senderId" to sender.id.toString(),
+            ),
+            dedupeKey = "message:" + msgGroup,
+        )
     }
 
     // ------------------------------------------------------------ internals

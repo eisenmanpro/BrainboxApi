@@ -103,7 +103,7 @@ class CbcAnalyticsService(
         val rating = ratingRaw.trim().uppercase()
         if (rating !in RATINGS) throw invalidArgument("Unknown CBC rating: " + ratingRaw)
         val scope = scopeForStudent(teacher, student)
-        if (scope != null && !subjectMatches(scope, strand.subject, student.gradeLevel, student.schoolId)) {
+        if (scope != null && !subjectMatches(scope, strand.subject, strand.subjectCode, student.gradeLevel, student.schoolId)) {
             throw forbidden("You do not teach this subject")
         }
         val term = canonicalTerm(termRaw)
@@ -139,21 +139,28 @@ class CbcAnalyticsService(
         // in this class. Owners, coordinators and ICT admins keep the whole class.
         val scope = subjectScopeFor(teacher, clazz)
         val visibleRatings = ratings.filter { rating ->
-            val subject = strands[rating.strandCode]?.subject.orEmpty()
-            scope == null || subjectMatches(scope, subject, clazz.gradeLevel, clazz.schoolId)
+            val strand = strands[rating.strandCode]
+            scope == null || subjectMatches(scope, strand?.subject.orEmpty(), strand?.subjectCode, clazz.gradeLevel, clazz.schoolId)
         }
         // Graded homework and tagged exam questions are evidence too. They arrive with
         // their own strand metadata (a tagged sub-strand may not have a rating yet), so
         // the report can move a strand before anybody enters a manual CBC rating.
         val evidence = assessmentRollup.evidence(clazz, canonicalTerm(term))
         val visibleEvidence = evidence.filter { row ->
-            scope == null || subjectMatches(scope, row.subject.orEmpty(), clazz.gradeLevel, clazz.schoolId)
+            scope == null || subjectMatches(scope, row.subject.orEmpty(), row.subjectCode, clazz.gradeLevel, clazz.schoolId)
         }
         val evidenceByStrand = visibleEvidence.groupBy { it.strandCode }
         val ratingsByStrand = visibleRatings.groupBy { it.strandCode }
         val subjectByStrand = linkedMapOf<String, String>()
-        strands.forEach { (code, strand) -> subjectByStrand[code] = strand.subject }
-        visibleEvidence.forEach { subjectByStrand.putIfAbsent(it.strandCode, it.subject.orEmpty()) }
+        val subjectCodeByStrand = linkedMapOf<String, String?>()
+        strands.forEach { (code, strand) ->
+            subjectByStrand[code] = strand.subject
+            subjectCodeByStrand[code] = strand.subjectCode
+        }
+        visibleEvidence.forEach {
+            subjectByStrand.putIfAbsent(it.strandCode, it.subject.orEmpty())
+            subjectCodeByStrand.putIfAbsent(it.strandCode, it.subjectCode)
+        }
         val mastery = (ratingsByStrand.keys + evidenceByStrand.keys).mapNotNull { code ->
             val rows = ratingsByStrand[code].orEmpty()
             val evidenceRows = evidenceByStrand[code].orEmpty()
@@ -197,7 +204,7 @@ class CbcAnalyticsService(
                 ),
             )
         } else {
-            subjectImpactForScope(teacher, clazz, scope, subjectByStrand, mastery, studentIds.size)
+            subjectImpactForScope(teacher, clazz, scope, subjectByStrand, subjectCodeByStrand, mastery, studentIds.size)
         }
         return CbcClassReportPayload(
             classId = clazz.id.toString(),
@@ -240,8 +247,8 @@ class CbcAnalyticsService(
         val ratings = ratingRepository.findAllByStudentIdAndTermInOrderByStrandCodeAsc(student.id, termAliases(term))
         val strands = strandRepository.findAllByCodeIn(ratings.map { it.strandCode }.toSet()).associateBy { it.code }
         val visibleRatings = ratings.filter { rating ->
-            val subject = strands[rating.strandCode]?.subject.orEmpty()
-            scope == null || subjectMatches(scope, subject, student.gradeLevel, student.schoolId)
+            val strand = strands[rating.strandCode]
+            scope == null || subjectMatches(scope, strand?.subject.orEmpty(), strand?.subjectCode, student.gradeLevel, student.schoolId)
         }
         val strandRatings = visibleRatings.map {
             CbcStrandRatingPayload(
@@ -254,11 +261,18 @@ class CbcAnalyticsService(
             )
         }
         val attendance = attendanceRepository.findAllByStudentIdOrderByAttendanceDateDesc(student.id)
-        val attendancePercentage = if (attendance.isEmpty()) {
+        // Same rate rule as analytics: LP counts present; AP/legacy EXCUSED are excluded.
+        val countedAttendance = attendance.count {
+            it.status != AttendanceStatus.ABSENT_WITH_PERMISSION && it.status != AttendanceStatus.EXCUSED
+        }
+        val attendancePercentage = if (countedAttendance == 0) {
             0.0
         } else {
-            attendance.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE }
-                .toDouble() / attendance.size * 100.0
+            attendance.count {
+                it.status == AttendanceStatus.PRESENT ||
+                    it.status == AttendanceStatus.LATE ||
+                    it.status == AttendanceStatus.LATE_WITH_PERMISSION
+            }.toDouble() / countedAttendance * 100.0
         }
         val average = if (visibleRatings.isEmpty()) 0.0 else visibleRatings.map { ratingScore(it.rating) }.average()
         val comments = feedbackRepository.findAllByStudentIdOrderByCreatedAtDesc(student.id)
@@ -300,7 +314,7 @@ class CbcAnalyticsService(
         val strand = strandRepository.findByCode(strandCodeRaw.trim().uppercase())
             ?: throw notFound("Strand not found")
         val scope = subjectScopeFor(teacher, clazz)
-        if (scope != null && !subjectMatches(scope, strand.subject, clazz.gradeLevel, clazz.schoolId)) {
+        if (scope != null && !subjectMatches(scope, strand.subject, strand.subjectCode, clazz.gradeLevel, clazz.schoolId)) {
             throw forbidden("You do not teach this subject")
         }
         val studentIds = rosterIds(clazz)
@@ -419,22 +433,33 @@ class CbcAnalyticsService(
 
     /**
      * Match a CBC strand's learning area to a teacher's assigned subject code. Assignment
-     * rows store curriculum codes (mat, eng, ...), while CBC strands use display names.
+     * rows store curriculum codes (mat, eng, ...), while CBC strands use display names
+     * plus a stable `subject_code` (V71). A normalised display name must never hide a
+     * matching code, so both identities are tested.
      */
-    private fun subjectMatches(scope: Set<String>, subjectName: String, gradeLevel: String?, schoolId: UUID?): Boolean {
+    private fun subjectMatches(
+        scope: Set<String>,
+        subjectName: String,
+        subjectCode: String?,
+        gradeLevel: String?,
+        schoolId: UUID?,
+    ): Boolean {
         if (scope.isEmpty()) return false
         val name = subjectName.trim()
+        val code = subjectCode?.trim().orEmpty()
+        if (code.isNotEmpty() && scope.any { it.equals(code, ignoreCase = true) }) return true
         if (name.isEmpty()) return false
         if (scope.any { it.equals(name, ignoreCase = true) }) return true
         val aliases = subjectAliases(name)
-        if (scope.any { code -> aliases.any { it.equals(code.trim(), ignoreCase = true) } }) return true
+        val candidates = if (code.isNotEmpty()) aliases + code else aliases
+        if (scope.any { assigned -> candidates.any { it.equals(assigned.trim(), ignoreCase = true) } }) return true
         val configured = schoolId?.let {
             subjectConfigs.findAllBySchoolIdAndGradeLevelOrderByOrderIndexAsc(it, gradeLevel.orEmpty())
         }.orEmpty()
         val curriculum = TraditionalCurriculum.subjectsFor(gradeLevel.orEmpty())
-        return scope.any { code ->
-            configured.any { it.subjectId.equals(code, true) && it.name.equals(name, true) } ||
-                curriculum.any { it.subjectId.equals(code, true) && it.name.equals(name, true) }
+        return scope.any { assigned ->
+            configured.any { it.subjectId.equals(assigned, true) && it.name.equals(name, true) } ||
+                curriculum.any { it.subjectId.equals(assigned, true) && it.name.equals(name, true) }
         }
     }
 
@@ -442,17 +467,29 @@ class CbcAnalyticsService(
     private fun subjectAliases(name: String): Set<String> {
         val n = name.lowercase()
         return when {
-            n.contains("mathemat") -> setOf("mat", "math", "mathematics")
+            n.contains("mathemat") -> setOf("mat", "math", "maths", "mathematics")
             n.contains("english") -> setOf("eng", "english")
-            n.contains("kiswahili") -> setOf("kis", "kiswahili")
-            n.contains("integrated science") || n == "science" || n.contains("science and technology") ->
-                setOf("sci", "intsci", "science", "integrated science", "science and technology")
-            n.contains("social studies") -> setOf("soc", "social studies")
-            n.contains("religious") -> setOf("re", "religious education")
+            n.contains("kiswahili") || n.contains("swahili") -> setOf("kis", "kiswahili", "swahili")
+            n.contains("integrated science") || n == "science" || n.contains("science and technology") ||
+                n.contains("science & technology") || n.contains("general science") ->
+                setOf("sci", "ints", "intsci", "science", "integrated science", "science and technology")
+            n.contains("social studies") -> setOf("soc", "sst", "social studies")
+            n.contains("religious") -> setOf("re", "rel", "religious education")
             n.contains("agriculture") -> setOf("agr", "agriculture")
             n.contains("home science") -> setOf("hsc", "home science")
-            n.contains("creative arts") -> setOf("cat", "cas", "creative arts", "creative arts and sports")
+            n.contains("creative arts") -> setOf("cat", "cas", "cra", "creative arts", "creative arts and sports")
             n.contains("physical") -> setOf("phe", "physical and health education")
+            n.contains("business") -> setOf("bus", "business studies")
+            n.contains("pre-technical") || n.contains("pre technical") -> setOf("prt", "pretech", "pre-technical studies")
+            n.contains("environmental") -> setOf("env", "environmental activities")
+            n.contains("hygiene") -> setOf("hyg", "hygiene and nutrition")
+            n.contains("computer") -> setOf("csc", "computer science")
+            n.contains("health education") -> setOf("hed", "health education")
+            n.contains("physics") -> setOf("phy", "physics")
+            n.contains("chemistry") -> setOf("che", "chem", "chemistry")
+            n.contains("biology") -> setOf("bio", "biology")
+            n.contains("history") -> setOf("his", "hist", "history")
+            n.contains("geography") -> setOf("geo", "geography")
             else -> emptySet()
         }
     }
@@ -473,6 +510,7 @@ class CbcAnalyticsService(
         clazz: com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity,
         scope: Set<String>,
         subjectByStrand: Map<String, String>,
+        subjectCodeByStrand: Map<String, String?>,
         mastery: List<CbcStrandMasteryPayload>,
         learnerCount: Int,
     ): List<SubjectTeacherPerformancePayload> {
@@ -482,7 +520,13 @@ class CbcAnalyticsService(
             .map { (label, entries) ->
                 val codes = entries.map { it.key }.toSet()
                 val subjectStrands = mastery.filter { strand ->
-                    subjectMatches(codes, subjectByStrand[strand.strandCode].orEmpty(), clazz.gradeLevel, clazz.schoolId)
+                    subjectMatches(
+                        codes,
+                        subjectByStrand[strand.strandCode].orEmpty(),
+                        subjectCodeByStrand[strand.strandCode],
+                        clazz.gradeLevel,
+                        clazz.schoolId,
+                    )
                 }
                 val average = if (subjectStrands.isEmpty()) 0.0 else subjectStrands.map { it.classAverage }.average()
                 SubjectTeacherPerformancePayload(
@@ -526,11 +570,11 @@ class CbcAnalyticsService(
 
     private fun canonicalTerm(raw: String): String {
         val requested = raw.trim().ifEmpty { "TERM_1" }
-        val human = Regex("(?i)^term\\s*(\\d)(?:\\s+(\\d{4}))?$").find(requested)
-        if (human == null) return requested
-        val requestedYear = human.groupValues.getOrNull(2)?.toIntOrNull()
-        val year = clock.instant().atZone(ZoneOffset.UTC).year
-        return if (requestedYear == null || requestedYear == year) "TERM_" + human.groupValues[1] else requested
+        // Evidence tables (homework/exams) only store TERM_n, so a human label with a
+        // year must still select that term. Ratings remain year-aware through termAliases.
+        val human = Regex("(?i)^term\\s*(\\d)(?:\\s+\\d{4})?$").find(requested)
+        if (human != null) return "TERM_" + human.groupValues[1]
+        return requested.uppercase().takeIf { Regex("^TERM_[123]$").matches(it) } ?: requested
     }
 
     private fun ratingScore(rating: String): Double = when (rating.uppercase()) {

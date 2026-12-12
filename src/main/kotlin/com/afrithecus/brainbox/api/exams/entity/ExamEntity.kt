@@ -94,4 +94,13 @@ class ExamEntity : BaseEntity() {
     /** Learning material block id assigned as reading/context for this exam. */
     @Column(name = "related_material_id", length = 64)
     var relatedMaterialId: String? = null
+
+    /**
+     * JSON array of learner ids allowed to see/start this exam. Empty/NULL keeps
+     * the normal class/school scope audience. A quiz linked to a targeted
+     * homework carries the homework's learners here so the rest of the class
+     * cannot open it (V87).
+     */
+    @Column(name = "assigned_student_ids", columnDefinition = "text")
+    var assignedStudentIds: String? = null
 }

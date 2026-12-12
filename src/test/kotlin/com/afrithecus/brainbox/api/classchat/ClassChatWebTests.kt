@@ -7,6 +7,7 @@ import com.afrithecus.brainbox.api.classchat.web.GroupUnreadSummaryPayload
 import com.afrithecus.brainbox.api.classchat.web.GradebookContributionPayload
 import com.afrithecus.brainbox.api.classchat.web.GroupTeacherPayload
 import com.afrithecus.brainbox.api.classchat.web.MessageAttachmentPayload
+import com.afrithecus.brainbox.api.classchat.web.PollFeedbackPayload
 import com.afrithecus.brainbox.api.classes.entity.ClassMembershipEntity
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
@@ -22,6 +23,7 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.live.web.LivePollPayload
+import com.afrithecus.brainbox.api.notification.repository.NotificationRepository
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -58,6 +60,7 @@ class ClassChatWebTests(
     @Autowired private val membershipRepository: ClassMembershipRepository,
     @Autowired private val homeworkRepository: HomeworkRepository,
     @Autowired private val submissionRepository: HomeworkSubmissionRepository,
+    @Autowired private val notificationRepository: NotificationRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
 
@@ -421,5 +424,96 @@ class ClassChatWebTests(
         val student = signup("0779600011")
         mockMvc.perform(get("/teacher/class-groups?teacherId=${f.teacher.id}").header("Authorization", auth(student.sessionToken!!)))
             .andExpect(status().isForbidden)
+    }
+
+    @Test
+    fun `poll enrichment feedback close and offline client id reconciliation`() {
+        val f = fixture()
+        val group = createGroup(f)
+        val studentToken = login("chat.student.a@test")
+        val clientPollId = "poll_offline_client_1"
+
+        // Offline replay shape: createPoll carries a client id, and the poll message
+        // attachment still points at that client id instead of the server UUID.
+        val poll = objectMapper.readValue(
+            mockMvc.perform(
+                post("/teacher/class-groups/${group.id}/polls?question=Choose&clientPollId=$clientPollId")
+                    .header("Authorization", auth(f.token))
+                    .contentType(MediaType.APPLICATION_JSON).content("""["Alpha","Beta"]""")
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            LivePollPayload::class.java,
+        )
+        val attachmentBody = objectMapper.writeValueAsString(
+            listOf(MessageAttachmentPayload(
+                url = clientPollId,
+                type = "POLL",
+                pollOptions = listOf(
+                    com.afrithecus.brainbox.api.classchat.web.PollOptionPayload("0", "Alpha"),
+                    com.afrithecus.brainbox.api.classchat.web.PollOptionPayload("1", "Beta"),
+                ),
+            )),
+        )
+        mockMvc.perform(
+            post("/teacher/class-groups/${group.id}/messages?text=Choose")
+                .header("Authorization", auth(f.token))
+                .contentType(MediaType.APPLICATION_JSON).content(attachmentBody)
+        ).andExpect(status().isOk)
+
+        // The message row now points at the real poll UUID, so a refresh can enrich it.
+        fun messagePoll(token: String, urlPrefix: String): MessageAttachmentPayload {
+            val rows = objectMapper.readValue(
+                mockMvc.perform(get("$urlPrefix/${group.id}/messages?limit=10").header("Authorization", auth(token)))
+                    .andExpect(status().isOk).andReturn().response.contentAsString,
+                Array<ClassGroupMessagePayload>::class.java,
+            )
+            return rows.flatMap { it.attachments }.first { it.type == "POLL" }
+        }
+        val teacherView = messagePoll(f.token, "/teacher/class-groups")
+        check(teacherView.url == poll.id) { "client poll id was not reconciled: " + teacherView.url }
+        check(teacherView.createdBy == f.teacher.id.toString())
+        check(teacherView.totalVotes == 0)
+        check(teacherView.isActive)
+
+        // A learner vote survives the next read (enrichment rehydrates the tally).
+        mockMvc.perform(
+            post("/student/group/polls/${poll.id}/vote?optionIndex=1").header("Authorization", auth(studentToken))
+        ).andExpect(status().isNoContent)
+        val afterVote = messagePoll(f.token, "/teacher/class-groups")
+        check(afterVote.totalVotes == 1)
+        check(afterVote.pollOptions!!.first { it.text == "Beta" }.votes == 1)
+        val studentView = messagePoll(studentToken, "/student/group")
+        check(studentView.pollOptions!!.first { it.text == "Beta" }.isSelectedByMe)
+
+        // Creator-only feedback lists voters and non-voters from the group audience.
+        val feedback = objectMapper.readValue(
+            mockMvc.perform(
+                get("/teacher/class-groups/${group.id}/polls/${poll.id}/feedback")
+                    .header("Authorization", auth(f.token))
+            ).andExpect(status().isOk).andReturn().response.contentAsString,
+            PollFeedbackPayload::class.java,
+        )
+        check(feedback.audienceSize >= 2)
+        check(feedback.voters.any { it.userId == f.studentA.id.toString() && it.optionText == "Beta" })
+        check(feedback.nonVoters.any { it.userId == f.teacher.id.toString() })
+        // A learner cannot read the creator feedback surface.
+        mockMvc.perform(
+            get("/teacher/class-groups/${group.id}/polls/${poll.id}/feedback")
+                .header("Authorization", auth(studentToken))
+        ).andExpect(status().isForbidden)
+
+        // Closing stops voting and the attachment reports the closed state.
+        mockMvc.perform(
+            post("/teacher/polls/${poll.id}/close").header("Authorization", auth(f.token))
+        ).andExpect(status().isOk)
+        mockMvc.perform(
+            post("/student/group/polls/${poll.id}/vote?optionIndex=0").header("Authorization", auth(studentToken))
+        ).andExpect(status().isBadRequest)
+        check(!messagePoll(f.token, "/teacher/class-groups").isActive)
+
+        // The learner's thread read marked the group message notification read.
+        val studentNotifications = notificationRepository.findAllByUserIdOrderByCreatedAtDesc(f.studentA.id)
+            .filter { it.type.name == "MESSAGE" }
+        check(studentNotifications.isNotEmpty())
+        check(studentNotifications.all { it.isRead })
     }
 }

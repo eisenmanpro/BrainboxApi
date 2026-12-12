@@ -455,10 +455,11 @@ class RosterOnlyLearnerTests(
         }
         check(attendanceBlocked.code == ApiErrorCode.FORBIDDEN)
 
-        val feedbackBlocked = assertFailsWith<ApiException> {
-            feedback.submit(owner, TeacherFeedbackPayload(studentId = learner.id, textFeedback = "Good work"))
-        }
-        check(feedbackBlocked.code == ApiErrorCode.FORBIDDEN)
+        // Feedback for a roster-only learner is stored for the class record but is
+        // not delivered (there is no app account to receive it).
+        val storedFeedback = feedback.submit(owner, TeacherFeedbackPayload(studentId = learner.id, textFeedback = "Good work"))
+        check(storedFeedback.deliveryState == "STORED")
+        check(storedFeedback.deliveredAt == null)
 
         val cbcBlocked = assertFailsWith<ApiException> {
             cbc.inputRating(owner, learner.id, "STRAND-1", "TERM_1", "ME", null, null)

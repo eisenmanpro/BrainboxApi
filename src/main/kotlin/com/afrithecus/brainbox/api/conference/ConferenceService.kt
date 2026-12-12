@@ -15,6 +15,7 @@ import com.afrithecus.brainbox.api.conference.repository.ConferenceDiscussionRep
 import com.afrithecus.brainbox.api.conference.repository.ConferenceSlotRepository
 import com.afrithecus.brainbox.api.conference.web.ConferenceBookingPayload
 import com.afrithecus.brainbox.api.conference.web.ConferenceDiscussionPayload
+import com.afrithecus.brainbox.api.conference.web.ConferenceReminderResultPayload
 import com.afrithecus.brainbox.api.conference.web.ConferenceSlotPayload
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
@@ -77,10 +78,12 @@ class ConferenceService(
             this.clientId = clientId
             teacherId = teacher.id
         }
-        applySlot(entity, request, teacher)
+        applySlot(entity, request, teacher, isNew = existing == null)
         slotRepository.saveAndFlush(entity)
-        if (existing == null && entity.isRecurring && !entity.recurrenceRule.isNullOrBlank()) {
-            expandSeries(entity, clientId)
+        if (existing == null) {
+            if (entity.isRecurring && !entity.recurrenceRule.isNullOrBlank()) expandSeries(entity, clientId)
+            // A notification failure must not roll back a valid slot.
+            runCatching { notifyAudience(entity, teacher) }
         }
         return slotPayload(entity)
     }
@@ -89,7 +92,7 @@ class ConferenceService(
     fun updateSlot(teacher: UserEntity, request: ConferenceSlotPayload): ConferenceSlotPayload {
         requireTeacher(teacher)
         val entity = resolveSlot(teacher, request.id) ?: throw notFound("Slot not found")
-        applySlot(entity, request, teacher)
+        applySlot(entity, request, teacher, isNew = false)
         slotRepository.saveAndFlush(entity)
         return slotPayload(entity)
     }
@@ -131,30 +134,38 @@ class ConferenceService(
     }
 
     @Transactional
-    fun sendReminder(teacher: UserEntity, bookingIdRaw: String, reminderType: String) {
+    fun sendReminder(teacher: UserEntity, bookingIdRaw: String, reminderType: String): ConferenceReminderResultPayload {
         requireTeacher(teacher)
         val booking = resolveBooking(bookingIdRaw) ?: throw notFound("Booking not found")
         val slot = slotRepository.findById(booking.slotId).orElse(null) ?: throw notFound("Slot not found")
         if (slot.teacherId != teacher.id) throw forbidden("Not your booking")
         val method = reminderType.trim().trim('"').uppercase().ifEmpty { "EMAIL" }
         val last = booking.reminderSentAt
-        if (last != null && Duration.between(last, clock.instant()).toHours() < REMINDER_WINDOW_HOURS) return
-        val parent = userRepository.findById(booking.parentId).orElse(null)
-        val child = userRepository.findById(booking.childId).orElse(null)
-        if (parent != null) {
-            notificationService.notifyUser(
-                userId = parent.id,
-                title = "Conference reminder",
-                message = "Reminder about your " + (slot.title) + " meeting" +
-                    (child?.let { " for " + it.name } ?: "") + " on " + slot.startTime + ".",
-                type = NotificationType.SYSTEM,
-                actionRoute = "conferences",
-                actionLabel = "View",
-                metadata = mapOf("bookingId" to booking.id.toString(), "method" to method),
+        if (last != null && Duration.between(last, clock.instant()).toHours() < REMINDER_WINDOW_HOURS) {
+            return ConferenceReminderResultPayload(
+                sent = false,
+                reason = "A reminder was already sent in the last hour.",
+                lastSentAt = last.toEpochMilli(),
             )
         }
+        val parent = userRepository.findById(booking.parentId).orElse(null)
+        val child = userRepository.findById(booking.childId).orElse(null)
+        if (parent == null) {
+            return ConferenceReminderResultPayload(sent = false, reason = "The guardian account no longer exists.")
+        }
+        notificationService.notifyUser(
+            userId = parent.id,
+            title = "Conference reminder",
+            message = "Reminder about your " + (slot.title) + " meeting" +
+                (child?.let { " for " + it.name } ?: "") + " on " + slot.startTime + ".",
+            type = NotificationType.SYSTEM,
+            actionRoute = "conferences",
+            actionLabel = "View",
+            metadata = mapOf("bookingId" to booking.id.toString(), "method" to method),
+        )
         booking.reminderSentAt = clock.instant()
         bookingRepository.saveAndFlush(booking)
+        return ConferenceReminderResultPayload(sent = true, lastSentAt = booking.reminderSentAt?.toEpochMilli())
     }
 
     /**
@@ -243,23 +254,57 @@ class ConferenceService(
 
     @Transactional(readOnly = true)
     fun parentSlots(parent: UserEntity): List<ConferenceSlotPayload> {
-        val children = userRepository.findByParentUserId(parent.id)
-        if (children.isEmpty()) return emptyList()
-        val childClassIds = children.flatMap { membershipRepository.findAllByStudentId(it.id).map { m -> m.classId } }.toSet()
-        if (childClassIds.isEmpty()) return emptyList()
-        val teacherIds = classRepository.findAllById(childClassIds).mapNotNull { it.teacherUserId }.toSet()
+        // F9/N6: a learner account is its own guardian context. Legacy PARENT rows
+        // still resolve linked children; a STUDENT/PARENT account with no linked
+        // children is treated as the learner itself.
+        val linked = userRepository.findByParentUserId(parent.id)
+        val children = if (linked.isNotEmpty()) linked else listOf(parent)
+        val childClassIds = children.flatMap { child ->
+            membershipRepository.findAllByStudentId(child.id).map { it.classId }
+        }.toSet()
+        val schoolTeacherIds = children.mapNotNull { it.schoolId }
+            .toSet()
+            .flatMap { schoolId ->
+                userRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
+                    .filter { it.role == Role.TEACHER }
+                    .map { it.id }
+            }
+            .toSet()
+        val teacherIds = schoolTeacherIds.ifEmpty {
+            classRepository.findAllById(childClassIds).mapNotNull { it.teacherUserId }.toSet()
+        }
         if (teacherIds.isEmpty()) return emptyList()
         return slotRepository.findAllByTeacherIdInOrderBySlotDateAsc(teacherIds)
             .filter { it.status != "CANCELLED" }
-            .filter { parentAudienceVisible(it) }
+            .filter { slot -> children.any { child -> audienceIncludesStudent(slot, child) } }
             .map { slot ->
                 val booked = children.any { child ->
                     ACTIVE_BOOKING_STATUSES.any {
                         bookingRepository.findBySlotIdAndChildIdAndStatus(slot.id, child.id, it) != null
                     }
                 }
-                slotPayload(slot, isBooked = booked, recomputeStatus = true)
+                val start = slotStart(slot)
+                // A guardian may browse the booking but the room link opens only when
+                // the slot starts. The teacher owner keeps the link for setup.
+                val payload = slotPayload(slot, isBooked = booked, recomputeStatus = true)
+                if (start.isAfter(clock.instant())) payload.copy(meetLink = null) else payload
             }
+    }
+
+    /** Slots this teacher is invited to (audience includes them), excluding their own. */
+    @Transactional(readOnly = true)
+    fun teacherInvited(teacher: UserEntity): List<ConferenceSlotPayload> {
+        requireTeacher(teacher)
+        val schoolId = teacher.schoolId ?: return emptyList()
+        val schoolTeacherIds = userRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
+            .filter { it.role == Role.TEACHER }
+            .map { it.id }
+            .toSet()
+        return slotRepository.findAllByTeacherIdInOrderBySlotDateAsc(schoolTeacherIds + teacher.id)
+            .filter { it.teacherId != teacher.id }
+            .filter { it.status != "CANCELLED" && it.status != "COMPLETED" }
+            .filter { audienceIncludesTeacher(it, teacher) }
+            .map { slotPayload(it, recomputeStatus = true) }
     }
 
     /** Idempotent per booking id. */
@@ -269,7 +314,11 @@ class ConferenceService(
         if (slot.status == "CANCELLED" || slot.status == "COMPLETED") throw conflict("Slot is not open for booking")
         val child = userRepository.findById(parseUuid(request.childId, "childId")).orElse(null)
             ?: throw notFound("Learner not found")
-        if (child.parentUserId != parent.id) throw forbidden("Not your child")
+        // A learner account books for itself; a legacy guardian books for a linked child.
+        if (child.id != parent.id && child.parentUserId != parent.id) throw forbidden("Not your child")
+        if (!audienceIncludesStudent(slot, child)) {
+            throw forbidden("This conference is not open to that learner")
+        }
         val rawId = request.id.trim()
         val clientId = rawId.takeIf { it.isNotEmpty() } ?: "b_" + UUID.randomUUID()
         val existing = bookingRepository.findByClientId(clientId)
@@ -333,7 +382,7 @@ class ConferenceService(
 
     // ------------------------------------------------------------ internals
 
-    private fun applySlot(entity: ConferenceSlotEntity, request: ConferenceSlotPayload, teacher: UserEntity) {
+    private fun applySlot(entity: ConferenceSlotEntity, request: ConferenceSlotPayload, teacher: UserEntity, isNew: Boolean = true) {
         val title = request.title.trim()
         if (title.isEmpty()) throw invalidArgument("Slot title is required")
         if (title.length > SLOT_TITLE_MAX) throw invalidArgument("Slot title must be at most " + SLOT_TITLE_MAX + " characters")
@@ -373,8 +422,62 @@ class ConferenceService(
         entity.status = validateSlotStatus(request.status)
         entity.cancellationReason = request.cancellationReason?.trim()?.takeIf { it.isNotEmpty() }
         entity.audienceTarget = validateAudience(request.audienceTarget)
+        entity.audienceGradeLevel = canonicalGrade(request.audienceGradeLevel)
+        entity.audienceClassId = request.audienceClassId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            parseUuid(it, "audienceClassId")
+        }
+        val audienceIds = request.audienceUserIds
+            .mapNotNull { raw -> raw.trim().takeIf { it.isNotEmpty() }?.let { parseUuid(it, "audienceUserId") } }
+            .distinct()
+        entity.audienceUserIds = audienceIds.takeIf { it.isNotEmpty() }?.joinToString(",")
+        validateAudienceScope(entity, teacher, audienceIds, isNew)
         entity.createdByRole = request.createdByRole.trim().ifEmpty { "TEACHER" }
         entity.linkedLiveClassId = request.linkedLiveClassId?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun validateAudienceScope(slot: ConferenceSlotEntity, teacher: UserEntity, audienceIds: List<UUID>, isNew: Boolean = true) {
+        val target = slot.audienceTarget
+        val needsGrade = target == "GRADE" || target.startsWith("GRADE_")
+        val needsClass = target == "CLASS" || target.startsWith("CLASS_")
+        val needsUsers = target == "INDIVIDUAL" || target == "TEACHERS" ||
+            target == "PARENTS" || target == "LEARNERS"
+        if (isNew && needsGrade && slot.audienceGradeLevel == null) {
+            throw invalidArgument("Choose the grade for a grade-scoped audience")
+        }
+        if (isNew && needsClass && slot.audienceClassId == null) {
+            throw invalidArgument("Choose the class for a class-scoped audience")
+        }
+        if (slot.audienceClassId != null) {
+            val clazz = classRepository.findById(slot.audienceClassId!!).orElse(null)
+                ?: throw notFound("Audience class not found")
+            if (teacher.schoolId != null && clazz.schoolId != teacher.schoolId) {
+                throw forbidden("The audience class is not in your school")
+            }
+        }
+        if (needsUsers && audienceIds.isEmpty() && slot.audienceGradeLevel == null && slot.audienceClassId == null) {
+            throw invalidArgument("Choose at least one recipient, grade or class for this audience")
+        }
+        if (audienceIds.isNotEmpty()) {
+            val users = userRepository.findAllById(audienceIds)
+            if (users.size != audienceIds.size) throw invalidArgument("One or more audience recipients do not exist")
+            if (teacher.schoolId != null && users.any { it.schoolId != teacher.schoolId }) {
+                throw forbidden("Audience recipients must belong to your school")
+            }
+        }
+    }
+
+    private fun canonicalGrade(raw: String?): String? {
+        val value = raw?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        val digits = value.filter { it.isDigit() }.take(2)
+        if (digits.isEmpty()) return value
+        return "Grade " + digits.toInt()
+    }
+
+    private fun sameGrade(left: String?, right: String?): Boolean {
+        val a = canonicalGrade(left) ?: return false
+        val b = canonicalGrade(right) ?: return false
+        return a.equals(b, ignoreCase = true)
     }
 
     /**
@@ -409,9 +512,66 @@ class ConferenceService(
         }
     }
 
-    private fun parentAudienceVisible(slot: ConferenceSlotEntity): Boolean = when (slot.audienceTarget) {
-        "GRADE_PARENTS", "WHOLE_SCHOOL_PARENTS", "WHOLE_SCHOOL" -> true
-        else -> false
+    private fun parseAudienceIds(slot: ConferenceSlotEntity): List<String> =
+        slot.audienceUserIds
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+
+    private fun studentClassIds(student: UserEntity): Set<UUID> =
+        membershipRepository.findAllByStudentId(student.id).map { it.classId }.toSet()
+
+    private fun audienceIncludesStudent(slot: ConferenceSlotEntity, student: UserEntity): Boolean {
+        val target = slot.audienceTarget
+        if (target == "WHOLE_SCHOOL" || target == "WHOLE_SCHOOL_PARENTS" || target == "WHOLE_SCHOOL_STUDENTS") {
+            return true
+        }
+        if (target == "TEACHERS" || target == "GRADE_TEACHERS" || target == "WHOLE_SCHOOL_TEACHERS") {
+            return false
+        }
+        if (target == "INDIVIDUAL" || target == "PARENTS" || target == "LEARNERS") {
+            if (parseAudienceIds(slot).contains(student.id.toString())) return true
+            if (slot.audienceGradeLevel != null) return sameGrade(slot.audienceGradeLevel, studentGrade(student))
+            if (slot.audienceClassId != null) return slot.audienceClassId in studentClassIds(student)
+            return false
+        }
+        val gradeScoped = target == "GRADE" || target.startsWith("GRADE_")
+        val classScoped = target == "CLASS" || target.startsWith("CLASS_")
+        if (gradeScoped) {
+            // Legacy slots created before the grade column existed stay visible; a
+            // newly created grade scope must match the learner's grade.
+            return slot.audienceGradeLevel == null || sameGrade(slot.audienceGradeLevel, studentGrade(student))
+        }
+        if (classScoped) {
+            return slot.audienceClassId == null || slot.audienceClassId in studentClassIds(student)
+        }
+        return false
+    }
+
+    private fun audienceIncludesTeacher(slot: ConferenceSlotEntity, teacher: UserEntity): Boolean {
+        val target = slot.audienceTarget
+        if (target == "WHOLE_SCHOOL" || target == "WHOLE_SCHOOL_TEACHERS" || target == "TEACHERS") {
+            return true
+        }
+        if (target == "PARENTS" || target == "LEARNERS" || target == "WHOLE_SCHOOL_PARENTS" ||
+            target == "WHOLE_SCHOOL_STUDENTS" || target.startsWith("GRADE_PARENTS") ||
+            target.startsWith("GRADE_STUDENTS") || target.startsWith("CLASS_PARENTS") ||
+            target.startsWith("CLASS_STUDENTS")
+        ) {
+            return false
+        }
+        if (parseAudienceIds(slot).contains(teacher.id.toString())) return true
+        val teacherClasses = classRepository.findAllByTeacherUserIdAndIsActiveTrueOrderByNameAsc(teacher.id)
+        val teacherClassIds = teacherClasses.map { it.id }.toSet()
+        val teacherGrades = teacherClasses.mapNotNull { it.gradeLevel }.toSet() + listOfNotNull(teacher.gradeLevel)
+        if (target == "GRADE" || target == "GRADE_TEACHERS") {
+            return slot.audienceGradeLevel == null || teacherGrades.any { sameGrade(slot.audienceGradeLevel, it) }
+        }
+        if (target == "CLASS" || target.startsWith("CLASS_")) {
+            return slot.audienceClassId == null || teacherClassIds.contains(slot.audienceClassId)
+        }
+        return false
     }
 
     private fun slotPayload(
@@ -445,6 +605,9 @@ class ConferenceService(
             status = effectiveStatus,
             cancellationReason = slot.cancellationReason,
             audienceTarget = slot.audienceTarget,
+            audienceGradeLevel = slot.audienceGradeLevel,
+            audienceClassId = slot.audienceClassId?.toString(),
+            audienceUserIds = parseAudienceIds(slot),
             createdByRole = slot.createdByRole,
             linkedLiveClassId = slot.linkedLiveClassId,
             createdAt = slot.createdAt.toEpochMilli(),
@@ -504,6 +667,108 @@ class ConferenceService(
     private fun slotIsFull(slot: ConferenceSlotEntity): Boolean {
         if (bookingRepository.countBySlotIdAndStatus(slot.id, "CONFIRMED") >= slot.maxBookings) return true
         return slot.maxBookings == 1 && bookingRepository.countBySlotIdAndStatus(slot.id, "PENDING") > 0
+    }
+
+    /**
+     * Announce a slot to the selected audience. Learner/guardian copy names the
+     * learner as the subject, so a parent reading the notification knows which
+     * learner it is for even though the account is shared.
+     */
+    private fun notifyAudience(slot: ConferenceSlotEntity, teacher: UserEntity) {
+        val schoolId = teacher.schoolId ?: return
+        val recipients = audienceRecipients(slot, teacher, schoolId)
+        if (recipients.isEmpty()) return
+        val zone = runCatching { ZoneId.of(schoolZone) }.getOrDefault(ZoneId.of("Africa/Nairobi"))
+        val whenText = java.time.format.DateTimeFormatter
+            .ofPattern("EEE d MMM, HH:mm")
+            .withZone(zone)
+            .format(slotStart(slot))
+        val target = slot.audienceTarget
+        recipients.forEach { recipient ->
+            val learnerName = when {
+                recipient.role == Role.STUDENT -> recipient.name
+                else -> userRepository.findByParentUserId(recipient.id).firstOrNull()?.name ?: recipient.name
+            }
+            val body = when {
+                target.contains("PARENT") ->
+                    "Conference: " + slot.title + " — regarding " + learnerName + ", " + whenText + "."
+                target.contains("STUDENT") || target.contains("LEARNER") ->
+                    "Conference: " + slot.title + " — for " + learnerName + ", " + whenText + "."
+                target.contains("TEACHER") ->
+                    teacher.name + " invited you to " + slot.title + ", " + whenText + "."
+                else ->
+                    "Conference: " + slot.title + " — open to the school, " + whenText + "."
+            }
+            notificationService.notifyUser(
+                userId = recipient.id,
+                title = if (target.contains("PARENT")) "Conference for " + learnerName else "Conference invitation",
+                message = body,
+                type = NotificationType.SYSTEM,
+                actionRoute = "conferences",
+                actionLabel = "View",
+                metadata = mapOf(
+                    "slotId" to slot.id.toString(),
+                    "audienceTarget" to target,
+                    "learnerName" to learnerName,
+                ),
+                dedupeKey = "conference:slot:" + slot.id + ":" + recipient.id,
+            )
+        }
+    }
+
+    private fun audienceRecipients(slot: ConferenceSlotEntity, teacher: UserEntity, schoolId: UUID): List<UserEntity> {
+        val all = userRepository.findAllBySchoolIdAndIsActiveTrueOrderByNameAsc(schoolId)
+        val target = slot.audienceTarget
+        val students = all.filter { it.role == Role.STUDENT }
+        val teachers = all.filter { it.role == Role.TEACHER }
+        fun byGrade(rows: List<UserEntity>): List<UserEntity> {
+            val grade = slot.audienceGradeLevel ?: return rows
+            return rows.filter { sameGrade(grade, studentGrade(it)) }
+        }
+        fun byClass(rows: List<UserEntity>): List<UserEntity> {
+            val classId = slot.audienceClassId ?: return rows
+            return rows.filter { classId in studentClassIds(it) }
+        }
+        val chosen = when {
+            target == "WHOLE_SCHOOL" -> all
+            target == "WHOLE_SCHOOL_PARENTS" || target == "WHOLE_SCHOOL_STUDENTS" -> students
+            target == "WHOLE_SCHOOL_TEACHERS" -> teachers
+            target == "GRADE" || target == "GRADE_PARENTS" || target == "GRADE_STUDENTS" -> byGrade(students)
+            target == "GRADE_TEACHERS" -> byGrade(teachers)
+            target == "CLASS" || target == "CLASS_PARENTS" || target == "CLASS_STUDENTS" -> byClass(students)
+            target == "TEACHERS" -> {
+                val ids = parseAudienceIds(slot).mapNotNull { runCatching { UUID.fromString(it) }.getOrNull() }.toSet()
+                if (ids.isNotEmpty()) all.filter { it.id in ids }
+                else if (slot.audienceClassId != null) byClass(teachers)
+                else byGrade(teachers)
+            }
+            target == "PARENTS" || target == "LEARNERS" -> {
+                val ids = parseAudienceIds(slot).mapNotNull { runCatching { UUID.fromString(it) }.getOrNull() }.toSet()
+                if (ids.isNotEmpty()) all.filter { it.id in ids }
+                else if (slot.audienceClassId != null) byClass(students)
+                else byGrade(students)
+            }
+            target == "INDIVIDUAL" -> {
+                val ids = parseAudienceIds(slot).mapNotNull { runCatching { UUID.fromString(it) }.getOrNull() }.toSet()
+                all.filter { it.id in ids }
+            }
+            else -> emptyList()
+        }
+        val explicit = parseAudienceIds(slot).mapNotNull { runCatching { UUID.fromString(it) }.getOrNull() }.toSet()
+        val merged = (chosen + all.filter { it.id in explicit })
+            .distinctBy { it.id }
+            .filter { it.id != teacher.id }
+        return merged
+    }
+
+    private fun studentGrade(student: UserEntity): String? {
+        // The class roster is the authoritative current grade. A legacy seed can
+        // leave users.grade_level on a different value from the class they are in.
+        val classIds = studentClassIds(student)
+        if (classIds.isNotEmpty()) {
+            classRepository.findAllById(classIds).firstNotNullOfOrNull { it.gradeLevel }?.let { return it }
+        }
+        return student.gradeLevel
     }
 
     private fun notifyTeacher(slot: ConferenceSlotEntity, child: UserEntity, parent: UserEntity) {
@@ -608,6 +873,8 @@ class ConferenceService(
         val AUDIENCES = setOf(
             "GRADE_PARENTS", "GRADE_STUDENTS", "GRADE_TEACHERS",
             "WHOLE_SCHOOL_STUDENTS", "WHOLE_SCHOOL_PARENTS", "WHOLE_SCHOOL",
+            "WHOLE_SCHOOL_TEACHERS", "GRADE", "CLASS", "CLASS_PARENTS", "CLASS_STUDENTS",
+            "TEACHERS", "PARENTS", "LEARNERS", "INDIVIDUAL",
         )
     }
 }

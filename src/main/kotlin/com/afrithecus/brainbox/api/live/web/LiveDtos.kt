@@ -94,6 +94,10 @@ data class LivePollPayload(
      */
     val createdBy: String? = null,
     val createdAt: Long = 0L,
+    /** The viewer's selected option, or null when they have not voted. */
+    val myVoteIndex: Int? = null,
+    /** Total votes across every option. */
+    val totalVotes: Int = 0,
 )
 
 /** Attendance body: union of the client AttendanceRecord and doc 05 §4.5. */

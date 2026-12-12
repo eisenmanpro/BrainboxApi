@@ -19,6 +19,7 @@ import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import tools.jackson.databind.ObjectMapper
 import java.util.UUID
 
 /**
@@ -34,6 +35,7 @@ class ExamCatalogService(
     private val authoringService: ExamAuthoringService,
     private val userRepository: UserRepository,
     private val membershipRepository: ClassMembershipRepository,
+    private val mapper: ObjectMapper,
 ) {
 
     @Transactional(readOnly = true)
@@ -147,15 +149,26 @@ class ExamCatalogService(
      * existing school-level rule. Shared with practice generation (§B7) so the
      * two reads can never disagree about what a learner may draw from.
      */
-    internal fun isVisible(exam: ExamEntity, user: UserEntity): Boolean = when (exam.scope) {
-        ExamScope.GLOBAL -> true
-        // A personal practice paper is reached through the practice reads, not the catalog.
-        ExamScope.PERSONAL -> false
-        ExamScope.SCHOOL, ExamScope.SCHOOL_GRADE_CLASS -> {
-            val sameSchool = user.schoolId != null && exam.schoolId != null && exam.schoolId == user.schoolId
-            val classId = exam.classId
-            sameSchool && (classId == null || membershipRepository.findByClassIdAndStudentId(classId, user.id) != null)
+    internal fun isVisible(exam: ExamEntity, user: UserEntity): Boolean {
+        // A targeted quiz/exam names the learners who may see it; the class scope is
+        // necessary but not sufficient. An empty list keeps the normal audience.
+        val assigned = assignedIds(exam.assignedStudentIds)
+        if (assigned.isNotEmpty() && !assigned.contains(user.id.toString())) return false
+        return when (exam.scope) {
+            ExamScope.GLOBAL -> true
+            // A personal practice paper is reached through the practice reads, not the catalog.
+            ExamScope.PERSONAL -> false
+            ExamScope.SCHOOL, ExamScope.SCHOOL_GRADE_CLASS -> {
+                val sameSchool = user.schoolId != null && exam.schoolId != null && exam.schoolId == user.schoolId
+                val classId = exam.classId
+                sameSchool && (classId == null || membershipRepository.findByClassIdAndStudentId(classId, user.id) != null)
+            }
         }
+    }
+
+    private fun assignedIds(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { mapper.readValue(raw, Array<String>::class.java).toList() }.getOrElse { emptyList() }
     }
 
     private fun loadUser(userId: UUID): UserEntity =

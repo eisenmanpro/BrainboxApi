@@ -54,7 +54,11 @@ class AttendanceSmsPolicy(
         DISABLED,
         SCHOOL_NOT_ALLOWED,
 
-        /** Only ABSENT justifies a paid message (LATE/PRESENT/EXCUSED never do). */
+        /**
+         * Only ABSENT justifies a paid message. LATE/PRESENT never do, and the
+         * permission statuses (ABSENT_WITH_PERMISSION, LATE_WITH_PERMISSION)
+         * plus legacy EXCUSED are explicitly not absence alerts.
+         */
         STATUS_NOT_ABSENT,
 
         /** Weekend/holiday guard; configurable school-day list. */
@@ -207,11 +211,14 @@ class AttendanceSmsPolicy(
         val to = LocalDate.ofInstant(range.end, zone)
         val counted = history.filter {
             !it.attendanceDate.isBefore(from) && it.attendanceDate.isBefore(to) &&
+                it.status != AttendanceStatus.ABSENT_WITH_PERMISSION &&
                 it.status != AttendanceStatus.EXCUSED
         }
         if (counted.isEmpty()) return false
         val attended = counted.count {
-            it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE
+            it.status == AttendanceStatus.PRESENT ||
+                it.status == AttendanceStatus.LATE ||
+                it.status == AttendanceStatus.LATE_WITH_PERMISSION
         }
         return attended * 100.0 / counted.size <= threshold
     }

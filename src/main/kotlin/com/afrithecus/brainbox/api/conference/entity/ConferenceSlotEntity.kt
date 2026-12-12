@@ -63,6 +63,18 @@ class ConferenceSlotEntity : BaseEntity() {
     @Column(name = "audience_target", nullable = false, length = 32)
     var audienceTarget: String = "WHOLE_SCHOOL"
 
+    /** Grade scope for GRADE/GRADE_TEACHERS/GRADE_PARENTS/GRADE_STUDENTS. */
+    @Column(name = "audience_grade_level", length = 32)
+    var audienceGradeLevel: String? = null
+
+    /** Class scope for CLASS/CLASS_PARENTS/CLASS_STUDENTS. */
+    @Column(name = "audience_class_id")
+    var audienceClassId: UUID? = null
+
+    /** Comma-separated user UUIDs for INDIVIDUAL/TEACHERS/PARENTS/LEARNERS. */
+    @Column(name = "audience_user_ids", columnDefinition = "text")
+    var audienceUserIds: String? = null
+
     @Column(name = "created_by_role", nullable = false, length = 16)
     var createdByRole: String = "TEACHER"
 

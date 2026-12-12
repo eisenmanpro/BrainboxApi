@@ -4,6 +4,7 @@ import com.afrithecus.brainbox.api.common.error.ApiErrorCode
 import com.afrithecus.brainbox.api.common.error.ApiException
 import com.afrithecus.brainbox.api.common.error.conflict
 import com.afrithecus.brainbox.api.common.error.invalidArgument
+import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.common.error.notFound
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.CurrentUser
@@ -30,7 +31,12 @@ import com.afrithecus.brainbox.api.live.web.LivePollPayload
 import com.afrithecus.brainbox.api.live.web.LiveRecordingUploadRequest
 import com.afrithecus.brainbox.api.live.web.RecordedReplayPayload
 import com.afrithecus.brainbox.api.live.web.TeacherLiveClassRequest
+import com.afrithecus.brainbox.api.live.repository.LiveRegistrationRepository
 import com.afrithecus.brainbox.api.media.MediaUploadService
+import com.afrithecus.brainbox.api.notification.NotificationService
+import com.afrithecus.brainbox.api.notification.model.NotificationPriority
+import com.afrithecus.brainbox.api.notification.model.NotificationType
+import com.afrithecus.brainbox.api.notification.model.NotificationUrgency
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import tools.jackson.databind.ObjectMapper
@@ -49,17 +55,20 @@ import kotlin.math.round
 @Service
 class TeacherLiveClassService(
     private val classRepository: LiveClassRepository,
-    private val teacherClassRepository: com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository,
     private val participantRepository: LiveClassParticipantRepository,
     private val messageRepository: LiveClassMessageRepository,
     private val pollRepository: LivePollRepository,
     private val pollVoteRepository: LivePollVoteRepository,
     private val attendanceRepository: LiveAttendanceRepository,
+    private val registrationRepository: LiveRegistrationRepository,
+    private val membershipRepository: ClassMembershipRepository,
     private val userRepository: UserRepository,
     private val liveClassService: LiveClassService,
+    private val access: LiveClassAccessService,
     private val signaling: LiveSignalingHandler,
     /** Verifies a client-direct recording upload before its URL is attached. */
     private val mediaUploadService: MediaUploadService,
+    private val notificationService: NotificationService,
     private val mapper: ObjectMapper,
     private val clock: Clock,
 ) {
@@ -94,8 +103,12 @@ class TeacherLiveClassService(
             this.clientId = clientId
             teacherId = teacher.id
         }
+        val previousStart = entity.scheduledStart
         apply(entity, request, teacher)
         classRepository.saveAndFlush(entity)
+        if (existing == null || previousStart != entity.scheduledStart) {
+            notifyAudience(entity, "Live class scheduled", scheduleMessage(entity), "schedule", entity.scheduledStart)
+        }
         return liveClassService.payload(entity)
     }
 
@@ -103,8 +116,13 @@ class TeacherLiveClassService(
     fun update(teacher: UserEntity, classIdRaw: String, request: TeacherLiveClassRequest): LiveClassPayload {
         requireTeacher(teacher)
         val entity = requireOwned(teacher, classIdRaw)
+        val previousStart = entity.scheduledStart
+        val previousEnd = entity.scheduledEnd
         apply(entity, request, teacher)
         classRepository.saveAndFlush(entity)
+        if (previousStart != entity.scheduledStart || previousEnd != entity.scheduledEnd) {
+            notifyAudience(entity, "Live class rescheduled", scheduleMessage(entity), "schedule", entity.scheduledStart)
+        }
         return liveClassService.payload(entity)
     }
 
@@ -145,6 +163,7 @@ class TeacherLiveClassService(
         entity.endedAt = null
         entity.lastHostSeenAt = now
         classRepository.saveAndFlush(entity)
+        notifyAudience(entity, "Live class started", entity.title + " is live now.", "start", now)
         return liveClassService.payload(entity)
     }
 
@@ -162,6 +181,7 @@ class TeacherLiveClassService(
         classRepository.saveAndFlush(entity)
         // Tell any connected signaling peers the session is over.
         signaling.broadcastClassEnded(entity.id, "Host ended the class")
+        notifyAudience(entity, "Live class ended", entity.title + " has ended.", "end", now)
         return liveClassService.payload(entity)
     }
 
@@ -272,6 +292,18 @@ class TeacherLiveClassService(
     fun participants(teacher: UserEntity, classIdRaw: String): List<LiveClassParticipantPayload> {
         requireTeacher(teacher)
         val clazz = requireOwned(teacher, classIdRaw)
+        return participantsOf(clazz)
+    }
+
+    /** Participant-level roster for the learner/teacher preview surface. */
+    @Transactional(readOnly = true)
+    fun participantsFor(current: CurrentUser, classIdRaw: String): List<LiveClassParticipantPayload> {
+        val clazz = access.classById(classIdRaw)
+        access.requireAccess(current, clazz)
+        return participantsOf(clazz)
+    }
+
+    private fun participantsOf(clazz: LiveClassEntity): List<LiveClassParticipantPayload> {
         val rows = participantRepository.findAllByClassIdAndIsRemovedFalseOrderByJoinTimeAsc(clazz.id)
             .associateBy { it.userId }
             .toMutableMap()
@@ -321,16 +353,34 @@ class TeacherLiveClassService(
     fun messages(teacher: UserEntity, classIdRaw: String): List<ChatMessagePayload> {
         requireTeacher(teacher)
         val clazz = requireOwned(teacher, classIdRaw)
-        return messageRepository.findAllByClassIdOrderBySentAtAsc(clazz.id).map(::messagePayload)
+        return messagesOf(clazz)
     }
 
-    /** Learner/host chat send; idempotent per client message id. */
+    /** Participant transcript: readable by the host and anyone the visibility admits. */
+    @Transactional(readOnly = true)
+    fun messages(current: CurrentUser, classIdRaw: String): List<ChatMessagePayload> {
+        val clazz = access.classById(classIdRaw)
+        access.requireAccess(current, clazz)
+        return messagesOf(clazz)
+    }
+
+    private fun messagesOf(clazz: LiveClassEntity): List<ChatMessagePayload> =
+        messageRepository.findAllByClassIdOrderBySentAtAsc(clazz.id).map(::messagePayload)
+
+    /** Learner/host chat send; idempotent per client message id and visibility-gated. */
     @Transactional
     fun sendMessage(current: CurrentUser, classIdRaw: String, request: ChatMessagePayload): ChatMessagePayload {
-        val clazz = requireClass(classIdRaw)
+        val clazz = access.classById(classIdRaw)
+        access.requireAccess(current, clazz)
+        if (!clazz.allowChat && clazz.teacherId != current.userId && current.role != Role.ADMIN) {
+            throw conflict("Chat is turned off for this class")
+        }
         val clientId = request.id.trim().takeIf { it.isNotEmpty() } ?: "msg_" + UUID.randomUUID()
         val existing = messageRepository.findByClientId(clientId)
-        if (existing != null) return messagePayload(existing)
+        if (existing != null) {
+            if (existing.classId != clazz.id) throw conflict("That message id belongs to another class")
+            return messagePayload(existing)
+        }
         val user = userRepository.findById(current.userId).orElseThrow { notFound("User not found") }
         val entity = LiveClassMessageEntity().apply {
             this.clientId = clientId
@@ -344,7 +394,10 @@ class TeacherLiveClassService(
         }
         if (entity.message.isEmpty()) throw invalidArgument("message is required")
         messageRepository.saveAndFlush(entity)
-        return messagePayload(entity)
+        val payload = messagePayload(entity)
+        // Push the persisted message over the class channel so chat is live without polling.
+        signaling.broadcastChat(clazz.id, payload)
+        return payload
     }
 
     /** Host poll; reuses the existing poll store so learners vote on the same rows. */
@@ -457,7 +510,7 @@ class TeacherLiveClassService(
         // A blank/absent classId keeps the existing link: Android's model has no such
         // field, so one of its edits must not silently unlink a web-authored session.
         request.classId?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
-            entity.schoolClassId = ownedSchoolClass(teacher, raw).id
+            entity.schoolClassId = access.requireOwnedSchoolClass(teacher.id, teacher.schoolId, raw).id
         }
         entity.title = request.title.trim()
         entity.subject = request.subject.trim()
@@ -467,7 +520,11 @@ class TeacherLiveClassService(
         // Status is lifecycle-owned (start/end only). Accepting it here let an edit or an
         // offline replay move a COMPLETED session back to LIVE (and vice versa), which is
         // exactly the stale-LIVE bug this pass fixes. New rows keep the SCHEDULED default.
-        entity.visibility = request.settings.visibility.trim().uppercase().ifEmpty { "CLASS_ONLY" }
+        val visibility = LiveClassAccessService.normalizeVisibility(request.settings.visibility)
+        if (visibility == "CLASS_ONLY" && entity.schoolClassId == null) {
+            throw invalidArgument("A class-only live class must target one of your classes (classId)")
+        }
+        entity.visibility = visibility
         entity.autoRecord = request.settings.autoRecord
         entity.muteOnJoin = request.settings.muteOnJoin
         entity.waitingRoom = request.settings.waitingRoom
@@ -479,18 +536,59 @@ class TeacherLiveClassService(
         request.analyticsId?.let { entity.analyticsId = it }
     }
 
+    // ------------------------------------------------------------ notifications
     /**
-     * Resolves the school class a session targets and refuses one in another tenant. The
-     * link is web-only (Android has no field for it), so it stays optional but, once sent,
-     * it must be a real class of the caller's school.
+     * A scheduled/started/ended session reaches the learners who can actually attend:
+     * the linked class roster, else the registration rows, plus any explicitly invited
+     * participant ids. The host is never notified about their own session.
      */
-    private fun ownedSchoolClass(teacher: UserEntity, raw: String): com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity {
-        val id = parseUuid(raw, "classId")
-        val clazz = teacherClassRepository.findById(id).orElse(null) ?: throw notFound("Class not found")
-        if (clazz.schoolId != teacher.schoolId) {
-            throw ApiException(ApiErrorCode.FORBIDDEN, "That class is not in your school")
+    private fun notifyAudience(
+        clazz: LiveClassEntity,
+        title: String,
+        message: String,
+        event: String,
+        at: java.time.Instant,
+    ) {
+        val recipients = linkedSetOf<UUID>()
+        clazz.schoolClassId?.let { classId ->
+            membershipRepository.findAllByClassId(classId).forEach { recipients += it.studentId }
         }
-        return clazz
+        registrationRepository.findAllByClassId(clazz.id).forEach { recipients += it.studentId }
+        parseIdList(clazz.participantIds).forEach { recipients += it }
+        recipients.remove(clazz.teacherId)
+        if (recipients.isEmpty()) return
+        val dedupe = "live-class:" + clazz.id + ":" + event + ":" + at.toEpochMilli()
+        val route = "live-class-viewer/" + clazz.id
+        recipients.forEach { userId ->
+            notificationService.notifyUser(
+                userId = userId,
+                title = title,
+                message = message,
+                type = NotificationType.LIVE_CLASS,
+                urgency = if (event == "start") NotificationUrgency.HIGH else NotificationUrgency.NORMAL,
+                priority = NotificationPriority.NORMAL,
+                actionRoute = route,
+                actionLabel = "Open class",
+                metadata = mapOf("classId" to clazz.id.toString(), "event" to event),
+                dedupeKey = dedupe,
+            )
+        }
+    }
+
+    private fun scheduleMessage(clazz: LiveClassEntity): String {
+        val whenLabel = java.time.format.DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", java.util.Locale.US)
+            .withZone(clock.zone)
+            .format(clazz.scheduledStart)
+        return clazz.title + " is scheduled for " + whenLabel + "."
+    }
+
+    private fun parseIdList(json: String?): List<UUID> {
+        if (json.isNullOrBlank()) return emptyList()
+        val node = runCatching { mapper.readTree(json) }.getOrNull() ?: return emptyList()
+        if (!node.isArray) return emptyList()
+        return (0 until node.size()).mapNotNull { index ->
+            runCatching { UUID.fromString(node.get(index).asString()) }.getOrNull()
+        }
     }
 
     private fun resolveOwned(teacher: UserEntity, raw: String): LiveClassEntity? {
@@ -507,9 +605,6 @@ class TeacherLiveClassService(
 
     private fun requireOwned(teacher: UserEntity, raw: String): LiveClassEntity =
         resolveOwned(teacher, raw) ?: throw notFound("Live class not found")
-
-    private fun requireClass(raw: String): LiveClassEntity =
-        classRepository.findById(parseUuid(raw, "class id")).orElse(null) ?: throw notFound("Live class not found")
 
     private fun participantPayload(entity: LiveClassParticipantEntity) = LiveClassParticipantPayload(
         classId = entity.classId.toString(),

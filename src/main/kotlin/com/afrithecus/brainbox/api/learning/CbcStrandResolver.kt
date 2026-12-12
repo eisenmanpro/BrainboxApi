@@ -18,6 +18,8 @@ data class StrandRef(
     val subject: String?,
     val gradeLevel: String?,
     val taxonomy: StrandTaxonomy,
+    /** Stable subject code (MAT, INT, PHY, ...); null for legacy/core rows. */
+    val subjectCode: String? = null,
 )
 
 /**
@@ -184,6 +186,7 @@ class CbcStrandResolver(
         subject = row.subject.trim().ifEmpty { null },
         gradeLevel = row.gradeLevel.trim().ifEmpty { "ALL" },
         taxonomy = StrandTaxonomy.SUBJECT_STRAND,
+        subjectCode = row.subjectCode?.trim()?.takeIf { it.isNotEmpty() },
     )
 
     private fun canonicalGrade(raw: String?): String? {

@@ -2,6 +2,7 @@ package com.afrithecus.brainbox.api.attendance
 
 import com.afrithecus.brainbox.api.attendance.entity.AttendanceEscalationEntity
 import com.afrithecus.brainbox.api.attendance.entity.AttendanceRecordEntity
+import com.afrithecus.brainbox.api.attendance.model.AttendanceExportFormat
 import com.afrithecus.brainbox.api.attendance.model.AttendanceStatus
 import com.afrithecus.brainbox.api.attendance.repository.AttendanceEscalationRepository
 import com.afrithecus.brainbox.api.attendance.repository.AttendanceRecordRepository
@@ -46,8 +47,10 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.time.Clock
 import java.time.Instant
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -111,6 +114,9 @@ class AttendanceService(
                 ?: throw notFound("Class not found")
             requireWriter(user, clazz)
             val day = key.second
+            if (day.dayOfWeek == DayOfWeek.SATURDAY || day.dayOfWeek == DayOfWeek.SUNDAY) {
+                throw invalidArgument("Attendance can only be filed on school days (Monday-Friday)")
+            }
             if (day.isAfter(today)) throw invalidArgument("Attendance cannot be filed for a future date")
             val roster = membershipRepository.findAllByClassId(clazz.id).map { it.studentId }.toSet()
             val existing = recordRepository.findAllByClassIdAndAttendanceDate(clazz.id, day).associateBy { it.studentId }
@@ -159,8 +165,10 @@ class AttendanceService(
 
     /**
      * Class attendance analytics over [startMillis, endMillis] (doc 04 §4.4).
-     * Attendance rate = (PRESENT + LATE) / (PRESENT + LATE + ABSENT); EXCUSED is
-     * excluded from both sides. The weekly heatmap keys 1=Monday..7=Sunday.
+     * Rate = (PRESENT + LATE + LATE_WITH_PERMISSION) /
+     * (roster - ABSENT_WITH_PERMISSION - legacy EXCUSED). Only recorded school
+     * days (Monday-Friday) participate, so weekends and unfiled holidays are
+     * never zero-filled into the trend or heatmaps. Weekly keys 1=Monday..5=Friday.
      */
     @Transactional(readOnly = true)
     fun analytics(current: CurrentUser, classIdRaw: String, startMillis: Long, endMillis: Long): AttendanceAnalyticsPayload {
@@ -171,15 +179,16 @@ class AttendanceService(
         val roster = rosterIds(clazz, records)
         val byDay = records.groupBy { it.attendanceDate }
 
-        // Every day in the range participates: a day with no rows is a day nobody
-        // attended, not a day that disappears from the average.
-        val dailyRates = generateSequence(from) { it.plusDays(1) }
-            .takeWhile { !it.isAfter(to) }
+        // Only days that actually have a filed register (and are learning days)
+        // participate. A weekend or a public holiday must not appear as a 0%
+        // attendance day; the summary exporter counts the same rows.
+        val dailyRates = byDay.keys
+            .filter { it.dayOfWeek.value <= 5 }
+            .sorted()
             .mapNotNull { day ->
                 val rate = attendanceRate(byDay[day].orEmpty(), roster.size) ?: return@mapNotNull null
                 day to rate
             }
-            .toList()
         val trend = dailyRates.map { (day, rate) -> AttendanceTrendPointPayload(millisOf(day), rate) }
         val average = if (dailyRates.isEmpty()) 0.0 else dailyRates.map { it.second }.average()
         val weekly = dailyRates.groupBy { it.first.dayOfWeek.value }
@@ -201,8 +210,8 @@ class AttendanceService(
     private fun chronicAlerts(clazz: TeacherClassEntity, records: List<AttendanceRecordEntity>): List<ChronicAbsenteeismAlertPayload> {
         val students = userRepository.findAllById(records.map { it.studentId }).associateBy { it.id }
         return records.groupBy { it.studentId }.mapNotNull { (studentId, rows) ->
-            val counted = rows.count { it.status != AttendanceStatus.EXCUSED }
-            val attended = rows.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE }
+            val counted = rows.count { it.status.countsInRate() }
+            val attended = rows.count { it.status.countsAsAttended() }
             val rate = if (counted == 0) 100.0 else round2(attended * 100.0 / counted)
             val missed = rows.count { it.status == AttendanceStatus.ABSENT }
             if (rate >= CHRONIC_RATE && missed < CHRONIC_MISSED) return@mapNotNull null
@@ -223,15 +232,16 @@ class AttendanceService(
     }
 
     /**
-     * (present + late) / (roster − excused). Missing rows count as absent, so a
-     * partial register can no longer display 100% attendance.
+     * (present + late + LP) / (roster - AP - legacy EXCUSED). Missing register
+     * rows count as absent, so a partial register can no longer display 100%.
+     * AP/EXCUSED are authorised and leave both sides of the rate untouched.
      */
     private fun attendanceRate(dayRecords: List<AttendanceRecordEntity>, rosterSize: Int): Double? {
         if (rosterSize <= 0) return null
-        val excused = dayRecords.count { it.status == AttendanceStatus.EXCUSED }
-        val counted = rosterSize - excused
+        val excluded = dayRecords.count { !it.status.countsInRate() }
+        val counted = rosterSize - excluded
         if (counted <= 0) return null
-        val attended = dayRecords.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE }
+        val attended = dayRecords.count { it.status.countsAsAttended() }
         return round2(attended * 100.0 / counted)
     }
 
@@ -240,6 +250,12 @@ class AttendanceService(
         return if (roster.isNotEmpty()) roster else records.map { it.studentId }.toSet()
     }
 
+    private fun AttendanceStatus.countsInRate(): Boolean =
+        this != AttendanceStatus.ABSENT_WITH_PERMISSION && this != AttendanceStatus.EXCUSED
+
+    private fun AttendanceStatus.countsAsAttended(): Boolean =
+        this == AttendanceStatus.PRESENT || this == AttendanceStatus.LATE || this == AttendanceStatus.LATE_WITH_PERMISSION
+
     private fun round2(value: Double): Double = kotlin.math.round(value * 100) / 100.0
 
     private fun slug(value: String): String =
@@ -247,40 +263,90 @@ class AttendanceService(
 
     // ------------------------------------------------------------ export
 
-    /** Renders and stores a printable register PDF for the window (doc 04 §4.1). */
+    /**
+     * Renders and stores a printable attendance PDF.
+     *
+     * Two entry shapes are accepted:
+     * - startMonth/endMonth (YYYY-MM) + format SUMMARY|REGISTER — month picker UI.
+     * - startDate/endDate millis + SUMMARY — the original aggregate export kept
+     *   for callers built before the month range existed.
+     */
     @Transactional
-    fun exportPdf(current: CurrentUser, classIdRaw: String, startMillis: Long, endMillis: Long): PdfResultPayload {
+    fun exportPdf(
+        current: CurrentUser,
+        classIdRaw: String,
+        startMillis: Long?,
+        endMillis: Long?,
+        startMonth: String?,
+        endMonth: String?,
+        formatRaw: String?,
+    ): PdfResultPayload {
         val clazz = readableClass(user(current), classIdRaw)
-        val from = dayOf(minOf(startMillis, endMillis))
-        val to = minOf(dayOf(maxOf(startMillis, endMillis)), LocalDate.now(zone))
-        val records = recordRepository.findAllByClassIdAndAttendanceDateBetween(clazz.id, from, to)
-        val students = userRepository.findAllById(rosterIds(clazz, records)).associateBy { it.id }
-        val rows = students.values.sortedBy { it.name.lowercase() }.map { student ->
-            val studentRecords = records.filter { it.studentId == student.id }
-            val counted = studentRecords.count { it.status != AttendanceStatus.EXCUSED }
-            AttendancePdfRow(
-                studentName = student.name,
-                present = studentRecords.count { it.status == AttendanceStatus.PRESENT },
-                late = studentRecords.count { it.status == AttendanceStatus.LATE },
-                absent = studentRecords.count { it.status == AttendanceStatus.ABSENT },
-                excused = studentRecords.count { it.status == AttendanceStatus.EXCUSED },
-                rate = if (counted == 0) 100.0 else round2(
-                    studentRecords.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE } * 100.0 / counted
-                ),
-            )
-        }
-        val average = if (rows.isEmpty()) 0.0 else round2(rows.map { it.rate }.average())
+        val range = exportRange(startMillis, endMillis, startMonth, endMonth)
+        val format = AttendanceExportFormat.parse(formatRaw)
         val schoolName = clazz.schoolId?.let { schoolRepository.findById(it).orElse(null)?.name }.orEmpty()
-        val bytes = pdfService.render(
-            schoolName = schoolName,
-            className = clazz.name,
-            range = from.toString() + " to " + to.toString(),
-            rows = rows,
-            averageAttendance = average,
-            generatedOn = LocalDate.now(zone),
-        )
-        // A descriptive, attendance-specific filename (the UI and every download manager show it).
-        val fileName = "attendance_" + slug(schoolName.ifBlank { "school" }) + "_" + slug(clazz.name) + "_" + from + "_" + to + ".pdf"
+        val generatedOn = LocalDate.now(zone)
+        val (bytes, fileName) = when (format) {
+            AttendanceExportFormat.REGISTER -> {
+                val records = recordRepository.findAllByClassIdAndAttendanceDateBetween(clazz.id, range.first, range.second)
+                val students = userRepository.findAllById(rosterIds(clazz, records)).associateBy { it.id }
+                val months = monthsBetween(range.first, range.second).map { month ->
+                    val learners = students.values.sortedBy { it.name.lowercase() }.map { student ->
+                        AttendanceRegisterLearner(
+                            studentName = student.name,
+                            statuses = records
+                                .filter { it.studentId == student.id }
+                                .associate { it.attendanceDate to it.status },
+                        )
+                    }
+                    AttendanceRegisterMonth(month = month, learners = learners)
+                }
+                val pdf = pdfService.renderRegister(
+                    schoolName = schoolName,
+                    gradeLevel = clazz.gradeLevel,
+                    className = clazz.name,
+                    months = months,
+                    generatedOn = generatedOn,
+                )
+                val name = "attendance_register_" + slug(schoolName.ifBlank { "school" }) + "_" +
+                    slug(clazz.name) + "_" + YearMonth.from(range.first) + "_" + YearMonth.from(range.second) + ".pdf"
+                pdf to name
+            }
+            AttendanceExportFormat.SUMMARY -> {
+                // Same learning-day universe as analytics: a stray weekend row
+                // from an old client never inflates or deflates the summary.
+                val records = recordRepository.findAllByClassIdAndAttendanceDateBetween(clazz.id, range.first, range.second)
+                    .filter { it.attendanceDate.dayOfWeek.value <= 5 }
+                val students = userRepository.findAllById(rosterIds(clazz, records)).associateBy { it.id }
+                val rows = students.values.sortedBy { it.name.lowercase() }.map { student ->
+                    val studentRecords = records.filter { it.studentId == student.id }
+                    val counted = studentRecords.count { it.status.countsInRate() }
+                    AttendancePdfRow(
+                        studentName = student.name,
+                        present = studentRecords.count { it.status == AttendanceStatus.PRESENT },
+                        late = studentRecords.count { it.status == AttendanceStatus.LATE },
+                        absent = studentRecords.count { it.status == AttendanceStatus.ABSENT },
+                        absentWithPermission = studentRecords.count { it.status == AttendanceStatus.ABSENT_WITH_PERMISSION },
+                        lateWithPermission = studentRecords.count { it.status == AttendanceStatus.LATE_WITH_PERMISSION },
+                        rate = if (counted == 0) 100.0 else round2(
+                            studentRecords.count { it.status.countsAsAttended() } * 100.0 / counted
+                        ),
+                    )
+                }
+                val average = if (rows.isEmpty()) 0.0 else round2(rows.map { it.rate }.average())
+                val pdf = pdfService.render(
+                    schoolName = schoolName,
+                    className = clazz.name,
+                    range = range.first.toString() + " to " + range.second.toString(),
+                    rows = rows,
+                    averageAttendance = average,
+                    generatedOn = generatedOn,
+                )
+                val name = "attendance_" + slug(schoolName.ifBlank { "school" }) + "_" + slug(clazz.name) + "_" +
+                    range.first + "_" + range.second + ".pdf"
+                pdf to name
+            }
+        }
         val stored = mediaService.storeBytes(bytes, UUID.randomUUID().toString() + ".pdf", "application/pdf")
         return PdfResultPayload(
             fileUrl = stored.url,
@@ -288,6 +354,53 @@ class AttendanceService(
             fileSize = bytes.size.toLong(),
             generatedAt = clock.millis(),
         )
+    }
+
+    /** Backward-compatible millisecond-window summary export. */
+    @Transactional
+    fun exportPdf(current: CurrentUser, classIdRaw: String, startMillis: Long, endMillis: Long): PdfResultPayload =
+        exportPdf(current, classIdRaw, startMillis, endMillis, null, null, AttendanceExportFormat.SUMMARY.name)
+
+    private fun exportRange(
+        startMillis: Long?,
+        endMillis: Long?,
+        startMonth: String?,
+        endMonth: String?,
+    ): Pair<LocalDate, LocalDate> {
+        val firstMonth = startMonth?.trim()?.takeIf { it.isNotEmpty() }
+        val lastMonth = endMonth?.trim()?.takeIf { it.isNotEmpty() }
+        if (firstMonth != null || lastMonth != null) {
+            val first = parseMonth(firstMonth ?: lastMonth!!, "startMonth")
+            val last = parseMonth(lastMonth ?: firstMonth!!, "endMonth")
+            if (first.isAfter(last)) throw invalidArgument("startMonth cannot be after endMonth")
+            val today = LocalDate.now(zone)
+            val from = first.atDay(1)
+            // Never pull future registers into the document, but keep a future
+            // requested month self-consistent instead of silently printing today.
+            val to = maxOf(from, minOf(last.atEndOfMonth(), today))
+            return Pair(from, to)
+        }
+        if (startMillis == null || endMillis == null) {
+            throw invalidArgument("Provide startMonth/endMonth or startDate/endDate")
+        }
+        val from = dayOf(minOf(startMillis, endMillis))
+        val to = minOf(dayOf(maxOf(startMillis, endMillis)), LocalDate.now(zone))
+        return Pair(from, to)
+    }
+
+    private fun parseMonth(raw: String, field: String): YearMonth =
+        runCatching { YearMonth.parse(raw) }.getOrElse {
+            throw invalidArgument(field + " must be YYYY-MM")
+        }
+
+    /** Every month touched by the range, in order (register pages). */
+    private fun monthsBetween(from: LocalDate, to: LocalDate): List<YearMonth> {
+        if (from.isAfter(to)) return emptyList()
+        val first = YearMonth.from(from)
+        val last = YearMonth.from(to)
+        return generateSequence(first) { it.plusMonths(1) }
+            .takeWhile { !it.isAfter(last) }
+            .toList()
     }
 
     // ------------------------------------------------------------ parent
@@ -324,8 +437,8 @@ class AttendanceService(
         val from = today.minusDays(DEFAULT_WINDOW_DAYS - 1)
         val records = recordRepository.findAllByStudentIdOrderByAttendanceDateDesc(child.id)
             .filter { it.attendanceDate >= from && it.attendanceDate <= today }
-        val counted = records.count { it.status != AttendanceStatus.EXCUSED }
-        val attended = records.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE }
+        val counted = records.count { it.status.countsInRate() }
+        val attended = records.count { it.status.countsAsAttended() }
         val percentage = if (counted == 0) 100.0 else round2(attended * 100.0 / counted)
         val startInstant = from.atStartOfDay(zone).toInstant()
         val submissions = examSubmissionRepository.findAllByUserId(child.id)
@@ -335,8 +448,8 @@ class AttendanceService(
         val benchmark = benchmarkAverage(child)
         val tier = riskTier(percentage, averageScore)
         val daily = records.groupBy { it.attendanceDate }.toSortedMap().map { (day, rows) ->
-            val dayCounted = rows.count { it.status != AttendanceStatus.EXCUSED }
-            val dayAttended = rows.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE }
+            val dayCounted = rows.count { it.status.countsInRate() }
+            val dayAttended = rows.count { it.status.countsAsAttended() }
             ChildAttendanceTrendPointPayload(
                 date = millisOf(day),
                 attendancePercentage = if (dayCounted == 0) 0.0 else round2(dayAttended * 100.0 / dayCounted),
@@ -406,6 +519,9 @@ class AttendanceService(
         if (liveClass.schoolClassId != clazz.id) throw invalidArgument("That live class belongs to another class")
         if (liveClass.teacherId != user.id) throw ApiException(ApiErrorCode.FORBIDDEN, "Only the session host can auto-mark this class")
         val day = dayOf(dateMillis)
+        if (day.dayOfWeek == DayOfWeek.SATURDAY || day.dayOfWeek == DayOfWeek.SUNDAY) {
+            throw invalidArgument("Attendance can only be filed on school days (Monday-Friday)")
+        }
         val attended = liveAttendanceRepository.findAllByClassId(liveClassId)
             .filter { countsAsAttended(it) }
             .map { it.studentId }
@@ -456,8 +572,8 @@ class AttendanceService(
         val unknown = records.map { it.studentId }.filter { it !in roster }
         roster += unknown
         val attendanceByStudent = records.groupBy { it.studentId }.mapValues { (_, rows) ->
-            val counted = rows.count { it.status != AttendanceStatus.EXCUSED }
-            if (counted == 0) 100.0 else round2(rows.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE } * 100.0 / counted)
+            val counted = rows.count { it.status.countsInRate() }
+            if (counted == 0) 100.0 else round2(rows.count { it.status.countsAsAttended() } * 100.0 / counted)
         }
         val students = userRepository.findAllById(roster).associateBy { it.id }
         val startInstant = from.atStartOfDay(zone).toInstant()
@@ -526,9 +642,9 @@ class AttendanceService(
     }
 
     private fun rateOf(rows: List<AttendanceRecordEntity>): Double? {
-        val counted = rows.count { it.status != AttendanceStatus.EXCUSED }
+        val counted = rows.count { it.status.countsInRate() }
         if (counted == 0) return null
-        return rows.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE } * 100.0 / counted
+        return rows.count { it.status.countsAsAttended() } * 100.0 / counted
     }
 
     private fun quadrant(attendance: Double, score: Double): String = when {
@@ -782,9 +898,13 @@ class AttendanceService(
     private fun user(current: CurrentUser): UserEntity =
         userRepository.findById(current.userId).orElse(null) ?: throw notFound("User not found")
 
-    private fun statusOf(raw: String): AttendanceStatus =
-        AttendanceStatus.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+    private fun statusOf(raw: String): AttendanceStatus {
+        val parsed = AttendanceStatus.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
             ?: throw invalidArgument("Unknown attendance status: " + raw)
+        // Accept a stale EXCUSED from an offline client but always persist the
+        // explicit permission status from now on.
+        return if (parsed == AttendanceStatus.EXCUSED) AttendanceStatus.ABSENT_WITH_PERMISSION else parsed
+    }
 
     private fun dayOf(millis: Long): LocalDate = LocalDate.ofInstant(Instant.ofEpochMilli(millis), zone)
 
@@ -802,6 +922,7 @@ class AttendanceService(
         const val HIGH_ATTENDANCE = 90.0
         const val HIGH_PERFORMANCE = 65.0
         // ABSENT/LATE plus PRESENT: the parent chose server push + local alert for arrivals too.
+        // AP/LP are authorised marks, so they deliberately send no alert (and no paid SMS).
         val NOTIFIABLE = setOf(AttendanceStatus.ABSENT, AttendanceStatus.LATE, AttendanceStatus.PRESENT)
         val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, dd MMM", Locale.US)
     }

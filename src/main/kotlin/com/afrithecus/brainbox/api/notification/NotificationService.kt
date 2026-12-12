@@ -57,7 +57,14 @@ class NotificationService(
 ) {
 
     @Transactional
-    fun list(current: CurrentUser, userIdRaw: String, unreadOnly: Boolean, includeArchived: Boolean): List<AppNotificationPayload> {
+    fun list(
+        current: CurrentUser,
+        userIdRaw: String,
+        unreadOnly: Boolean,
+        includeArchived: Boolean,
+        limit: Int = DEFAULT_PAGE_SIZE,
+        before: Long? = null,
+    ): List<AppNotificationPayload> {
         val userId = requireSelf(current, userIdRaw)
         val user = userRepository.findById(userId).orElseThrow { notFound("User not found") }
         syncSystemNotifications(user)
@@ -66,7 +73,14 @@ class NotificationService(
         } else {
             repository.findAllByUserIdAndIsArchivedFalseOrderByCreatedAtDesc(userId)
         }
-        return rows.filter { !unreadOnly || !it.isRead }.map(::payload)
+        val page = limit.coerceIn(1, MAX_PAGE_SIZE)
+        return rows
+            .filter { !unreadOnly || !it.isRead }
+            // `before` is the oldest createdAt already on screen, so "load older" never pages
+            // by a mutable index while new notifications are being inserted at the top.
+            .filter { before == null || it.createdAt.toEpochMilli() < before }
+            .take(page)
+            .map(::payload)
     }
 
     @Transactional
@@ -150,6 +164,74 @@ class NotificationService(
     }
 
     /**
+     * Batch form of [notifyUser] for group/class fan-out. The old per-recipient loop
+     * issued one dedupe SELECT and one settings SELECT per recipient; this reads both
+     * sets once and writes the in-app rows in a single saveAll. Push dispatch remains
+     * per device owner (it is keyed by token), but its settings decision is not a query.
+     */
+    @Transactional
+    fun notifyUsers(
+        userIds: Collection<UUID>,
+        title: String,
+        message: String,
+        type: NotificationType = NotificationType.SYSTEM,
+        urgency: NotificationUrgency = NotificationUrgency.NORMAL,
+        priority: NotificationPriority = NotificationPriority.NORMAL,
+        actionRoute: String? = null,
+        actionLabel: String? = null,
+        metadata: Map<String, String> = emptyMap(),
+        dedupeKey: String? = null,
+        pushEligible: Boolean = true,
+    ): List<AppNotificationPayload> {
+        val recipients = userIds.distinct()
+        if (recipients.isEmpty()) return emptyList()
+        val already = if (dedupeKey != null) {
+            repository.findAllByUserIdInAndDedupeKey(recipients, dedupeKey)
+        } else {
+            emptyList()
+        }
+        val alreadyByUser = already.associateBy { it.userId }
+        val toCreate = recipients.filter { it !in alreadyByUser }
+        if (toCreate.isEmpty()) return already.map(::payload)
+        val metadataJson = mapper.writeValueAsString(metadata)
+        val saved = repository.saveAll(toCreate.map { userId ->
+            NotificationEntity().apply {
+                this.userId = userId
+                this.title = title.trim()
+                this.message = message
+                this.type = type
+                this.urgency = urgency
+                this.priority = priority
+                this.actionRoute = actionRoute
+                this.actionLabel = actionLabel
+                this.metadata = metadataJson
+                this.dedupeKey = dedupeKey
+            }
+        })
+        if (pushEligible && saved.isNotEmpty()) {
+            val settingsByUser = userSettingsRepository.findAllByUserIdIn(saved.map { it.userId })
+                .associateBy { it.userId }
+            saved.forEach { row ->
+                if (shouldPushWithSettings(settingsByUser[row.userId], row.type, row.urgency)) {
+                    pushFanout.dispatch(
+                        row.userId,
+                        PushMessage(
+                            title = row.title,
+                            message = row.message,
+                            type = row.type.name,
+                            actionRoute = row.actionRoute,
+                            actionLabel = row.actionLabel,
+                            urgency = row.urgency.name,
+                            metadata = metadata,
+                        ),
+                    )
+                }
+            }
+        }
+        return saved.map(::payload)
+    }
+
+    /**
      * A push on its own, with **no in-app row**: for content that already has its own home in
      * the app (a direct message lives in the message centre) but should still reach the device.
      * Registration and delivery semantics are [notifyUser]'s, including the after-commit
@@ -188,6 +270,32 @@ class NotificationService(
             row.readAt = clock.instant()
             repository.save(row)
         }
+    }
+
+    /**
+     * Reading the underlying conversation marks its MESSAGE notification read, so the
+     * notification badge does not keep counting an item the user has already seen.
+     */
+    @Transactional
+    fun markReadByDedupe(userId: UUID, dedupeKey: String) {
+        val row = repository.findByUserIdAndDedupeKey(userId, dedupeKey) ?: return
+        if (row.isRead) return
+        row.isRead = true
+        row.readAt = clock.instant()
+        repository.save(row)
+    }
+
+    /** Group chat: one read clears every message notification for that group. */
+    @Transactional
+    fun markReadByDedupePrefix(userId: UUID, prefix: String) {
+        val now = clock.instant()
+        val rows = repository.findAllByUserIdAndDedupeKeyStartingWith(userId, prefix).filter { !it.isRead }
+        if (rows.isEmpty()) return
+        rows.forEach {
+            it.isRead = true
+            it.readAt = now
+        }
+        repository.saveAll(rows)
     }
 
     @Transactional
@@ -432,10 +540,30 @@ class NotificationService(
      * written when a push is suppressed, so the notification centre remains complete.
      */
     private fun shouldPush(userId: UUID, type: NotificationType, urgency: NotificationUrgency): Boolean {
-        if (type == NotificationType.ATTENDANCE && urgency == NotificationUrgency.URGENT) return true
         val settings = userSettingsRepository.findByUserId(userId) ?: return true
+        return shouldPush(settings, type, urgency)
+    }
+
+    private fun shouldPushWithSettings(
+        settings: com.afrithecus.brainbox.api.profile.entity.UserSettingsEntity?,
+        type: NotificationType,
+        urgency: NotificationUrgency,
+    ): Boolean {
+        // A missing row keeps the historical "deliver by default" behaviour.
+        if (settings == null) return true
+        return shouldPush(settings, type, urgency)
+    }
+
+    private fun shouldPush(
+        settings: com.afrithecus.brainbox.api.profile.entity.UserSettingsEntity,
+        type: NotificationType,
+        urgency: NotificationUrgency,
+    ): Boolean {
+        if (type == NotificationType.ATTENDANCE && urgency == NotificationUrgency.URGENT) return true
         if (!settings.pushNotificationsEnabled) return false
         return when (type) {
+            NotificationType.MESSAGE -> settings.pushMessages
+            NotificationType.ANNOUNCEMENT -> settings.pushStaffBulletin
             NotificationType.HOMEWORK -> settings.pushAssignmentDue
             NotificationType.EXAM -> settings.pushQuizResults
             NotificationType.REWARD -> settings.pushBadges
@@ -491,6 +619,8 @@ class NotificationService(
     }
 
     private companion object {
+        const val DEFAULT_PAGE_SIZE = 100
+        const val MAX_PAGE_SIZE = 500
         val REMINDER_KEY_PREFIXES = listOf("sub-", "teacher-sub-")
         const val EXPIRING_DAYS = 14L
         const val URGENT_DAYS = 3L

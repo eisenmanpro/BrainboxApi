@@ -54,7 +54,14 @@ class LiveSignalingHandler(
                 mapOf("type" to "heartbeat_ack", "timestamp" to System.currentTimeMillis()),
             )
             null -> Unit
-            else -> broadcast(classId, node, except = session)
+            else -> {
+                // An SDP answer/ICE candidate carries `to`: route it to the single
+                // intended peer instead of every socket in the class (two learners
+                // must never consume each other's answer).
+                val target = node.get("to")?.asString()?.takeIf { it.isNotBlank() }
+                if (target != null) sendTo(classId, target, node, except = session)
+                else broadcast(classId, node, except = session)
+            }
         }
     }
 
@@ -100,6 +107,18 @@ class LiveSignalingHandler(
         )
     }
 
+    /** Pushes a persisted chat message so every participant sees it immediately. */
+    fun broadcastChat(classId: UUID, message: Any) {
+        broadcast(
+            classId,
+            mapOf(
+                "type" to "chat_message",
+                "message" to message,
+                "timestamp" to System.currentTimeMillis(),
+            ),
+        )
+    }
+
     fun connectionCount(classId: UUID): Int = sessions[classId]?.size ?: 0
 
     /**
@@ -108,6 +127,14 @@ class LiveSignalingHandler(
      */
     fun presentUserIds(classId: UUID): Set<UUID> =
         sessions[classId]?.mapNotNull { it.attributes[USER_ID] as? UUID }?.toSet() ?: emptySet()
+
+    private fun sendTo(classId: UUID, targetUserId: String, payload: Any, except: WebSocketSession? = null) {
+        val text = mapper.writeValueAsString(payload)
+        sessions[classId]?.toList()?.forEach { target ->
+            if (target === except || !target.isOpen) return@forEach
+            if ((target.attributes[USER_ID] as? UUID)?.toString() == targetUserId) sendText(target, text)
+        }
+    }
 
     private fun broadcast(classId: UUID, payload: Any, except: WebSocketSession? = null) {
         val text = mapper.writeValueAsString(payload)

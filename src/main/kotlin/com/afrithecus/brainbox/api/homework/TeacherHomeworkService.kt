@@ -157,6 +157,7 @@ class TeacherHomeworkService(
             entity.checklistItems = null
         }
         homeworkRepository.save(entity)
+        syncLinkedExamTargets(entity)
         persistQuestions(entity, request.questions)
         if (!wasPublished && !entity.isDraft && entity.isActive) {
             notifyPublished(entity)
@@ -472,6 +473,26 @@ class TeacherHomeworkService(
         if (invalid.isNotEmpty()) {
             throw invalidArgument("These learners are not in the target class: " + invalid.joinToString(", "))
         }
+    }
+
+    /**
+     * A targeted homework that delivers a linked quiz must carry the same audience on
+     * the exam itself: the learner catalog and the material grant both read the exam,
+     * not the homework. Merge (never shrink) the exam's existing targets so a second
+     * targeted homework for the same quiz cannot drop the first one's learners.
+     */
+    private fun syncLinkedExamTargets(homework: HomeworkEntity) {
+        if (homework.isDraft || !homework.isActive) return
+        val targets = codec.parseList(homework.assignedStudentIds).orEmpty()
+            .map { it.trim() }.filter { it.isNotEmpty() }
+        if (targets.isEmpty()) return
+        val exam = homework.relatedExamId?.takeIf { it.isNotBlank() }?.let(::findExam) ?: return
+        if (exam.scope == ExamScope.PERSONAL) return
+        val existing = codec.parseList(exam.assignedStudentIds).orEmpty()
+        val merged = (existing + targets).distinct()
+        if (merged.size == existing.size) return
+        exam.assignedStudentIds = codec.toJson(merged)
+        examRepository.save(exam)
     }
 
     private fun notifyPublished(homework: HomeworkEntity) {

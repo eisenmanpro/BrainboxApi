@@ -16,6 +16,8 @@ interface TraditionalMarkRepository : JpaRepository<TraditionalMarkEntity, UUID>
 
     fun findAllByStudentId(studentId: UUID): List<TraditionalMarkEntity>
 
+    fun findAllByStudentIdIn(studentIds: Collection<UUID>): List<TraditionalMarkEntity>
+
     fun findByExamIdAndStudentIdAndSubjectId(examId: UUID, studentId: UUID, subjectId: String): TraditionalMarkEntity?
 
     fun countByExamId(examId: UUID): Long

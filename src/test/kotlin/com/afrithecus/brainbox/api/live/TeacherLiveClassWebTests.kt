@@ -72,7 +72,7 @@ class TeacherLiveClassWebTests(
         val request = TeacherLiveClassRequest(
             id = "lc_1", title = "Algebra Live", subject = "Mathematics", description = "Intro",
             scheduledStart = start, scheduledEnd = start + 3_600_000,
-            settings = LiveClassSettingsPayload(visibility = "CLASS_ONLY", muteOnJoin = true),
+            settings = LiveClassSettingsPayload(visibility = "SCHOOL_WIDE", muteOnJoin = true),
         )
         val created = objectMapper.readValue(
             mockMvc.perform(post("/teacher/live-classes?teacherId=" + teacher.id).header("Authorization", auth(t))
@@ -195,6 +195,7 @@ class TeacherLiveClassWebTests(
         val request = TeacherLiveClassRequest(
             id = "lc_lifecycle_1", title = "Lifecycle Live", subject = "Science",
             scheduledStart = start, scheduledEnd = start + 3_600_000,
+            settings = LiveClassSettingsPayload(visibility = "SCHOOL_WIDE"),
         )
         val created = objectMapper.readValue(
             mockMvc.perform(post("/teacher/live-classes?teacherId=" + teacher.id).header("Authorization", auth(t))

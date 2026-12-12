@@ -53,13 +53,28 @@ class AttendanceController(
         @RequestParam endDate: Long,
     ): AttendanceAnalyticsPayload = service.analytics(currentUser, classId, startDate, endDate)
 
+    /**
+     * Attendance PDF. Month-range callers (YYYY-MM) may also ask for
+     * format=REGISTER; the old startDate/endDate + SUMMARY contract still works.
+     */
     @GetMapping("/classes/{classId}/attendance/export-pdf")
     fun exportPdf(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable classId: String,
-        @RequestParam startDate: Long,
-        @RequestParam endDate: Long,
-    ): PdfResultPayload = service.exportPdf(currentUser, classId, startDate, endDate)
+        @RequestParam(required = false) startDate: Long?,
+        @RequestParam(required = false) endDate: Long?,
+        @RequestParam(required = false) startMonth: String?,
+        @RequestParam(required = false) endMonth: String?,
+        @RequestParam(required = false, defaultValue = "SUMMARY") format: String,
+    ): PdfResultPayload = service.exportPdf(
+        currentUser,
+        classId,
+        startDate,
+        endDate,
+        startMonth,
+        endMonth,
+        format,
+    )
 
     @GetMapping("/classes/{classId}/attendance/performance")
     fun performance(

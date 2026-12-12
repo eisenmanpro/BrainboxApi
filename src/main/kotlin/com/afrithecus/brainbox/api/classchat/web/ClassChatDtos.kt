@@ -114,6 +114,28 @@ data class MessageAttachmentPayload(
     val durationMs: Long? = null,
     val pollOptions: List<PollOptionPayload>? = null,
     val meetingSlots: List<MeetingSlotPayload>? = null,
+    /** Poll author, so only the author's client shows the feedback action. */
+    val createdBy: String? = null,
+    /** Number of votes across all options. */
+    val totalVotes: Int = 0,
+    /** False once the poll is closed; clients disable voting and say so. */
+    val isActive: Boolean = true,
+)
+
+/** One voter/non-voter row in a poll's creator-only feedback. */
+data class PollVoterPayload(
+    val userId: String,
+    val name: String,
+    val optionIndex: Int? = null,
+    val optionText: String? = null,
+)
+
+/** Creator-only poll feedback: aggregate counts plus who voted and who did not. */
+data class PollFeedbackPayload(
+    val poll: com.afrithecus.brainbox.api.live.web.LivePollPayload,
+    val voters: List<PollVoterPayload> = emptyList(),
+    val nonVoters: List<PollVoterPayload> = emptyList(),
+    val audienceSize: Int = 0,
 )
 
 data class ClassGroupMessagePayload(
@@ -123,6 +145,8 @@ data class ClassGroupMessagePayload(
     val senderName: String,
     val senderRole: String,
     val text: String,
+    /** The sender's stable client id (offline replay key), echoed so a client can reconcile. */
+    val clientMessageId: String? = null,
     val timestamp: Long,
     val isPinned: Boolean = false,
     val attachments: List<MessageAttachmentPayload> = emptyList(),

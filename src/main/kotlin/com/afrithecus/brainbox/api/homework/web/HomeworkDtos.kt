@@ -265,7 +265,6 @@ data class StudentHomeworkPayload(
     val classId: String = "",
     val scope: String = "GLOBAL",
     val gradeLevel: String? = null,
-    val assignedStudentIds: List<String> = emptyList(),
     val gradingMode: String? = null,
     val cbcStrandTag: String? = null,
     val clientSubmissionId: String? = null,

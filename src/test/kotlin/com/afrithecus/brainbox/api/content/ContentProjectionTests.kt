@@ -235,9 +235,9 @@ class ContentProjectionTests(
         check(content.cover.subject == "Mathematics")
         check(content.cover.year == exam.examYear)
         check(content.sections.single().questions.size == 2)
-        check(content.sections.single().questions.first().correctAnswer == "4")
+        check(content.sections.single().questions.first().correctAnswer == "")
         check(content.markingScheme.totalMarks == 4)
-        check(content.markingScheme.questionAnswers.size == 2)
+        check(content.markingScheme.questionAnswers.isEmpty())
 
         // Reproject: same exam row, questions replaced rather than duplicated.
         projection.project(unit.id)

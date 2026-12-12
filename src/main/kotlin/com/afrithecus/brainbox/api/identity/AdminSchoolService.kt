@@ -518,13 +518,14 @@ class AdminSchoolService(
             emptyList()
         } else {
             attendanceRepository.findAllByStudentIdInAndAttendanceDateBetween(studentIds, from, to)
-        }.filter { it.status != AttendanceStatus.EXCUSED }
+        }.filter { it.status != AttendanceStatus.ABSENT_WITH_PERMISSION && it.status != AttendanceStatus.EXCUSED }
         val byClass = records.groupBy { it.classId }
         val summaries = classes.map { clazz ->
             val rows = byClass[clazz.id].orEmpty()
-            val attended = rows.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE }
+            val attended = rows.count { it.status.countsAsAttended() }
             val chronic = rows.groupBy { it.studentId }.count { (_, studentRows) ->
-                studentRows.isNotEmpty() && studentRows.count { it.status == AttendanceStatus.ABSENT } * 1.0 / studentRows.size >= CHRONIC_ABSENCE_RATIO
+                val counted = studentRows.count { it.status.countsInRate() }
+                counted > 0 && studentRows.count { it.status == AttendanceStatus.ABSENT } * 1.0 / counted >= CHRONIC_ABSENCE_RATIO
             }
             ClassAttendanceSummaryPayload(
                 classId = clazz.id.toString(),
@@ -535,7 +536,7 @@ class AdminSchoolService(
                 chronicAbsentees = chronic,
             )
         }
-        val attended = records.count { it.status == AttendanceStatus.PRESENT || it.status == AttendanceStatus.LATE }
+        val attended = records.count { it.status.countsAsAttended() }
         return SchoolAttendanceOverviewPayload(
             schoolId = schoolId.toString(),
             overallAttendanceRate = if (records.isEmpty()) 0.0 else round1(attended * 100.0 / records.size),
@@ -590,6 +591,8 @@ class AdminSchoolService(
             present = rows.count { it.status == AttendanceStatus.PRESENT },
             late = rows.count { it.status == AttendanceStatus.LATE },
             absent = rows.count { it.status == AttendanceStatus.ABSENT },
+            absentWithPermission = rows.count { it.status == AttendanceStatus.ABSENT_WITH_PERMISSION },
+            lateWithPermission = rows.count { it.status == AttendanceStatus.LATE_WITH_PERMISSION },
             excused = rows.count { it.status == AttendanceStatus.EXCUSED },
             days = rows.map {
                 AttendanceStudentDayPayload(
@@ -955,6 +958,12 @@ class AdminSchoolService(
     }
 
     private fun round1(value: Double): Double = (value * 10.0).roundToInt() / 10.0
+
+    private fun AttendanceStatus.countsAsAttended(): Boolean =
+        this == AttendanceStatus.PRESENT || this == AttendanceStatus.LATE || this == AttendanceStatus.LATE_WITH_PERMISSION
+
+    private fun AttendanceStatus.countsInRate(): Boolean =
+        this != AttendanceStatus.ABSENT_WITH_PERMISSION && this != AttendanceStatus.EXCUSED
 
     private companion object {
         const val PASS_MARK = 50

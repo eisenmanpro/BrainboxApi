@@ -63,4 +63,8 @@ class TeacherFeedbackEntity : BaseEntity() {
 
     @Column(name = "template_id", length = 80)
     var templateId: String? = null
+
+    /** Optional CBC strand tag so this feedback can join evidence rollups. */
+    @Column(name = "cbc_strand_tag", length = 128)
+    var cbcStrandTag: String? = null
 }

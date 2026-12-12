@@ -263,6 +263,7 @@ class TeacherExamService(
             scope = if (exam.classId != null) "SCHOOL_GRADE_CLASS" else "SCHOOL_GRADE",
             term = exam.term ?: defaultTerm(exam.schoolId),
             relatedMaterialId = exam.relatedMaterialId,
+            assignedStudentIds = codec.parseList(exam.assignedStudentIds),
         )
     }
 
@@ -339,6 +340,12 @@ class TeacherExamService(
         if (request.relatedMaterialId != null) {
             validateRelatedMaterial(teacher, request.relatedMaterialId.trim())
             exam.relatedMaterialId = request.relatedMaterialId.trim().takeIf { it.isNotEmpty() }
+        }
+        // Null preserves the stored audience (older clients do not send the field);
+        // an explicitly empty list clears a previous targeting.
+        request.assignedStudentIds?.let { raw ->
+            val targets = raw.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            exam.assignedStudentIds = targets.takeIf { it.isNotEmpty() }?.let { codec.toJson(it) }
         }
     }
 

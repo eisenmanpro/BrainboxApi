@@ -66,6 +66,8 @@ data class TeacherExamPayload(
     val term: String = "",
     /** Learning material block id assigned as reading/context for this exam. */
     val relatedMaterialId: String? = null,
+    /** Learners allowed to see/start a targeted quiz; empty = the normal scope audience. */
+    val assignedStudentIds: List<String>? = null,
 )
 
 /** Body of POST teacher/exams/review/{submissionId}/{questionId}. */

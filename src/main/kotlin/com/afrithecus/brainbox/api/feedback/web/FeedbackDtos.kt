@@ -29,6 +29,7 @@ data class TeacherFeedbackPayload(
     val sourceKind: String? = null,
     val sourceId: String? = null,
     val templateId: String? = null,
+    val cbcStrandTag: String? = null,
     val teacherName: String? = null,
     val studentName: String? = null,
     val createdAt: Long = 0,

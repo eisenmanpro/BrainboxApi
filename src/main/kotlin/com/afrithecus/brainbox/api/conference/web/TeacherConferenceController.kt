@@ -33,6 +33,12 @@ class TeacherConferenceController(
         @PathVariable teacherId: String,
     ): List<ConferenceSlotPayload> = service.teacherSlots(teacher(currentUser))
 
+    /** Slots this teacher is invited to by another host. */
+    @GetMapping("/invited")
+    fun invited(
+        @AuthenticationPrincipal currentUser: CurrentUser,
+    ): List<ConferenceSlotPayload> = service.teacherInvited(teacher(currentUser))
+
     @PostMapping("/slot")
     fun createSlot(
         @AuthenticationPrincipal currentUser: CurrentUser,
@@ -65,10 +71,8 @@ class TeacherConferenceController(
         @AuthenticationPrincipal currentUser: CurrentUser,
         @PathVariable bookingId: String,
         @RequestBody(required = false) body: JsonNode?,
-    ): ResponseEntity<Void> {
+    ): ConferenceReminderResultPayload =
         service.sendReminder(teacher(currentUser), bookingId, body?.asString() ?: "EMAIL")
-        return ResponseEntity.noContent().build()
-    }
 
     @PatchMapping("/booking/{bookingId}/status")
     fun status(

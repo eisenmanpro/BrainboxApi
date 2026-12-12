@@ -236,11 +236,11 @@ class GeneratedContentServingTests(
         check(content.examId == examId)
         check(content.cover.subject == "Mathematics")
         check(content.sections.single().questions.single().text == "2 + 2?")
-        check(content.markingScheme.questionAnswers.isNotEmpty())
+        check(content.markingScheme.questionAnswers.isEmpty())
     }
 
     @Test
-    fun `generated practice paper is served to a learner with its marking scheme`() {
+    fun `generated practice paper is served to a learner without leaking its marking scheme`() {
         fake.clean = true
         val summary = batch.enqueueBatch(
             ContentBatchRequest(
@@ -276,8 +276,8 @@ class GeneratedContentServingTests(
         check(content.cover.year == exam.examYear)
         check(content.cover.questionCount == 8)
         check(content.sections.single().questions.size == 8)
-        check(content.sections.single().questions.first().correctAnswer == "A")
-        check(content.markingScheme.questionAnswers.values.all { it == "A" })
+        check(content.sections.single().questions.first().correctAnswer == "")
+        check(content.markingScheme.questionAnswers.isEmpty())
         check(content.markingScheme.totalMarks == 16)
     }
 

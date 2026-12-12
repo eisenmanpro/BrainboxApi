@@ -8,8 +8,10 @@ import com.afrithecus.brainbox.api.classes.repository.TeacherClassRepository
 import com.afrithecus.brainbox.api.conference.web.ConferenceBookingPayload
 import com.afrithecus.brainbox.api.conference.web.ConferenceDiscussionPayload
 import com.afrithecus.brainbox.api.conference.web.ConferenceSlotPayload
+import com.afrithecus.brainbox.api.identity.entity.SchoolEntity
 import com.afrithecus.brainbox.api.identity.entity.UserEntity
 import com.afrithecus.brainbox.api.identity.model.Role
+import com.afrithecus.brainbox.api.identity.repository.SchoolRepository
 import com.afrithecus.brainbox.api.identity.repository.UserRepository
 import com.afrithecus.brainbox.api.notification.web.AppNotificationPayload
 import org.junit.jupiter.api.Test
@@ -41,9 +43,19 @@ class ConferenceWebTests(
     @Autowired private val userRepository: UserRepository,
     @Autowired private val classRepository: TeacherClassRepository,
     @Autowired private val membershipRepository: ClassMembershipRepository,
+    @Autowired private val schoolRepository: SchoolRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
-    private fun user(role: Role, name: String, phone: String, parentId: UUID? = null): UserEntity =
+    private fun school(name: String): SchoolEntity = schoolRepository.save(SchoolEntity().apply { this.name = name })
+
+    private fun user(
+        role: Role,
+        name: String,
+        phone: String,
+        parentId: UUID? = null,
+        schoolId: UUID? = null,
+        grade: String? = if (role == Role.STUDENT) "Grade 4" else null,
+    ): UserEntity =
         userRepository.save(UserEntity().apply {
             phoneNumber = phone
             email = phone + "@conference.test"
@@ -51,7 +63,8 @@ class ConferenceWebTests(
             this.name = name
             this.role = role
             this.parentUserId = parentId
-            gradeLevel = if (role == Role.STUDENT) "Grade 4" else null
+            this.schoolId = schoolId
+            gradeLevel = grade
             isActive = true
             isVerified = true
         })
@@ -195,7 +208,8 @@ class ConferenceWebTests(
         // Reminder (JSON string body) notifies the parent once per window.
         mockMvc.perform(post("/teacher/conference/booking/" + saved.id + "/reminder").header("Authorization", auth(t))
             .contentType(MediaType.APPLICATION_JSON).content("\"EMAIL\""))
-            .andExpect(status().isNoContent)
+            .andExpect(status().isOk)
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.sent").value(true))
         val notifications = objectMapper.readValue(
             mockMvc.perform(get("/notifications").param("userId", parent.id.toString()).header("Authorization", auth(p)))
                 .andExpect(status().isOk).andReturn().response.contentAsString,
@@ -245,6 +259,7 @@ class ConferenceWebTests(
             maxBookings = 2,
             isVirtual = true,
             audienceTarget = "GRADE_PARENTS",
+            audienceGradeLevel = "Grade 4",
         )
         val created = objectMapper.readValue(
             mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(t))
@@ -398,5 +413,155 @@ class ConferenceWebTests(
             Array<ConferenceSlotPayload>::class.java,
         )
         check(afterReplay.size == 3)
+    }
+
+    @Test
+    fun `a learner account books its own conference without a legacy parent row`() {
+        val teacher = user(Role.TEACHER, "Self Booking Teacher", "0755120201")
+        val learner = user(Role.STUDENT, "Self Booking Learner", "0755120202")
+        val clazz = classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            name = "Grade 4 North"
+            gradeLevel = "Grade 4"
+            subject = "Mathematics"
+            isActive = true
+        })
+        membershipRepository.save(ClassMembershipEntity().apply {
+            classId = clazz.id
+            studentId = learner.id
+        })
+        val teacherToken = token(teacher)
+        val learnerToken = token(learner)
+        val created = objectMapper.readValue(
+            mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(teacherToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(ConferenceSlotPayload(
+                    id = "self_booking_slot",
+                    title = "Learner conference",
+                    date = System.currentTimeMillis() + 86_400_000L,
+                    startTime = "11:00",
+                    endTime = "11:30",
+                    durationMinutes = 30,
+                    maxBookings = 2,
+                    audienceTarget = "GRADE_STUDENTS",
+                    audienceGradeLevel = "Grade 4",
+                ))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            ConferenceSlotPayload::class.java,
+        )
+        val visible = objectMapper.readValue(
+            mockMvc.perform(get("/parent/conference/slots").header("Authorization", auth(learnerToken)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<ConferenceSlotPayload>::class.java,
+        )
+        check(visible.any { it.id == created.id })
+        val booked = objectMapper.readValue(
+            mockMvc.perform(post("/parent/conference/book").header("Authorization", auth(learnerToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(ConferenceBookingPayload(
+                    id = "self_booking",
+                    slotId = created.id,
+                    childId = learner.id.toString(),
+                ))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            ConferenceBookingPayload::class.java,
+        )
+        check(booked.status == "PENDING")
+        check(booked.childId == learner.id.toString())
+    }
+
+    @Test
+    fun `grade teacher audience is visible only to teachers in that grade`() {
+        val school = school("Audience School")
+        val host = user(Role.TEACHER, "Host Teacher", "0755120211", schoolId = school.id)
+        val gradeFive = user(Role.TEACHER, "Grade Five Teacher", "0755120212", schoolId = school.id)
+        val gradeSix = user(Role.TEACHER, "Grade Six Teacher", "0755120213", schoolId = school.id)
+        classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = gradeFive.id
+            schoolId = school.id
+            name = "5 East"
+            gradeLevel = "Grade 5"
+            subject = "Mathematics"
+            isActive = true
+        })
+        classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = gradeSix.id
+            schoolId = school.id
+            name = "6 East"
+            gradeLevel = "Grade 6"
+            subject = "Mathematics"
+            isActive = true
+        })
+        val hostToken = token(host)
+        mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(hostToken))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(ConferenceSlotPayload(
+                id = "grade_teacher_slot",
+                title = "Grade 5 teachers briefing",
+                date = System.currentTimeMillis() + 86_400_000L,
+                startTime = "12:00",
+                endTime = "12:30",
+                durationMinutes = 30,
+                maxBookings = 1,
+                audienceTarget = "GRADE_TEACHERS",
+                audienceGradeLevel = "Grade 5",
+            ))))
+            .andExpect(status().isOk)
+        val invited = objectMapper.readValue(
+            mockMvc.perform(get("/teacher/conference/invited").header("Authorization", auth(token(gradeFive))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<ConferenceSlotPayload>::class.java,
+        )
+        check(invited.any { it.title == "Grade 5 teachers briefing" }) {
+            "invited=" + invited.joinToString { it.id + ":" + it.teacherId + ":" + it.audienceGradeLevel + ":" + it.audienceTarget }
+        }
+        val notInvited = objectMapper.readValue(
+            mockMvc.perform(get("/teacher/conference/invited").header("Authorization", auth(token(gradeSix))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<ConferenceSlotPayload>::class.java,
+        )
+        check(notInvited.none { it.title == "Grade 5 teachers briefing" })
+    }
+
+    @Test
+    fun `learner audience notification names the learner as the subject`() {
+        val school = school("Notification School")
+        val teacher = user(Role.TEACHER, "Notifying Teacher", "0755120221", schoolId = school.id)
+        val learner = user(Role.STUDENT, "Named Learner", "0755120222", schoolId = school.id, grade = "Grade 4")
+        val clazz = classRepository.save(TeacherClassEntity().apply {
+            teacherUserId = teacher.id
+            schoolId = school.id
+            name = "4 West"
+            gradeLevel = "Grade 4"
+            subject = "Mathematics"
+            isActive = true
+        })
+        membershipRepository.save(ClassMembershipEntity().apply {
+            classId = clazz.id
+            studentId = learner.id
+        })
+        mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(token(teacher)))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(ConferenceSlotPayload(
+                id = "learner_subject_slot",
+                title = "Reading check-in",
+                date = System.currentTimeMillis() + 86_400_000L,
+                startTime = "13:00",
+                endTime = "13:30",
+                durationMinutes = 30,
+                maxBookings = 2,
+                audienceTarget = "GRADE_STUDENTS",
+                audienceGradeLevel = "Grade 4",
+            ))))
+            .andExpect(status().isOk)
+        val notifications = objectMapper.readValue(
+            mockMvc.perform(get("/notifications").param("userId", learner.id.toString())
+                .header("Authorization", auth(token(learner))))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            Array<AppNotificationPayload>::class.java,
+        )
+        check(notifications.any { it.title.contains(learner.name, ignoreCase = true) || it.message.contains(learner.name, ignoreCase = true) }) {
+            "notification did not name the learner: " + notifications.joinToString { it.title + " | " + it.message }
+        }
     }
 }

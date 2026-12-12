@@ -23,7 +23,9 @@ import com.afrithecus.brainbox.api.classchat.web.GroupCreateOptionsPayload
 import com.afrithecus.brainbox.api.classchat.web.GroupTeacherPayload
 import com.afrithecus.brainbox.api.classchat.web.GroupUnreadSummaryPayload
 import com.afrithecus.brainbox.api.classchat.web.MessageAttachmentPayload
+import com.afrithecus.brainbox.api.classchat.web.PollFeedbackPayload
 import com.afrithecus.brainbox.api.classchat.web.PollOptionPayload
+import com.afrithecus.brainbox.api.classchat.web.PollVoterPayload
 import com.afrithecus.brainbox.api.classchat.web.SendMessageRequest
 import com.afrithecus.brainbox.api.classes.entity.TeacherClassEntity
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
@@ -48,7 +50,6 @@ import com.afrithecus.brainbox.api.learning.MaterialShareGrantService
 import com.afrithecus.brainbox.api.live.web.LivePollPayload
 import com.afrithecus.brainbox.api.media.MediaService
 import com.afrithecus.brainbox.api.messaging.PlatformSender
-import com.afrithecus.brainbox.api.notification.entity.NotificationEntity
 import com.afrithecus.brainbox.api.notification.model.NotificationPriority
 import com.afrithecus.brainbox.api.notification.model.NotificationType
 import com.afrithecus.brainbox.api.notification.model.NotificationUrgency
@@ -90,6 +91,7 @@ class ClassChatService(
     private val homeworkRepository: HomeworkRepository,
     private val submissionRepository: HomeworkSubmissionRepository,
     private val notificationRepository: NotificationRepository,
+    private val notificationService: com.afrithecus.brainbox.api.notification.NotificationService,
     private val schoolRepository: SchoolRepository,
     private val mediaService: MediaService,
     private val adminAccess: AdminSchoolAccess,
@@ -333,6 +335,27 @@ class ClassChatService(
         return saved
     }
 
+    /**
+     * Stop a poll. Only the poll author (the group creator under the current create
+     * rule) or a group moderator may close it; members can still see the final tally.
+     */
+    @Transactional
+    fun closePoll(current: CurrentUser, pollIdRaw: String): LivePollPayload {
+        val viewer = user(current.userId)
+        val poll = pollRepository.findById(parseUuid(pollIdRaw, "poll id")).orElse(null)
+            ?: throw notFound("Poll not found")
+        val group = readableGroup(current, poll.groupId.toString())
+        requireWritable(group)
+        if (poll.createdBy != viewer.id && group.teacherId != viewer.id && !isModerator(viewer, group)) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "Only the poll author or a group moderator can close this poll")
+        }
+        if (poll.isActive) {
+            poll.isActive = false
+            pollRepository.save(poll)
+        }
+        return pollPayload(poll, viewer.id)
+    }
+
     @Transactional
     fun setPinned(current: CurrentUser, groupIdRaw: String, messageIdRaw: String, pinned: Boolean) {
         val group = creatorGroup(user(current.userId), groupIdRaw)
@@ -397,7 +420,7 @@ class ClassChatService(
         messageHideRepository.deleteAllByMessageId(message.id)
         messageRepository.delete(message)
         materialShareGrants.revokeSource(message.id.toString())
-        notificationRepository.deleteAllByDedupeKey("chat:" + message.id)
+        notificationRepository.deleteAllByDedupeKey("chat:" + group.id + ":" + message.id)
         socketHandler.broadcastDeleted(group.id, messageIdRaw)
     }
 
@@ -422,14 +445,20 @@ class ClassChatService(
         val group = creatorGroup(user(current.userId), groupIdRaw)
         requireWritable(group)
         val stableId = clientPollId?.trim()?.takeIf { it.isNotEmpty() }
-        // Idempotent per clientPollId: an offline poll-create replay returns the original poll.
+        // Idempotent per clientPollId, scoped to the group. A global lookup made a
+        // client id reused in another group return (or conflict with) that group's poll.
         if (stableId != null) {
-            pollRepository.findByClientId(stableId)?.let { return pollPayload(it, current.userId) }
+            pollRepository.findByGroupIdAndClientId(group.id, stableId)?.let {
+                return pollPayload(it, current.userId)
+            }
         }
         val question = questionRaw.trim()
         if (question.isEmpty()) throw invalidArgument("question must not be blank")
+        if (question.length > 200) throw invalidArgument("Poll question must be at most 200 characters")
         val cleaned = options.map { it.trim() }.filter { it.isNotEmpty() }
         if (cleaned.size < 2) throw invalidArgument("A poll needs at least two options")
+        if (cleaned.size > 6) throw invalidArgument("A poll can have at most six options")
+        if (cleaned.any { it.length > 80 }) throw invalidArgument("A poll option must be at most 80 characters")
         val poll = pollRepository.save(ClassGroupPollEntity().apply {
             this.groupId = group.id
             createdBy = current.userId
@@ -534,7 +563,9 @@ class ClassChatService(
     @Transactional
     fun votePoll(current: CurrentUser, pollIdRaw: String, optionIndex: Int) {
         val poll = pollRepository.findById(parseUuid(pollIdRaw, "poll id")).orElse(null) ?: throw notFound("Poll not found")
-        readableGroup(current, poll.groupId.toString())
+        val group = readableGroup(current, poll.groupId.toString())
+        requireWritable(group)
+        if (!poll.isActive) throw invalidArgument("This poll is closed")
         castVote(poll, current.userId, optionIndex)
     }
 
@@ -711,7 +742,7 @@ class ClassChatService(
             .filter { before == null || it.createdAt.toEpochMilli() < before }
             .take(limit)
         markReadFor(group, current.userId)
-        return rows.map(::messagePayload)
+        return rows.map { messagePayload(it, current.userId) }
     }
 
     private fun sendFor(
@@ -733,10 +764,12 @@ class ClassChatService(
         }
         val stableId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
         if (stableId != null) {
-            messageRepository.findByGroupIdAndClientMessageId(group.id, stableId)?.let { return messagePayload(it) }
+            messageRepository.findByGroupIdAndClientMessageId(group.id, stableId)?.let {
+                return messagePayload(it, current.userId)
+            }
         }
         val text = request.text.trim()
-        val attachments = request.attachments.orEmpty()
+        val attachments = reconcilePollAttachments(group, request.attachments.orEmpty())
         val relatedMaterialId = materialReferences.normalize(sender, request.relatedMaterialId)
         if (text.isEmpty() && attachments.isEmpty() && relatedMaterialId == null) {
             throw invalidArgument("A message needs text, an attachment or a shared material")
@@ -774,28 +807,68 @@ class ClassChatService(
         groupRepository.save(group)
         markReadFor(group, sender.id)
         fanOut(group, saved, sender)
-        return messagePayload(saved)
+        return messagePayload(saved, sender.id)
+    }
+
+    /**
+     * An offline poll create queues the client poll id, and the message that carries
+     * the poll is queued next with that id as the attachment URL. On replay the poll
+     * row exists under a server UUID, so resolve the client id before the message is
+     * stored; otherwise the poll never enriches (the attachment URL is not a UUID)
+     * and refresh shows zero votes forever.
+     */
+    private fun reconcilePollAttachments(
+        group: ClassGroupEntity,
+        attachments: List<MessageAttachmentPayload>,
+    ): List<MessageAttachmentPayload> = attachments.map { attachment ->
+        if (!attachment.type.equals("POLL", ignoreCase = true)) return@map attachment
+        val alreadyServerId = runCatching { UUID.fromString(attachment.url) }.getOrNull()
+        if (alreadyServerId != null) return@map attachment
+        val poll = pollRepository.findByGroupIdAndClientId(group.id, attachment.url)
+            ?: throw invalidArgument("Poll not found for this message")
+        val payload = pollPayload(poll, poll.createdBy)
+        attachment.copy(
+            url = poll.id.toString(),
+            pollOptions = payload.options.mapIndexed { index, text ->
+                PollOptionPayload(
+                    id = index.toString(),
+                    text = text,
+                    votes = payload.votes[index] ?: 0,
+                    isSelectedByMe = false,
+                )
+            },
+            createdBy = poll.createdBy.toString(),
+            totalVotes = payload.totalVotes,
+            isActive = poll.isActive,
+        )
     }
 
     private fun fanOut(group: ClassGroupEntity, message: ClassGroupMessageEntity, sender: UserEntity) {
         val recipients = recipientsFor(group, sender)
         if (recipients.isEmpty()) return
         val route = "class_group_chat/" + group.id + "/" + URLEncoder.encode(group.name, StandardCharsets.UTF_8)
-        val body = sender.name + ": " + (message.text.takeIf { it.isNotBlank() } ?: "Attachment")
-        recipients.forEach { recipientId ->
-            notificationRepository.save(NotificationEntity().apply {
-                userId = recipientId
-                title = group.name
-                this.message = body
-                type = NotificationType.MESSAGE
-                urgency = NotificationUrgency.NORMAL
-                priority = NotificationPriority.NORMAL
-                actionRoute = route
-                actionLabel = "Open chat"
-                metadata = mapper.writeValueAsString(mapOf("groupId" to group.id.toString(), "messageId" to message.id.toString()))
-                dedupeKey = "chat:" + message.id
-            })
+        val preview = when {
+            message.text.isNotBlank() -> message.text
+            message.relatedMaterialId != null -> "Shared a learning material"
+            message.attachments?.contains("\"POLL\"") == true -> "Created a poll"
+            else -> "Attachment"
         }
+        val body = sender.name + ": " + preview
+        // One batch write/push decision for the whole audience. The previous loop did
+        // a dedupe SELECT and a settings SELECT per member, which is the group-size
+        // N+1 this fan-out is meant to avoid.
+        notificationService.notifyUsers(
+            userIds = recipients,
+            title = group.name,
+            message = body,
+            type = NotificationType.MESSAGE,
+            urgency = NotificationUrgency.NORMAL,
+            priority = NotificationPriority.NORMAL,
+            actionRoute = route,
+            actionLabel = "Open chat",
+            metadata = mapOf("groupId" to group.id.toString(), "messageId" to message.id.toString()),
+            dedupeKey = "chat:" + group.id + ":" + message.id,
+        )
     }
 
     /** Everyone who should receive a message in [group], excluding its sender. */
@@ -865,6 +938,7 @@ class ClassChatService(
             row.lastReadAt = clock.instant()
             readRepository.save(row)
         }
+        notificationService.markReadByDedupePrefix(userId, "chat:" + group.id + ":")
     }
 
     private fun castVote(poll: ClassGroupPollEntity, userId: UUID, optionIndex: Int) {
@@ -934,7 +1008,7 @@ class ClassChatService(
         )
     }
 
-    private fun messagePayload(message: ClassGroupMessageEntity): ClassGroupMessagePayload =
+    private fun messagePayload(message: ClassGroupMessageEntity, viewerId: UUID? = null): ClassGroupMessagePayload =
         ClassGroupMessagePayload(
             id = message.id.toString(),
             groupId = message.groupId.toString(),
@@ -942,14 +1016,46 @@ class ClassChatService(
             senderName = message.senderName,
             senderRole = message.senderRole,
             text = message.text,
+            clientMessageId = message.clientMessageId,
             timestamp = message.createdAt.toEpochMilli(),
             isPinned = message.isPinned,
-            attachments = parseAttachments(message.attachments),
+            attachments = parseAttachments(message.attachments).map { attachment ->
+                if (viewerId != null && attachment.type.equals("POLL", ignoreCase = true)) {
+                    enrichPollAttachment(attachment, viewerId)
+                } else {
+                    attachment
+                }
+            },
             replyToId = message.replyToId?.toString(),
             isAnnouncement = message.isAnnouncement,
             relatedMaterialId = message.relatedMaterialId,
             editedAt = message.editedAt?.toEpochMilli(),
         )
+
+    /**
+     * Replace the client-supplied zero counts on a poll attachment with the live
+     * tally. The attachment is written once when the poll message is created; votes
+     * live in their own table, so a read that does not rehydrate them shows a poll
+     * that resets to zero after every refresh.
+     */
+    private fun enrichPollAttachment(attachment: MessageAttachmentPayload, viewerId: UUID): MessageAttachmentPayload {
+        val pollId = runCatching { UUID.fromString(attachment.url) }.getOrNull() ?: return attachment
+        val poll = pollRepository.findById(pollId).orElse(null) ?: return attachment
+        val payload = pollPayload(poll, viewerId)
+        return attachment.copy(
+            pollOptions = payload.options.mapIndexed { index, text ->
+                PollOptionPayload(
+                    id = index.toString(),
+                    text = text,
+                    votes = payload.votes[index] ?: 0,
+                    isSelectedByMe = payload.myVoteIndex == index,
+                )
+            },
+            createdBy = payload.createdBy,
+            totalVotes = payload.totalVotes,
+            isActive = payload.isActive,
+        )
+    }
 
     private fun pollPayload(poll: ClassGroupPollEntity, viewerId: UUID): LivePollPayload {
         val options = parseStringList(poll.options)
@@ -967,7 +1073,55 @@ class ClassChatService(
             votes = voteMap,
             results = resultMap,
             isActive = poll.isActive,
+            createdBy = poll.createdBy.toString(),
             createdAt = poll.createdAt.toEpochMilli(),
+            myVoteIndex = votes.firstOrNull { it.userId == viewerId }?.optionIndex,
+            totalVotes = votes.size,
+        )
+    }
+
+    /**
+     * Creator-only feedback for a group poll: aggregate counts, who voted for what,
+     * and who in the group audience has not voted. The poll message itself shows the
+     * tally to everyone; this view adds the accountability list the author needs.
+     */
+    @Transactional(readOnly = true)
+    fun pollFeedback(current: CurrentUser, groupIdRaw: String, pollIdRaw: String): PollFeedbackPayload {
+        val viewer = user(current.userId)
+        val group = readableGroup(current, groupIdRaw)
+        val poll = pollRepository.findById(parseUuid(pollIdRaw, "poll id")).orElse(null)
+            ?: throw notFound("Poll not found")
+        if (poll.groupId != group.id) throw notFound("Poll not found")
+        if (poll.createdBy != viewer.id && group.teacherId != viewer.id && !isModerator(viewer, group)) {
+            throw ApiException(ApiErrorCode.FORBIDDEN, "Only the poll author or a group moderator can view poll feedback")
+        }
+        val audience = recipientsFor(group, viewer).toMutableSet()
+        audience += poll.createdBy
+        audience += viewer.id
+        val votes = pollVoteRepository.findAllByPollId(poll.id)
+        val voterByUser = votes.associateBy { it.userId }
+        val people = userRepository.findAllById(audience + votes.map { it.userId })
+            .associateBy { it.id }
+        val options = parseStringList(poll.options)
+        fun row(id: UUID, optionIndex: Int?): PollVoterPayload = PollVoterPayload(
+            userId = id.toString(),
+            name = people[id]?.name.orEmpty(),
+            optionIndex = optionIndex,
+            optionText = optionIndex?.let { options.getOrNull(it) },
+        )
+        val voters = votes
+            .filter { it.userId in audience }
+            .map { row(it.userId, it.optionIndex) }
+            .sortedBy { it.name.lowercase() }
+        val nonVoters = audience
+            .filter { it !in voterByUser }
+            .map { row(it, null) }
+            .sortedBy { it.name.lowercase() }
+        return PollFeedbackPayload(
+            poll = pollPayload(poll, viewer.id),
+            voters = voters,
+            nonVoters = nonVoters,
+            audienceSize = audience.size,
         )
     }
 
@@ -996,6 +1150,9 @@ class ClassChatService(
                 fileSize = item.get("fileSize")?.longValue(),
                 durationMs = item.get("durationMs")?.longValue(),
                 pollOptions = pollOptions,
+                createdBy = item.get("createdBy")?.asString(),
+                totalVotes = item.get("totalVotes")?.intValue() ?: 0,
+                isActive = item.get("isActive")?.asBoolean() ?: true,
             )
         }
     }

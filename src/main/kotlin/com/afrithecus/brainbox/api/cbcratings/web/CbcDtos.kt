@@ -37,7 +37,7 @@ data class CbcStrandMasteryPayload(
      * last so existing positional constructions keep working.
      */
     val studentRatings: Map<String, String> = emptyMap(),
-    /** Evidence behind this strand: CBC_RATING, HOMEWORK, EXAM. */
+    /** Evidence behind this strand: CBC_RATING, HOMEWORK, EXAM or PAPER_EXAM. */
     val sources: List<String> = emptyList(),
     /** Number of learner scores behind [classAverage]. */
     val sampleSize: Int = 0,

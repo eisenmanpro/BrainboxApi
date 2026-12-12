@@ -26,7 +26,10 @@ class NotificationController(private val service: NotificationService) {
         @RequestParam userId: String,
         @RequestParam(defaultValue = "false") unreadOnly: Boolean,
         @RequestParam(defaultValue = "false") includeArchived: Boolean,
-    ): List<AppNotificationPayload> = service.list(current, userId, unreadOnly, includeArchived)
+        @RequestParam(defaultValue = "100") limit: Int,
+        /** Oldest createdAt already on screen; returns the next older page. */
+        @RequestParam(required = false) before: Long?,
+    ): List<AppNotificationPayload> = service.list(current, userId, unreadOnly, includeArchived, limit, before)
 
     @GetMapping("/unread-count")
     fun unreadCount(

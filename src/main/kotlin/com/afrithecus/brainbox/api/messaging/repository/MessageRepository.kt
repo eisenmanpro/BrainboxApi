@@ -9,7 +9,33 @@ interface MessageRepository : JpaRepository<MessageEntity, UUID> {
 
     fun findAllByRecipientIdAndFolderOrderByCreatedAtDesc(userId: UUID, folder: Folder): List<MessageEntity>
 
+    fun findAllByRecipientIdAndFolderAndCreatedAtBeforeOrderByCreatedAtDesc(
+        userId: UUID,
+        folder: Folder,
+        before: java.time.Instant,
+        pageable: org.springframework.data.domain.Pageable,
+    ): List<MessageEntity>
+
+    fun findAllByRecipientIdAndFolderOrderByCreatedAtDesc(
+        userId: UUID,
+        folder: Folder,
+        pageable: org.springframework.data.domain.Pageable,
+    ): List<MessageEntity>
+
     fun findAllBySenderIdAndFolderOrderByCreatedAtDesc(userId: UUID, folder: Folder): List<MessageEntity>
+
+    fun findAllBySenderIdAndFolderAndCreatedAtBeforeOrderByCreatedAtDesc(
+        userId: UUID,
+        folder: Folder,
+        before: java.time.Instant,
+        pageable: org.springframework.data.domain.Pageable,
+    ): List<MessageEntity>
+
+    fun findAllBySenderIdAndFolderOrderByCreatedAtDesc(
+        userId: UUID,
+        folder: Folder,
+        pageable: org.springframework.data.domain.Pageable,
+    ): List<MessageEntity>
 
     /** The fan-out copies of one send (used for delivery receipts and thread replies). */
     fun findAllByMsgGroupAndFolder(msgGroup: String, folder: Folder): List<MessageEntity>

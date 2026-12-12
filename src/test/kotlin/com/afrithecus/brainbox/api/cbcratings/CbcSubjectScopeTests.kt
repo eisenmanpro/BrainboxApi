@@ -170,4 +170,55 @@ class CbcSubjectScopeTests(
         check(report.strandMastery.single().strandCode == row.code)
         check(report.overallClassAverage == 70.0)
     }
+
+    /**
+     * A strand's stable subject_code is enough even when its display name does not
+     * match the assignment vocabulary (a normalised/legacy spelling).
+     */
+    @Test
+    fun `subject code identity keeps evidence visible for a normalised subject name`() {
+        val school = schools.save(SchoolEntity().apply { name = "CBC code school"; isActive = true })
+        val owner = account(Role.TEACHER, "Code Owner", school.id)
+        val teacher = account(Role.TEACHER, "Code Teacher", school.id)
+        val learner = account(Role.STUDENT, "Code Learner", school.id)
+        val clazz = classes.save(TeacherClassEntity().apply {
+            teacherUserId = owner.id
+            this.schoolId = school.id
+            name = "Grade 4 Code"
+            gradeLevel = "Grade 4"
+            subject = "General"
+            isActive = true
+        })
+        memberships.save(ClassMembershipEntity().apply { classId = clazz.id; studentId = learner.id })
+        classroomSubjects.save(TeacherClassSubjectEntity().apply {
+            schoolId = school.id
+            teacherId = teacher.id
+            classId = clazz.id
+            subjectCode = "INT"
+            assignedBy = teacher.id
+        })
+        val row = strands.save(CbcStrandEntity().apply {
+            code = "CODE-SCI"
+            name = "Scientific Processes"
+            descriptor = "Investigate and explain natural processes."
+            gradeLevel = "Grade 4"
+            subject = "General Science"
+            subjectCode = "INT"
+            level = "STRAND"
+            sortOrder = 951
+        })
+        ratings.save(CbcRatingEntity().apply {
+            studentId = learner.id
+            strandCode = row.code
+            term = "TERM_1"
+            rating = "MEETING"
+            teacherId = teacher.id
+            ratedAt = Instant.now()
+        })
+
+        val report = cbc.classReport(teacher, clazz.id.toString(), "Term 1 " + Instant.now().atZone(ZoneOffset.UTC).year)
+        check(report.strandMastery.single().strandCode == row.code) {
+            "a subject_code match must not be hidden by the display name"
+        }
+    }
 }

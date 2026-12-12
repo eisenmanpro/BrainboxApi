@@ -6,6 +6,7 @@ import com.afrithecus.brainbox.api.classes.entity.TeacherClassSubjectEntity
 import com.afrithecus.brainbox.api.classes.repository.TeacherClassSubjectRepository
 import com.afrithecus.brainbox.api.classes.web.CreateClassRequest
 import com.afrithecus.brainbox.api.classes.web.TeacherClassPayload
+import com.afrithecus.brainbox.api.exams.repository.ExamRepository
 import com.afrithecus.brainbox.api.homework.web.HomeworkPayload
 import com.afrithecus.brainbox.api.homework.web.StudentHomeworkPayload
 import com.afrithecus.brainbox.api.homework.web.HomeworkUpsertRequest
@@ -47,6 +48,7 @@ class HomeworkWebTests(
     @Autowired private val objectMapper: ObjectMapper,
     @Autowired private val userRepository: UserRepository,
     @Autowired private val subjectAssignments: TeacherClassSubjectRepository,
+    @Autowired private val examRepository: ExamRepository,
     @Autowired private val passwordEncoder: PasswordEncoder,
 ) {
 
@@ -415,6 +417,13 @@ class HomeworkWebTests(
         )
         upsert(teacher, linkedHomework)
 
+        // A targeted homework carries its learner audience onto the linked quiz so the
+        // rest of the class cannot see or start it.
+        val linkedExam = examRepository.findById(UUID.fromString(serverExamId)).orElseThrow()
+        check(linkedExam.assignedStudentIds!!.contains(student.user.id.toString())) {
+            "the targeted homework must target its linked exam"
+        }
+
         val submitted = objectMapper.readValue(
             mockMvc.perform(
                 post("/homework/hw_link_1/submit").header("Authorization", auth(student.sessionToken!!))
@@ -691,13 +700,15 @@ class HomeworkWebTests(
         check(edited.assignedStudentIds == listOf(student1.user.id))
 
         // The targeted learner still receives a normal homework of its submission type.
-        val mine = objectMapper.readValue(
-            mockMvc.perform(get("/homework").header("Authorization", auth(student1.sessionToken!!)))
-                .andExpect(status().isOk).andReturn().response.contentAsString,
-            Array<StudentHomeworkPayload>::class.java,
-        )
+        val mineRaw = mockMvc.perform(get("/homework").header("Authorization", auth(student1.sessionToken!!)))
+            .andExpect(status().isOk).andReturn().response.contentAsString
+        val mine = objectMapper.readValue(mineRaw, Array<StudentHomeworkPayload>::class.java)
         check(mine.any { it.id == "hw_spec_1" })
         check(mine.none { it.id == "hw_spec_1" && it.type != "FREE_TEXT" })
+        // Learner payloads never expose the targeting list of other learners.
+        check(!mineRaw.contains("assignedStudentIds")) {
+            "StudentHomeworkPayload must not expose assignedStudentIds"
+        }
 
         // Publishing without targeted learners is refused.
         mockMvc.perform(

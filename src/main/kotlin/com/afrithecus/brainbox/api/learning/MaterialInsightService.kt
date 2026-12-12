@@ -1,5 +1,6 @@
 package com.afrithecus.brainbox.api.learning
 
+import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMemberRepository
 import com.afrithecus.brainbox.api.classchat.repository.ClassGroupMessageRepository
 import com.afrithecus.brainbox.api.classes.repository.ClassMembershipRepository
 import com.afrithecus.brainbox.api.common.error.invalidArgument
@@ -17,6 +18,7 @@ import com.afrithecus.brainbox.api.learning.repository.LearningContentSessionRep
 import com.afrithecus.brainbox.api.learning.repository.LearningPostRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningProgressRepository
 import com.afrithecus.brainbox.api.learning.repository.LearningViewRepository
+import com.afrithecus.brainbox.api.learning.repository.MaterialShareGrantRepository
 import com.afrithecus.brainbox.api.learning.web.MaterialInsightPayload
 import com.afrithecus.brainbox.api.learning.web.MaterialInsightSourcePayload
 import com.afrithecus.brainbox.api.learning.web.MaterialInsightStrandPayload
@@ -73,6 +75,8 @@ class MaterialInsightService(
     private val examQuestionRepository: ExamQuestionRepository,
     private val messageRepository: MessageRepository,
     private val groupMessageRepository: ClassGroupMessageRepository,
+    private val groupMembers: ClassGroupMemberRepository,
+    private val shareGrantRepository: MaterialShareGrantRepository,
     private val traditionalExamRepository: TraditionalExamRepository,
     private val traditionalSubjectRepository: TraditionalExamSubjectRepository,
     private val traditionalMarkRepository: TraditionalMarkRepository,
@@ -149,9 +153,9 @@ class MaterialInsightService(
             .findAllByRelatedMaterialIdInAndIsDraftFalseAndIsActiveTrue(materialIds)
             .filter { it.teacherId == teacher.id }
         val homeworkIds = homeworkRows.map { it.id }
-        val homeworkSubmissions = if (homeworkIds.isEmpty()) emptyList() else homeworkSubmissionRepository
+        val allHomeworkSubmissions = if (homeworkIds.isEmpty()) emptyList() else homeworkSubmissionRepository
             .findAllByHomeworkIdIn(homeworkIds)
-            .filter { inWindow(it.submittedAt, window) }
+        val homeworkSubmissions = allHomeworkSubmissions.filter { inWindow(it.submittedAt, window) }
         val gradedHomework = homeworkSubmissions.mapNotNull { it.grade }
         val homeworkAverage = if (gradedHomework.isEmpty()) null else round2(gradedHomework.average())
         val assigned = linkedSetOf<UUID>()
@@ -164,15 +168,34 @@ class MaterialInsightService(
             .flatMap { examRepository.findAllByRelatedMaterialId(it) }
             .filter { it.createdBy == teacher.id }
             .distinctBy { it.id }
-        val examSubmissions = if (examRows.isEmpty()) emptyList() else examSubmissionRepository
+        val allExamSubmissions = if (examRows.isEmpty()) emptyList() else examSubmissionRepository
             .findAllByExamIdIn(examRows.map { it.id })
-            .filter { inWindow(it.submittedAt, window) }
+        val examSubmissions = allExamSubmissions.filter { inWindow(it.submittedAt, window) }
         val examAverage = if (examSubmissions.isEmpty()) null else round2(examSubmissions.map { it.percentage }.average())
         examRows.forEach { exam ->
-            exam.classId?.let { classId ->
-                assigned += membershipRepository.findAllByClassId(classId).map { it.studentId }
+            val targets = parseAssignedIds(exam.assignedStudentIds)
+            if (targets.isNotEmpty()) {
+                assigned += targets
+            } else {
+                exam.classId?.let { classId ->
+                    assigned += membershipRepository.findAllByClassId(classId).map { it.studentId }
+                }
             }
         }
+
+        // A message/group/class share delivers the material to its recipients even when
+        // no homework or exam references it. Count that audience as assigned reach.
+        shareGrantRepository.findAllByMaterialIdIn(materialIds)
+            .filter { it.revokedAt == null }
+            .forEach { grant ->
+                grant.userId?.let { assigned.add(it) }
+                grant.groupId?.let { groupId ->
+                    assigned += groupMembers.findAllByGroupIdOrderByMemberNameAsc(groupId).map { it.memberId }
+                }
+                grant.classId?.let { classId ->
+                    assigned += membershipRepository.findAllByClassId(classId).map { it.studentId }
+                }
+            }
 
         val ownTags = listOfNotNull(post.cbcStrand, post.cbcSubStrand)
             .filter { it.isNotBlank() }
@@ -262,10 +285,11 @@ class MaterialInsightService(
             MaterialInsightSourcePayload("MESSAGE", "Messages", messageCount + groupCount, true, "${messageCount} direct · ${groupCount} group"),
         )
 
-        // "Not opened" is assigned minus the learners with any activity in the window.
-        // Names are resolved here so the analytics screen can list who to follow up with
-        // instead of only showing a bare count.
-        val openedIds = viewerIds.toSet()
+        // "Not opened" is assigned minus every learner who engaged. A linked homework
+        // or exam submission is engagement even when it never produced a view row.
+        val submittedIds = (allHomeworkSubmissions.map { it.studentId } +
+            allExamSubmissions.map { it.userId }).toSet()
+        val openedIds = viewerIds.toSet() + submittedIds
         val notOpenedIds = assigned.filter { it !in openedIds }
         val notOpenedNames = if (notOpenedIds.isEmpty()) {
             emptyList()
@@ -281,7 +305,7 @@ class MaterialInsightService(
             generatedAt = clock.millis(),
             assignedLearners = assigned.size,
             deliveredLearners = assigned.size,
-            openedLearners = uniqueViewers,
+            openedLearners = openedIds.size,
             completedLearners = completions,
             notOpenedLearners = notOpenedIds.size,
             notOpenedStudentNames = notOpenedNames,
