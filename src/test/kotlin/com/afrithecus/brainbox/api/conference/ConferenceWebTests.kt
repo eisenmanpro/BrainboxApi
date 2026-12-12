@@ -649,4 +649,42 @@ class ConferenceWebTests(
             .content(objectMapper.writeValueAsString(created.copy(status = "CANCELLED", cancellationReason = reason + "x"))))
             .andExpect(status().isBadRequest)
     }
+
+    @Test
+    fun `a teacher can paste a custom meeting link and invalid links are rejected`() {
+        val teacher = user(Role.TEACHER, "Custom Link Teacher", "0755120233")
+        val t = token(teacher)
+        val custom = "https://meet.google.com/abc-defg-hij"
+        val base = ConferenceSlotPayload(
+            id = "custom_link_slot",
+            title = "Custom link slot",
+            date = System.currentTimeMillis() + 86_400_000L,
+            startTime = "16:00",
+            endTime = "16:30",
+            durationMinutes = 30,
+            maxBookings = 1,
+            isVirtual = true,
+            audienceTarget = "WHOLE_SCHOOL",
+            meetLink = custom,
+        )
+        val created = objectMapper.readValue(
+            mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(t))
+                .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(base)))
+                .andExpect(status().isOk).andReturn().response.contentAsString,
+            ConferenceSlotPayload::class.java,
+        )
+        check(created.meetLink == custom)
+        // The join path returns the pasted link verbatim; it never overwrites it
+        // with a generated Brainbox room.
+        val resolved = mockMvc.perform(get("/teacher/conference/slot/" + created.id + "/meet-link")
+            .header("Authorization", auth(t)))
+            .andExpect(status().isOk).andReturn().response.contentAsString
+        check(resolved == custom)
+
+        // A relative or non-web link is rejected before the slot is stored.
+        mockMvc.perform(post("/teacher/conference/slot").header("Authorization", auth(t))
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(base.copy(id = "custom_link_bad", meetLink = "javascript:alert(1)"))))
+            .andExpect(status().isBadRequest)
+    }
 }

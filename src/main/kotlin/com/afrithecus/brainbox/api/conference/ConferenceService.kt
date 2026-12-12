@@ -415,7 +415,9 @@ class ConferenceService(
         entity.durationMinutes = minutes
         entity.maxBookings = request.maxBookings
         entity.isVirtual = request.isVirtual
-        if (!request.isVirtual) entity.meetLink = null
+        // A teacher may paste a Google Meet / Zoom / Teams link instead of using
+        // the generated Brainbox room. In-person slots never carry a link.
+        entity.meetLink = if (request.isVirtual) normalizeMeetLink(request.meetLink) else null
         entity.location = location
         entity.isRecurring = request.isRecurring
         entity.recurrenceRule = rule?.uppercase()
@@ -866,6 +868,25 @@ class ConferenceService(
 
     private fun forbidden(message: String) = ApiException(ApiErrorCode.FORBIDDEN, message)
 
+    /**
+     * A pasted meeting link is optional, but when supplied it must be an
+     * absolute http(s) URL. The same link is shown to invited staff and
+     * parents, so relative paths and non-web schemes are rejected.
+     */
+    private fun normalizeMeetLink(raw: String?): String? {
+        val link = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (link.length > SLOT_MEET_LINK_MAX) {
+            throw invalidArgument("Meeting link must be at most " + SLOT_MEET_LINK_MAX + " characters")
+        }
+        val uri = runCatching { java.net.URI(link) }.getOrNull()
+            ?: throw invalidArgument("Meeting link must be a valid URL")
+        val scheme = uri.scheme?.lowercase()
+        if ((scheme != "https" && scheme != "http") || uri.host.isNullOrBlank()) {
+            throw invalidArgument("Meeting link must start with https:// or http://")
+        }
+        return link
+    }
+
     private companion object {
         const val REMINDER_WINDOW_HOURS = 1L
         const val PENDING_MAX_HOURS = 48L
@@ -874,6 +895,7 @@ class ConferenceService(
         const val DISCUSSION_ID_MAX = 80
         const val DEFAULT_MEET_BASE_URL = "https://meet.jit.si"
         const val SLOT_TITLE_MAX = 120
+        const val SLOT_MEET_LINK_MAX = 512
         const val SLOT_CANCEL_REASON_MAX = 300
         const val SLOT_CREATED_BY_ROLE_MAX = 32
         const val MAX_BOOKINGS_MAX = 50

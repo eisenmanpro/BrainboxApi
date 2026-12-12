@@ -128,8 +128,16 @@ class LearningWebTests(
         val alphaFeatured = mockMvc.perform(
             get("/learning/featured").header("Authorization", auth(alpha.sessionToken!!))
         ).andExpect(status().isOk).andReturn().response.contentAsString
-        val titles = objectMapper.readValue(alphaFeatured, Array<LearningPostPayload>::class.java).map { it.title }
+        val featured = objectMapper.readValue(alphaFeatured, Array<LearningPostPayload>::class.java)
+        val titles = featured.map { it.title }
         check(titles.contains("Global Notes"))
+        // Discovery rows carry the first page so the card never needs a detail
+        // call: block count + the first readable block's plain-text excerpt.
+        val global = featured.first { it.title == "Global Notes" }
+        check(global.blockCount == 2)
+        check(global.preview != null)
+        check(global.preview!!.materialId.isNotBlank())
+        check(global.preview!!.text == "some notes")
 
         // school + grade match visible in subject list; wrong grade hidden
         val alphaList = mockMvc.perform(

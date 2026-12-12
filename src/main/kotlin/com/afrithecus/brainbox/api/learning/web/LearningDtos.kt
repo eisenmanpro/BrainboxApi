@@ -69,6 +69,19 @@ data class LearningContentPayload(
     val metadata: String? = null,
 )
 
+/**
+ * First-page card preview. The hub card renders this as a page instead of a
+ * gradient placeholder, so discovery lists do not need one detail call per card.
+ */
+data class LearningPreviewPayload(
+    /** Addressable block id for share/assign actions (the first readable page). */
+    val materialId: String,
+    val type: String,
+    val title: String? = null,
+    val text: String? = null,
+    val thumbnailUrl: String? = null,
+)
+
 data class LearningPostPayload(
     val id: String,
     val title: String,
@@ -103,6 +116,10 @@ data class LearningPostPayload(
     /** UNREVIEWED | REVIEWED | REJECTED; the review gate's state for generated content. */
     val reviewState: String = "REVIEWED",
     val content: List<LearningContentPayload>? = null,
+    /** First-page preview used by hub cards (null when the post has no blocks). */
+    val preview: LearningPreviewPayload? = null,
+    /** Number of content blocks, shown on the card without loading the body. */
+    val blockCount: Int = 0,
     /** Series position and prerequisite guidance, filtered for this reader. */
     val path: MaterialPathPayload? = null,
 )

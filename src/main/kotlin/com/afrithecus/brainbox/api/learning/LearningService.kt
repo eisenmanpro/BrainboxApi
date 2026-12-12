@@ -19,6 +19,7 @@ import com.afrithecus.brainbox.api.learning.web.CreateContentRequest
 import com.afrithecus.brainbox.api.learning.web.CreatePostRequest
 import com.afrithecus.brainbox.api.learning.web.LearningContentPayload
 import com.afrithecus.brainbox.api.learning.web.LearningPostPayload
+import com.afrithecus.brainbox.api.learning.web.LearningPreviewPayload
 import com.afrithecus.brainbox.api.learning.web.QuizQuestionRequest
 import com.afrithecus.brainbox.api.exams.QuestionCodec
 import org.springframework.stereotype.Service
@@ -50,33 +51,35 @@ class LearningService(
 
     @Transactional(readOnly = true)
     fun featured(user: UserEntity): List<LearningPostPayload> =
-        visiblePosts(user).filter { it.isFeatured }.sortedByDescending { it.createdAt }.map { toPost(it) }
+        withPreviews(visiblePosts(user).filter { it.isFeatured }.sortedByDescending { it.createdAt })
 
     @Transactional(readOnly = true)
     fun trending(user: UserEntity): List<LearningPostPayload> =
-        visiblePosts(user).sortedByDescending { it.viewCount }.take(TRENDING_LIMIT).map { toPost(it, trending = true) }
+        withPreviews(visiblePosts(user).sortedByDescending { it.viewCount }.take(TRENDING_LIMIT), trending = true)
 
     @Transactional(readOnly = true)
     fun bySubject(user: UserEntity, subject: String): List<LearningPostPayload> =
-        visiblePosts(user).filter { it.subject.equals(subject.trim(), ignoreCase = true) }
-            .sortedByDescending { it.createdAt }
-            .map { toPost(it) }
+        withPreviews(
+            visiblePosts(user).filter { it.subject.equals(subject.trim(), ignoreCase = true) }
+                .sortedByDescending { it.createdAt },
+        )
 
     @Transactional(readOnly = true)
     fun search(user: UserEntity, query: String): List<LearningPostPayload> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
-        return visiblePosts(user)
-            .filter { post ->
-                val topic = post.topic
-                val subtopic = post.subtopic
-                post.title.contains(q, ignoreCase = true) ||
-                    (topic != null && topic.contains(q, ignoreCase = true)) ||
-                    (subtopic != null && subtopic.contains(q, ignoreCase = true)) ||
-                    post.subject.contains(q, ignoreCase = true)
-            }
-            .sortedByDescending { it.viewCount }
-            .map { toPost(it) }
+        return withPreviews(
+            visiblePosts(user)
+                .filter { post ->
+                    val topic = post.topic
+                    val subtopic = post.subtopic
+                    post.title.contains(q, ignoreCase = true) ||
+                        (topic != null && topic.contains(q, ignoreCase = true)) ||
+                        (subtopic != null && subtopic.contains(q, ignoreCase = true)) ||
+                        post.subject.contains(q, ignoreCase = true)
+                }
+                .sortedByDescending { it.viewCount },
+        )
     }
 
     @Transactional(readOnly = true)
@@ -84,7 +87,12 @@ class LearningService(
         val post = findVisible(user, postIdRaw)
         val blocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
         val path = blocks.firstOrNull()?.let { materialPathService.pathForReader(user, it.id, post) }
-        return toPost(post).copy(content = blocks.map { toContent(it, includeKeys = false) }, path = path)
+        return toPost(post).copy(
+            content = blocks.map { toContent(it, includeKeys = false) },
+            preview = previewOf(blocks),
+            blockCount = blocks.size,
+            path = path,
+        )
     }
 
     @Transactional(readOnly = true)
@@ -116,7 +124,12 @@ class LearningService(
         val blocks = contentRepository.findAllByPostIdOrderByOrderIndexAsc(post.id)
         val includeKeys = user.role == Role.TEACHER || user.role == Role.ADMIN
         val path = materialPathService.pathForReader(user, content.id, post)
-        return toPost(post).copy(content = blocks.map { toContent(it, includeKeys) }, path = path)
+        return toPost(post).copy(
+            content = blocks.map { toContent(it, includeKeys) },
+            preview = previewOf(blocks),
+            blockCount = blocks.size,
+            path = path,
+        )
     }
 
     @Transactional
@@ -153,6 +166,49 @@ class LearningService(
     /** Content scope rules (doc 03 §1.2). */
     private fun isVisible(post: LearningPostEntity, user: UserEntity): Boolean =
         materialAccess.canRead(post, user)
+
+    /**
+     * Attach card previews to a discovery page. One bulk block query serves the
+     * whole page, so list endpoints stay a single DB round-trip per table
+     * instead of one detail call per card on the client.
+     */
+    private fun withPreviews(posts: List<LearningPostEntity>, trending: Boolean = false): List<LearningPostPayload> {
+        if (posts.isEmpty()) return emptyList()
+        val blocksByPost = contentRepository.findAllByPostIdIn(posts.map { it.id }).groupBy { it.postId }
+        return posts.map { post ->
+            val blocks = blocksByPost[post.id].orEmpty().sortedBy { it.orderIndex }
+            toPost(post, trending).copy(preview = previewOf(blocks), blockCount = blocks.size)
+        }
+    }
+
+    /**
+     * The first rendered page of a material: the first addressable block id plus
+     * a short, plain-text excerpt from the first readable text block. Diagrams
+     * and quizzes do not make a useful page preview, so they are skipped for the
+     * excerpt while the first block still anchors share/assign actions.
+     */
+    private fun previewOf(blocks: List<LearningContentEntity>): LearningPreviewPayload? {
+        if (blocks.isEmpty()) return null
+        val first = blocks.first()
+        val textBlock = blocks.firstOrNull {
+            it.contentType != ContentType.DIAGRAM && it.contentType != ContentType.QUIZ && !it.content.isNullOrBlank()
+        } ?: blocks.firstOrNull { !it.content.isNullOrBlank() }
+        val excerpt = textBlock?.content?.let(::plainPreviewText)?.takeIf { it.isNotEmpty() }
+        return LearningPreviewPayload(
+            materialId = (textBlock ?: first).id.toString(),
+            type = contentTypeForClient(textBlock ?: first),
+            title = (textBlock ?: first).title,
+            text = excerpt?.take(PREVIEW_TEXT_MAX),
+            thumbnailUrl = first.thumbnailUrl ?: blocks.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
+        )
+    }
+
+    /** Strip HTML/SVG tags and markdown heading marks so a card never renders raw markup. */
+    private fun plainPreviewText(raw: String): String =
+        raw.replace(Regex("<[^>]*>"), " ")
+            .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s*"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
 
     private fun toPost(post: LearningPostEntity, trending: Boolean = false): LearningPostPayload {
         val canonical = CanonicalSubject.canonical(post.subject)
@@ -355,6 +411,7 @@ class LearningService(
 
     private companion object {
         const val TRENDING_LIMIT = 20
+        const val PREVIEW_TEXT_MAX = 320
 
         /**
          * Structured answer-key fields. The list covers the admin quiz projection
