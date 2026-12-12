@@ -38,6 +38,11 @@ class LearningController(
     fun trending(@AuthenticationPrincipal currentUser: CurrentUser): List<LearningPostPayload> =
         service.trending(user(currentUser))
 
+    /** Exam Hub library: quiz/practice-paper materials only, never notes or guides. */
+    @GetMapping("/exams")
+    fun exams(@AuthenticationPrincipal currentUser: CurrentUser): List<LearningPostPayload> =
+        service.examMaterials(user(currentUser))
+
     @GetMapping("/subject/{subject}")
     fun bySubject(
         @AuthenticationPrincipal currentUser: CurrentUser,

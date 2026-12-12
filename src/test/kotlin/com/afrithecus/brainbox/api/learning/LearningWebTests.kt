@@ -79,6 +79,30 @@ class LearningWebTests(
         ).andExpect(status().isOk)
     }
 
+    /** A post whose first block is the exam material type (quiz/practice paper). */
+    private fun createExamPost(admin: String, title: String, type: String = "QUIZ"): String {
+        val request = CreatePostRequest(
+            title = title, subject = "MATHEMATICS", scope = "GLOBAL",
+            content = listOf(
+                CreateContentRequest(
+                    type = type, title = "Exam",
+                    quizQuestions = listOf(
+                        QuizQuestionRequest(
+                            text = "2+2?", type = "MCQ", options = listOf("3", "4"),
+                            correctAnswer = "4", explanation = "sum", points = 1,
+                        )
+                    ),
+                ),
+            ),
+        )
+        val body = objectMapper.writeValueAsString(request)
+        val response = mockMvc.perform(
+            post("/admin/learning/posts").header("Authorization", auth(admin))
+                .contentType(MediaType.APPLICATION_JSON).content(body)
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        return objectMapper.readValue(response, LearningPostPayload::class.java).id
+    }
+
     private fun createPost(
         admin: String,
         title: String,
@@ -111,6 +135,24 @@ class LearningWebTests(
                 .contentType(MediaType.APPLICATION_JSON).content(body)
         ).andExpect(status().isOk).andReturn().response.contentAsString
         return objectMapper.readValue(response, LearningPostPayload::class.java).id
+    }
+
+    @Test
+    fun `exam catalogue keeps quizzes and drops notes and lesson guides`() {
+        val admin = adminToken()
+        val student = signup("0772000009", "Exam Library High")
+        createExamPost(admin, "Fractions Quiz", "QUIZ")
+        createPost(admin, "Fractions Notes") // NOTES is the first block, so it is not an exam material.
+
+        val payload = mockMvc.perform(
+            get("/learning/exams").header("Authorization", auth(student.sessionToken!!))
+        ).andExpect(status().isOk).andReturn().response.contentAsString
+        val exams = objectMapper.readValue(payload, Array<LearningPostPayload>::class.java)
+        val titles = exams.map { it.title }
+        check(titles.contains("Fractions Quiz"))
+        check(!titles.contains("Fractions Notes"))
+        // The card preview shows the first question, never the answer key.
+        check(exams.first { it.title == "Fractions Quiz" }.preview?.text == "2+2?")
     }
 
     @Test

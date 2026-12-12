@@ -57,6 +57,19 @@ class LearningService(
     fun trending(user: UserEntity): List<LearningPostPayload> =
         withPreviews(visiblePosts(user).sortedByDescending { it.viewCount }.take(TRENDING_LIMIT), trending = true)
 
+    /**
+     * Exam-relevant material for the Exam Hub library: posts whose first block is
+     * a quiz or practice paper. Notes, study guides and lesson pages are excluded
+     * even when they contain a quiz later in the material.
+     */
+    @Transactional(readOnly = true)
+    fun examMaterials(user: UserEntity): List<LearningPostPayload> {
+        val posts = visiblePosts(user).sortedByDescending { it.createdAt }
+        if (posts.isEmpty()) return emptyList()
+        val primaryTypes = primaryContentTypes(posts)
+        return withPreviews(posts.filter { primaryTypes[it.id] in EXAM_MATERIAL_TYPES })
+    }
+
     @Transactional(readOnly = true)
     fun bySubject(user: UserEntity, subject: String): List<LearningPostPayload> =
         withPreviews(
@@ -172,6 +185,15 @@ class LearningService(
      * whole page, so list endpoints stay a single DB round-trip per table
      * instead of one detail call per card on the client.
      */
+    /** First block type per post, one bulk query for the whole catalogue page. */
+    private fun primaryContentTypes(posts: List<LearningPostEntity>): Map<UUID, String> =
+        contentRepository.findAllByPostIdIn(posts.map { it.id })
+            .groupBy { it.postId }
+            .mapValues { (_, rows) ->
+                val first = rows.minByOrNull { it.orderIndex } ?: return@mapValues ""
+                first.contentTypeLabel ?: first.contentType.name
+            }
+
     private fun withPreviews(posts: List<LearningPostEntity>, trending: Boolean = false): List<LearningPostPayload> {
         if (posts.isEmpty()) return emptyList()
         val blocksByPost = contentRepository.findAllByPostIdIn(posts.map { it.id }).groupBy { it.postId }
@@ -199,6 +221,8 @@ class LearningService(
                 !body.startsWith("https://")
         }
         val excerpt = textBlock?.content?.let(::plainPreviewText)?.takeIf { it.isNotEmpty() }
+            ?: blocks.firstOrNull { it.contentType == ContentType.QUIZ }
+                ?.metadata?.let(::quizPreviewText)
         return LearningPreviewPayload(
             materialId = (textBlock ?: first).id.toString(),
             type = contentTypeForClient(textBlock ?: first),
@@ -207,6 +231,15 @@ class LearningService(
             thumbnailUrl = first.thumbnailUrl ?: blocks.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
         )
     }
+
+    /** First question text of a quiz block; answers/explanations are never included. */
+    private fun quizPreviewText(metadata: String): String? =
+        runCatching {
+            val questions = mapper.readTree(metadata).path("questions")
+            if (!questions.isArray) return@runCatching null
+            val first = questions.firstOrNull() ?: return@runCatching null
+            first.path("text").asText().takeIf { it.isNotBlank() }
+        }.getOrNull()
 
     /** Strip HTML/SVG tags and inline markdown so a card never renders raw markup. */
     private fun plainPreviewText(raw: String): String =
@@ -421,6 +454,7 @@ class LearningService(
     private companion object {
         const val TRENDING_LIMIT = 20
         const val PREVIEW_TEXT_MAX = 320
+        val EXAM_MATERIAL_TYPES = setOf("QUIZ", "PRACTICE_PAPER")
 
         /**
          * Structured answer-key fields. The list covers the admin quiz projection
